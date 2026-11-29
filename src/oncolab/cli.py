@@ -29,6 +29,7 @@ from .copy import ARCHIVE_WORKERS, COPY_FAILED, INPUT_CLOSED, copy_plan, send_ar
 from .diagnostics import outcome, safe_subprocess_details
 from .duration import format_duration
 from .env import parse_env
+from .volumes import LocalVolumes
 from .progress import (
     ALLOCATING, CONNECTING, STARTING_RUNNER, WAITING, SetupTimeline, completed_steps, display_label, preparation_labels,
     progress, run_step, setup_summary_socket,
@@ -412,7 +413,7 @@ def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=False):
 
 
 def prepare_copies(config, specs, explicit):
-    mounts = [Path(mount["target"]) for mount in config["mounts"].values()]
+    mounts = [Path(mount["target"]) for mount in (*config["mounts"].values(), *config.get("volumes", {}).values())]
     workdir = config["workdir"]
     cli_copies = copy_plan(specs, workdir, mounts, explicit=explicit)
     task_groups = {}
@@ -564,7 +565,8 @@ def embedded_gate(protocol, render_source):
 
 
 def run_session(name, config, rclone_ini, known_hosts, command, forward, terminal, color, attempted, *,
-                copies=(), task_copies=None, store=None, debug=False, connect_label=CONNECTING, unclaimed=None, timings=False):
+                copies=(), task_copies=None, store=None, debug=False, connect_label=CONNECTING, unclaimed=None, timings=False,
+                volumes=None):
     proxy, identity, public = ssh_options(name, store)
     target = "root@colab-runtime"
     drive_stage = "/dev/shm/oncolab-" + secrets.token_hex(12)
@@ -626,7 +628,6 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         config["terminal_handoff"] = STARTING_RUNNER
     parallel = os.environ.get("ONCOLAB_PARALLEL_SETUP", "1") == "1"
     python = ["uv", "run", "--no-project", "python3", "-c"]
-    owner_code = None
     if parallel:
         control = drive_stage + "-gate/control.sock"
         protocol = files("oncolab").joinpath("ssh_pipeline.py").read_text()
@@ -641,7 +642,6 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                       pipeline_dirs={path: {name: value for name, value in entries.items()
                                            if name not in ("env.json", "rclone.conf")}
                                      for path, entries in staging.items()})
-        owner_code = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config)])
         # The setup channel is detached; mirror the TERM that OpenSSH sends
         # on the command's PTY without overriding a profile value.
         setup_env = {"TERM": os.environ.get("TERM", "dumb"), **env} if tty == "-t" else env
@@ -661,7 +661,6 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             staged_input = json.dumps([sorted(unclaimed), encoded_staging]).encode()
         else:
             staged_input = json.dumps(encoded_staging).encode() if staging else b""
-        payload = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config), *command])
     trust = (["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}"]
              if known_hosts else ["-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={os.devnull}"])
     with (TemporaryDirectory(prefix="oc-", dir="/tmp") as tmp,
@@ -757,6 +756,9 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             # The first exec publishes its socket; setup can then overlap the
             # config transfer and the second exec as before.
             attempted.set()
+            if volumes:
+                volumes.dispatched = True
+            owner_code = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config)])
             try:
                 owner = sp.Popen(
                     [*ssh, "-E", str(owner_log), "-T", "-o", "ProxyCommand=false",
@@ -778,6 +780,10 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             if connected.returncode:
                 return connected, False
             bootstrap_ready = True
+            if volumes:
+                config["setup"] = await asyncio.to_thread(
+                    volumes.setup, ssh, target, config["setup"], drive_stage + "-volumes",
+                )
             return connected, await start_owner() if parallel and terminal_connect else True
 
         try:
@@ -831,6 +837,10 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 summary_reader = Thread(target=read_setup_summary,
                                         args=(local_summary, summary_stop, labels, color), daemon=True)
                 summary_reader.start()
+            if not parallel:
+                payload = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config), *command])
+            if volumes:
+                volumes.dispatched = True
             # No replay after dispatch becomes possible: a lost mux response
             # does not establish whether the remote runner launched.
             attempted.set()
@@ -1050,6 +1060,8 @@ def parse_args():
                         help="Copy using separate literal paths; repeatable")
     parser.add_argument("--mount", action="append", default=[], metavar="source=REMOTE:PATH,target=PATH[,readonly]",
                         help="Mount an rclone remote path; read/write by default, add ,readonly for read-only; repeatable")
+    parser.add_argument("-v", "--volume", action="append", default=[], metavar="LOCAL:TARGET[:ro|rw]",
+                        help="Mount a local directory over SSH; read/write by default; repeatable")
     parser.add_argument("-p", "--publish", action="append", default=[], metavar="LOCAL_PORT:REMOTE_PORT",
                         help="Forward a local loopback TCP port to the VM; repeatable")
     parser.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]",
@@ -1096,7 +1108,7 @@ def parse_args():
 
 def command_line(parser, args, command):
     try:
-        config, rclone_path, known_hosts = plan(args.config, cli_mounts=args.mount, cli_ports=args.publish)
+        config, rclone_path, known_hosts = plan(args.config, cli_mounts=args.mount, cli_ports=args.publish, cli_volumes=args.volume)
         config["command_env"] = parse_env(args.env)
         copies, task_groups = prepare_copies(config, args.copy, args.copy_to)
         ini = read_rclone_config(rclone_path) if rclone_path is not None else None
@@ -1104,12 +1116,22 @@ def command_line(parser, args, command):
         parser.error(str(exc))
     color = not os.environ.get("NO_COLOR")
     terminal = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
+    volumes = config.pop("volumes", {})
     with TemporaryDirectory(prefix="oncolab-session-") as directory:
-        return execute(args, command, config, ini, known_hosts, copies, task_groups,
-                       terminal, color, Path(directory) / "sessions.json")
+        store = Path(directory) / "sessions.json"
+        if not volumes:
+            return execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store)
+        try:
+            with LocalVolumes(volumes, color) as local:
+                return execute(args, command, config, ini, known_hosts, copies, task_groups,
+                               terminal, color, store, volumes=local)
+        except OSError as exc:
+            write_diagnostic(outcome("Local volume setup failed", str(exc), color=color))
+            return 1
 
 
-def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups, terminal, color, store, attempted):
+def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups, terminal, color, store, attempted,
+              *, volumes=None):
     labels = preparation_labels(config, bool(copies))
     unclaimed = set()
     connection = AllocationLabel()
@@ -1125,7 +1147,8 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
                 return run_session(name, config, ini, known_hosts, command,
                                    args.forward_agent, terminal, color, attempted, copies=copies,
                                    store=store, debug=args.debug, task_copies=task_groups,
-                                   connect_label=connection, unclaimed=unclaimed, timings=args.timings)
+                                   connect_label=connection, unclaimed=unclaimed, timings=args.timings,
+                                   **({"volumes": volumes} if volumes else {}))
             except SSHBootstrapError as exc:
                 if attempted.is_set():
                     raise
@@ -1147,7 +1170,7 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
             unclaimed_credentials(name, color)
 
 
-def execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store):
+def execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *, volumes=None):
     name = None
     attempted = Event()
     try:
@@ -1155,7 +1178,8 @@ def execute(args, command, config, ini, known_hosts, copies, task_groups, termin
         if not name:
             return status
         status, fallback = retry_ssh(name, args, config, ini, known_hosts, command, copies,
-                                     task_groups, terminal, color, store, attempted)
+                                     task_groups, terminal, color, store, attempted,
+                                     **({"volumes": volumes} if volumes else {}))
         if fallback:
             release(name, terminal, color, store, debug=args.debug)
         # OpenSSH's positive 255 is indistinguishable from a legitimate

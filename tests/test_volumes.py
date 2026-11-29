@@ -1,0 +1,146 @@
+import tempfile
+import unittest
+from pathlib import Path
+from threading import Lock
+from unittest.mock import Mock, call, patch
+
+from oncolab import volume_hook
+from oncolab.cli import prepare_copies
+from oncolab.config import ConfigError, plan
+from oncolab.volumes import Export, LocalVolumes, reverse_port
+
+
+class VolumePlanTests(unittest.TestCase):
+    def test_uses_regular_setup_dependencies_and_resolves_sources(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            (root / "data").mkdir()
+            (root / "out").mkdir()
+            profile = root / "profile.toml"
+            profile.write_text('''
+[setup.consume]
+needs = ["data"]
+run = ["true"]
+[setup.data]
+volume = { source = "data", target = "data", readonly = true }
+''')
+            parsed, ini, _ = plan(profile, cli_volumes=[f"{root / 'out'}:/mnt/results"])
+            self.assertIsNone(ini)
+            order = list(parsed["setup"])
+            self.assertCountEqual(order, ["data", "consume", "local-volume-1"])
+            self.assertLess(order.index("data"), order.index("consume"))
+            self.assertEqual(parsed["volumes"]["data"], {
+                "source": str((root / "data").resolve()), "target": "/content/data", "read_only": True,
+            })
+            self.assertFalse(parsed["volumes"]["local-volume-1"]["read_only"])
+
+    def test_rejects_mount_overlap_and_hooks(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            profile = root / "profile.toml"
+            profile.write_text('')
+            with self.assertRaisesRegex(ConfigError, "target overlaps"):
+                plan(profile, cli_volumes=[f"{root}:/mnt/a:ro", f"{root}:/mnt/a/b:ro"])
+            with self.assertRaisesRegex(ConfigError, "source overlaps"):
+                plan(profile, cli_volumes=[f"{root}:/mnt/a:ro", f"{root}:/mnt/b"])
+            with self.assertRaisesRegex(ConfigError, "existing local directory"):
+                plan(profile, cli_volumes=[f"{root / 'missing'}:/mnt/missing:ro"])
+            profile.write_text('''
+[setup.volume]
+volume = { source = ".", target = "/mnt/a" }
+teardown = ["true"]
+''')
+            with self.assertRaisesRegex(ConfigError, "manages its own"):
+                plan(profile)
+
+    def test_copy_cannot_write_through_volume(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            profile = root / "profile.toml"
+            profile.write_text('')
+            parsed, *_ = plan(profile, cli_volumes=[f"{root}:/mnt/data:ro"])
+            with self.assertRaisesRegex(ValueError, "overlap"):
+                prepare_copies(parsed, [], [(str(profile), "/mnt/data/input")])
+
+
+class VolumeLifecycleTests(unittest.TestCase):
+    def test_wiring_creates_ordinary_tasks_after_opening_reverse_ports(self):
+        local = LocalVolumes({}, False)
+        export = Mock(port=9000, volume={"target": "/mnt/data", "read_only": False})
+        local.flush_port = 8000
+        local.exports = {"data": export}
+        local.tokens = {"one-run-token": export}
+        steps = {"prepare": {"needs": []}, "data": {"needs": ["prepare"]}}
+        with patch("oncolab.volumes.reverse_port", side_effect=[8001, 9001]) as forward:
+            tasks = local.setup(["ssh"], "VM", steps, "/dev/shm/fixture")
+        self.assertEqual(forward.call_args_list, [call(["ssh"], "VM", 8000), call(["ssh"], "VM", 9000)])
+        self.assertEqual(tasks["data"]["needs"], ["local-volume-hooks", "prepare"])
+        self.assertEqual(tasks["data"]["teardown"], [
+            "python3", "/dev/shm/fixture/volume.py", "unmount", "/mnt/data", "9001", "rw", "8001", "one-run-token",
+        ])
+        self.assertEqual(steps["data"], {"needs": ["prepare"]})
+
+    def test_drain_waits_for_pending_and_active_writes(self):
+        export = Export.__new__(Export)
+        export.lock, export.flushed = Lock(), False
+        job = {"id": 6, "tries": 0, "expiry": 3, "uploading": False}
+        disk = dict(uploadsQueued=0, uploadsInProgress=0, erroredFiles=0, outOfSpace=False)
+        export.rc = Mock(side_effect=[
+            {"queue": [job]}, {}, {"diskCache": {**disk, "uploadsQueued": 1}},
+            {"queue": []}, {"diskCache": {**disk, "uploadsInProgress": 1}},
+            {"queue": []}, {"diskCache": disk},
+        ])
+        with patch("oncolab.volumes.time.sleep"):
+            export.drain()
+        self.assertTrue(export.flushed)
+        self.assertIn(call("vfs/queue-set-expiry", {"id": 6, "expiry": -1e9}), export.rc.call_args_list)
+
+    def test_unmount_before_host_flush_and_no_flush_on_failure(self):
+        with (patch.object(volume_hook, "mounted", return_value=("127.0.0.1:/", "nfs", ["port=9001"])),
+              patch.object(volume_hook.subprocess, "run") as command,
+              patch.object(volume_hook, "build_opener") as opener):
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.status = 204
+            sequence = []
+            command.side_effect = lambda args, **_: sequence.append(args[0])
+            opener.return_value.open.side_effect = lambda *_a, **_k: (
+                sequence.append("flush") or opener.return_value.open.return_value
+            )
+            volume_hook.run("unmount", "/mnt/data", "9001", "rw", "9002", "token")
+            self.assertEqual(sequence, ["sync", "umount", "flush"])
+            command.side_effect = OSError("busy")
+            opener.reset_mock()
+            with self.assertRaises(OSError):
+                volume_hook.run("unmount", "/mnt/data", "9001", "rw", "9002", "token")
+            opener.assert_not_called()
+
+    def test_reverse_port_never_uses_non_numeric_output(self):
+        with patch("oncolab.volumes.subprocess.run", return_value=Mock(returncode=0, stdout="not a port")):
+            with self.assertRaisesRegex(OSError, "reverse port"):
+                reverse_port(["ssh"], "VM", 9998)
+
+    def test_unconfirmed_writeback_keeps_cache(self):
+        with tempfile.TemporaryDirectory() as name:
+            state = Path(name) / "recovery"
+            state.mkdir()
+            (state / "dirty.bin").write_bytes(b"data")
+            local = LocalVolumes({}, False)
+            local.state = state
+            local.dispatched = True
+            local.tokens = {"token": Mock(flushed=False)}
+            with patch("oncolab.volumes.write_diagnostic") as diagnostic:
+                local.__exit__(None, None, None)
+                self.assertIn(str(state), diagnostic.call_args.args[0])
+            self.assertEqual((state / "dirty.bin").read_bytes(), b"data")
+
+    def test_writeback_errors_do_not_mark_export_successful(self):
+        export = Export.__new__(Export)
+        export.lock, export.flushed = Lock(), False
+        export.rc = Mock(side_effect=[{"queue": []}, {"diskCache": dict(
+            uploadsQueued=0, uploadsInProgress=0, erroredFiles=1, outOfSpace=False,
+        )}])
+        with (patch("oncolab.volumes.time.monotonic", side_effect=[0, 0, 111]),
+              patch("oncolab.volumes.time.sleep")):
+            with self.assertRaises(TimeoutError):
+                export.drain()
+        self.assertFalse(export.flushed)

@@ -20,6 +20,53 @@ trust the VM and the software running there. The official Colab CLI must be
 available as `colab` on PATH. Version 0.8.0 was used to test this release; the
 dependency is not pinned.
 
+## Local volumes
+
+To mount a directory from the machine running oncolab, use repeatable
+`-v LOCAL:TARGET[:ro|rw]` (or `--volume`). This is separate from
+`--mount`, which mounts an rclone remote such as Google Drive.
+
+```sh
+mkdir -p results
+oncolab -v ./data:/content/data:ro -v ./results:/content/results -- python3 -c \
+  'from pathlib import Path; print(list(Path("data").iterdir())); Path("results/hello.txt").write_text("hello")'
+```
+
+Install a recent rclone with `rclone serve nfs` on the local computer. The VM
+uses its native NFS client; the local computer needs neither root nor FUSE.
+Only the selected directories are exported, through a loopback SSH reverse
+forward. The NFS server does not authenticate clients; only use this on a
+trusted local computer with a trusted VM and command. Never expose the NFS
+port publicly. Volumes are not POSIX-equivalent to local bind mounts: do not
+rely on cross-machine file locking or allow concurrent writers to the same
+directory from different sessions.
+
+For setup steps that need the volume, declare it as a named dependency:
+
+```toml
+[setup.input]
+volume = { source = "./data", target = "/content/data", readonly = true }
+
+[setup.inspect]
+needs = ["input"]
+run = ["ls", "/content/data"]
+```
+
+CLI sources are relative to the current local directory; profile sources
+are relative to the profile. Use existing directories. The default is
+read/write; request read-only explicitly for inputs. Copies cannot target
+a mounted directory. Setup jobs without a dependency can run concurrently
+with mounting; the command starts after setup succeeds.
+
+Writable volumes use a local rclone cache. On orderly teardown, oncolab
+syncs and unmounts the VM's filesystem, then drains the host's pending writes
+before releasing the VM. A command-side `fsync` is not a confirmation of
+host writeback. If oncolab cannot confirm the flush, it reports a failure and
+retains its cache and recovery information; files that never reached the host
+cannot be recovered from that cache. The reported cache directory may
+contain private file data. Do not remove it until you have recovered or
+discarded the pending writes.
+
 ## Profiles
 
 No profile is loaded from the current project automatically. The default is
@@ -225,7 +272,7 @@ change the UID.
 | [drive.toml](../examples/drive.toml) | Mounts two folders with distinct read/write settings. Create `rclone-colab.conf` beside the profile or set `[rclone].config` to an existing file. |
 | [git-on.toml](../examples/git-on.toml) | Prepares Git and Git-on alongside a Drive mount, as in the demo. Set `[rclone].config` as in the two-folder example, adapt the mount, and review the install commands before use. |
 | [home.toml](../examples/home.toml) | Creates a directory and sets `HOME` for your command. |
-| [showcase.toml](../examples/showcase.toml) | Demonstrates the configuration format, including per-task copies, a managed process, readiness, and teardown. The input files are illustrative and not bundled. The comment about `-v` describes future work. |
+| [showcase.toml](../examples/showcase.toml) | Demonstrates the configuration format, including per-task copies, a managed process, readiness, and teardown. The input files are illustrative and not bundled. |
 
 ## Security and cleanup
 
