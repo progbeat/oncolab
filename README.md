@@ -59,6 +59,7 @@ Save a profile in `~/.config/oncolab/config.toml` or select one with `--config`.
   Create it beside the profile with `rclone --config ./rclone-colab.conf config`.
   oncolab sends the **entire selected file** to the VM, including any other
   remotes or credentials in it.
+- [Mount a local directory](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#local-volumes) with `-v`.
 - [Browse more profiles](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#examples)
   for environment variables, multiple mounts, and custom setup.
 

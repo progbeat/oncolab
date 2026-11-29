@@ -1,5 +1,6 @@
-# Try: oncolab --config examples/path.toml -- oncolab-hello
-entrypoint = ["sh", "-c", 'export PATH="/content/tools/bin:$PATH"; exec "$@"', "entrypoint"]
+# Run: oncolab --config examples/path.toml -- oncolab-hello
+[env]
+PATH = "/content/tools/bin:${PATH}"
 
 [setup.tool]
 description = "Preparing a sample tool…"

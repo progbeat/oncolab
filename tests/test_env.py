@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from oncolab.config import ConfigError
-from oncolab.env import parse_config_env, parse_env
+from oncolab.env import expand_profile_env, parse_config_env, parse_env
 
 
 class Environment(unittest.TestCase):
@@ -65,3 +65,26 @@ ARG = 'space $HOME x=y'
             with self.subTest(table=table), self.assertRaises(ConfigError) as caught:
                 parse_config_env(table)
             self.assertNotIn("private", str(caught.exception))
+
+
+    def test_profile_uses_only_inherited_vm_values(self):
+        profile = {"PATH": "/tools/bin:${PATH}", "BASE": "configured", "COPY": "${BASE}:${TAIL}"}
+        inherited = {"PATH": "/usr/bin", "BASE": "vm", "TAIL": "${BASE}"}
+        with patch.dict(os.environ, {"PATH": "/local"}):
+            expanded = expand_profile_env(profile, inherited)
+        self.assertEqual(expanded, {"PATH": "/tools/bin:/usr/bin", "BASE": "configured", "COPY": "vm:${BASE}"})
+        self.assertEqual(profile["PATH"], "/tools/bin:${PATH}")
+        self.assertEqual((expanded | parse_env(["PATH=${PATH}"]))["PATH"], "${PATH}")
+
+    def test_escaped_and_shell_syntax_remain_literal(self):
+        profile = {"TEXT": "$${NAME} $NAME $(not-a-command) ${NAME:-default}"}
+        self.assertEqual(expand_profile_env(profile, {}), {
+            "TEXT": "${NAME} $NAME $(not-a-command) ${NAME:-default}",
+        })
+
+    def test_unset_reference_and_empty_path_component_are_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, r"requires a value for .*MISSING.* on the VM"):
+            expand_profile_env({"X": "prefix ${MISSING}"}, {})
+        with self.assertRaisesRegex(RuntimeError, r"\[env\].PATH"):
+            expand_profile_env({"PATH": "/tools/bin:${PATH}"}, {"PATH": ""})
+        self.assertEqual(expand_profile_env({"OK": "${EMPTY}"}, {"EMPTY": ""}), {"OK": ""})

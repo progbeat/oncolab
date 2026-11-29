@@ -120,7 +120,22 @@ def task_copies(value, base, where):
     return copies
 
 
-def plan(path, *, cli_mounts=(), cli_ports=()):
+def directory_span(path):
+    """Filesystem identity of a directory and its ancestors, including aliases."""
+    def identity(entry):
+        st = entry.stat()
+        return st.st_dev, st.st_ino
+
+    return identity(path), {identity(parent) for parent in path.parents}
+
+
+def directories_overlap(left, right):
+    left_id, left_ancestors = left
+    right_id, right_ancestors = right
+    return left_id == right_id or left_id in right_ancestors or right_id in left_ancestors
+
+
+def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=()):
     from .env import parse_config_env
     if path is None:
         path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "oncolab/config.toml"
@@ -150,7 +165,34 @@ def plan(path, *, cli_mounts=(), cli_ports=()):
     if known_hosts is not None and not known_hosts.is_file():
         raise ConfigError(f"Known hosts file not found: {known_hosts}")
 
-    mounts, targets, env_names = {}, [], set()
+    mounts, targets, env_names, volumes, identities = {}, [], set(), {}, {}
+
+    def mount_target(value, where):
+        target = PurePosixPath(string(value, where + ".target"))
+        if not target.is_absolute():
+            target = workdir / target
+        if (target.anchor != "/" or ".." in target.parts
+                or not any(target.is_relative_to(p) and target != PurePosixPath(p)
+                           for p in ("/content", "/mnt", "/home", "/root"))):
+            raise ConfigError(f"{where}.target must be beneath /content, /mnt, /home or /root")
+        return target
+
+    def add_volume(name, entry, where, source_base):
+        table(entry, ("source", "target", "readonly"), where)
+        source = local_path(entry.get("source"), source_base, where + ".source").resolve()
+        if not source.is_dir():
+            raise ConfigError(f"{where}.source must be an existing local directory: {source}")
+        target = mount_target(entry.get("target"), where)
+        if any(target.is_relative_to(p) or p.is_relative_to(target) for p in targets):
+            raise ConfigError(f"{where}.target overlaps another mount")
+        read_only = boolean(entry.get("readonly", False), where + ".readonly")
+        span = identities[name] = directory_span(source)
+        for other, other_span in identities.items():
+            if other != name and not (read_only and volumes[other]["read_only"]) and directories_overlap(span, other_span):
+                raise ConfigError(f"{where}.source overlaps another local volume with write access")
+        targets.append(target)
+        volumes[name] = {"source": str(source), "target": str(target), "read_only": read_only}
+
     def add_mount(name, entry, where, *, alternate=False):
         if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
             raise ConfigError(f"Invalid mount name: {name!r}")
@@ -160,13 +202,7 @@ def plan(path, *, cli_mounts=(), cli_ports=()):
         remote, separator, _ = source.partition(":")
         if not separator or not re.fullmatch(r"[\w.+@][\w.+@ -]*(?<! )", remote):
             raise ConfigError(f"{where}.source must be REMOTE:PATH")
-        target = PurePosixPath(string(entry.get("target"), where + ".target"))
-        if not target.is_absolute():
-            target = workdir / target
-        if (not target.is_absolute() or target.anchor != "/" or ".." in target.parts
-                or not any(target.is_relative_to(p) and target != PurePosixPath(p)
-                           for p in ("/content", "/mnt", "/home", "/root"))):
-            raise ConfigError(f"{where}.target must be beneath /content, /mnt, /home or /root")
+        target = mount_target(entry.get("target"), where)
         mount = {"source": source, "target": str(target),
                  "read_only": boolean(entry.get("readonly", False), f"{where}.readonly")}
         if alternate and any(old == mount for old in mounts.values()):
@@ -189,15 +225,17 @@ def plan(path, *, cli_mounts=(), cli_ports=()):
             raise ConfigError(f"Invalid setup step name: {name!r}")
         where = f"setup.{name}"
         table(entry, ("run", "description", "needs", "start", "ready",
-                      "teardown", "copy", "mount"), where)
+                      "teardown", "copy", "mount", "volume"), where)
+        if "volume" in entry and {"run", "start", "ready", "copy", "mount", "teardown"} & entry.keys():
+            raise ConfigError(f"{where}: volume manages its own setup and teardown")
         if len({"run", "start", "mount"} & entry.keys()) > 1:
             raise ConfigError(f"{where}: run, start and mount are mutually exclusive")
         if "mount" in entry and "copy" in entry:
             raise ConfigError(f"{where}: define copies and mounts as separate tasks")
         if "ready" in entry and "start" not in entry:
             raise ConfigError(f"{where}.ready requires start")
-        if not {"run", "start", "copy", "mount"} & entry.keys():
-            raise ConfigError(f"{where}: expected run, start, copy or mount")
+        if not {"run", "start", "copy", "mount", "volume"} & entry.keys():
+            raise ConfigError(f"{where}: expected run, start, copy, mount or volume")
         step = {"description": string(entry.get("description", name), f"{where}.description"),
                 "needs": strings(entry.get("needs", []), f"{where}.needs")}
         for field in ("run", "start", "ready", "teardown"):
@@ -209,14 +247,26 @@ def plan(path, *, cli_mounts=(), cli_ports=()):
                 raise ConfigError(f"{where}.copy: target '-' requires run or start")
         if "mount" in entry:
             step["mount"] = add_mount(name, entry["mount"], f"{where}.mount")
+        if "volume" in entry:
+            add_volume(name, entry["volume"], where + ".volume", base)
         setup[name] = step
     for index, value in enumerate(cli_mounts, 1):
         name = f"cli-{index}"
         while name.upper().replace("-", "_") in env_names:
             name = "cli-" + name
         add_mount(name, mount_option(value), "--mount", alternate=True)
+    for index, spec in enumerate(cli_volumes, 1):
+        fields = spec.split(":")
+        if len(fields) not in (2, 3) or (len(fields) == 3 and fields[2] not in ("ro", "rw")):
+            raise ConfigError("--volume must be LOCAL:TARGET[:ro|rw]")
+        name = f"local-volume-{index}"
+        while name in setup:
+            name += "-local"
+        add_volume(name, {"source": fields[0], "target": fields[1],
+                          "readonly": fields[2:] == ["ro"]}, "--volume", Path.cwd())
+        setup[name] = {"description": f"Mounting {volumes[name]['target']}…", "needs": []}
     if any(workdir.is_relative_to(target) for target in targets):
-        raise ConfigError("workdir must be on the VM filesystem, outside Drive mounts")
+        raise ConfigError("workdir must be on the VM filesystem, outside mounts")
     for name, step in setup.items():
         for dependency in step["needs"]:
             if dependency not in setup:
@@ -229,6 +279,8 @@ def plan(path, *, cli_mounts=(), cli_ports=()):
     entrypoint = strings(root.get("entrypoint", []), "entrypoint")
     config = {"mounts": mounts, "setup": setup, "entrypoint": entrypoint,
               "workdir": str(workdir), "env": env}
+    if volumes:
+        config["volumes"] = volumes
     if forwards:
         config["ports"] = forwards
     rclone_path = None

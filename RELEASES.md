@@ -1,5 +1,5 @@
-# 0.4.1
-<!-- Bump: patch -->
-- License oncolab under MIT and include the license in the wheel and source distribution.
-- Shorten the quick start, highlight common commands and add a port-forwarding example, and move detailed troubleshooting into its own guide.
-- Show how to extend the VM's `PATH` with an entrypoint, including what the shell's final label does.
+# 0.5.0
+<!-- Bump: minor -->
+- Mount local directories on Colab with `-v LOCAL:TARGET[:ro|rw]` or named setup volumes. Setup jobs can opt into mount dependencies.
+- For writable local volumes, sync and unmount the VM-side mount and confirm rclone's host writeback before releasing the VM. Preserve the local cache if writeback cannot be confirmed and keep a still-live transport available briefly for recovery.
+- Extend existing VM environment values in `[env]` with `${NAME}`, without a shell entrypoint. Existing literal references like `${NAME}` must be written as `$${NAME}` after upgrading.

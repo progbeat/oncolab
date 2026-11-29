@@ -19,7 +19,7 @@ from importlib.resources import files
 from pathlib import Path
 from signal import SIGINT, SIG_IGN, signal
 from tempfile import TemporaryDirectory, TemporaryFile
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, sleep
 
 from . import diagnostics, ssh_pipeline
@@ -28,7 +28,8 @@ from .config import plan, read_rclone_config
 from .copy import ARCHIVE_WORKERS, COPY_FAILED, INPUT_CLOSED, copy_plan, send_archive, send_input
 from .diagnostics import outcome, safe_subprocess_details
 from .duration import format_duration
-from .env import parse_env
+from .env import expand_profile_env, parse_env
+from .volumes import LocalVolumes, RECOVERY_SECONDS
 from .progress import (
     ALLOCATING, CONNECTING, STARTING_RUNNER, WAITING, SetupTimeline, completed_steps, display_label, preparation_labels,
     progress, run_step, setup_summary_socket,
@@ -198,7 +199,41 @@ def copy_helper(debug):
     return f"_ONCOLAB_DEBUG = {debug!r}\n" + files("oncolab").joinpath("copy.py").read_text()
 
 
-def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=False):
+class CopyChannels:
+    """Cancel transfer channels without tearing down the shared SSH master."""
+
+    def __init__(self):
+        self.cancelled = Event()
+        self.lock = Lock()
+        self.stops = set()
+
+    @contextmanager
+    def track(self, stop):
+        with self.lock:
+            if self.cancelled.is_set():
+                with suppress(OSError):
+                    stop()
+            else:
+                self.stops.add(stop)
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.stops.discard(stop)
+
+    def cancel(self):
+        with self.lock:
+            self.cancelled.set()
+            for stop in tuple(self.stops):
+                with suppress(OSError):
+                    stop()
+
+
+def copy_channel(channels, stop):
+    return channels.track(stop) if channels else nullcontext()
+
+
+def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=False, channels=None):
     helper = copy_helper(debug)
     channel = [*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no", target]
     args = [json.dumps(targets)]
@@ -208,7 +243,7 @@ def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=Fal
     try:
         with TemporaryFile() as diagnostic, sp.Popen(
             [*channel, command], stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=diagnostic,
-        ) as process:
+        ) as process, copy_channel(channels, lambda: process.terminate()):
             try:
                 with process.stdin:
                     send_archive(process.stdin, sources)
@@ -231,8 +266,18 @@ def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=Fal
         error = str(exc)
     # If the receiver never launched, wake the remote runner as a failure.
     mark = shlex.join(["python3", "-c", helper, result, "--failed"])
-    notified = sp.run([*channel, mark], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
-                      stderr=sp.DEVNULL).returncode == 0
+    if channels:
+        if channels.cancelled.is_set():
+            return error, False
+        try:
+            with sp.Popen([*channel, mark], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+                          stderr=sp.DEVNULL) as process, channels.track(process.terminate):
+                notified = process.wait() == 0
+        except OSError:
+            notified = False
+    else:
+        notified = sp.run([*channel, mark], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+                          stderr=sp.DEVNULL).returncode == 0
     return error, notified
 
 
@@ -324,24 +369,25 @@ def call_command_ssh(argv, log_path, transfer, owner, *, on_wait_cancel=None):
             return status, log, refused
 
 
-def upload_stream(endpoint, key, source):
+def upload_stream(endpoint, key, source, *, channels=None):
     # Unlike an SSH exec channel, each streamlocal forward is not counted
     # against MaxSessions. Keep data off the control channel and payload stdin.
     local_error = None
     try:
         with socket.socket(socket.AF_UNIX) as link:
             link.connect(str(endpoint))
-            link.sendall(key.encode("ascii") + b"\n")
-            try:
-                with link.makefile("wb") as stream:
-                    send_input(stream, source)
-            except (OSError, ValueError) as exc:
-                local_error = exc
-            try:
-                link.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
-            reply = link.recv(1)
+            with copy_channel(channels, lambda: link.shutdown(socket.SHUT_RDWR)):
+                link.sendall(key.encode("ascii") + b"\n")
+                try:
+                    with link.makefile("wb") as stream:
+                        send_input(stream, source)
+                except (OSError, ValueError) as exc:
+                    local_error = exc
+                try:
+                    link.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                reply = link.recv(1)
     except OSError as exc:
         return f"could not open task stdin for {source.name}: {exc}", False
     status = reply[0] if reply else None
@@ -354,7 +400,7 @@ def upload_stream(endpoint, key, source):
     return f"could not stream {source.name} to task stdin: {detail}", notified
 
 
-def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=False):
+def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=False, channels=None):
     channel = [*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no", target]
     helper = copy_helper(debug)
     types = {key: source is not None for key, (_, source) in groups.items()}
@@ -366,6 +412,7 @@ def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=False):
         TemporaryFile() as diagnostic,
         sp.Popen([*channel, command], stdin=sp.DEVNULL, stdout=sp.PIPE,
                  stderr=diagnostic, text=True) as broker,
+        copy_channel(channels, lambda: broker.terminate()),
     ):
         def report_result(job):
             if job.cancelled():
@@ -390,9 +437,11 @@ def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=False):
             if input_source is None:
                 sources, targets, modes = zip(*entries)
                 job = archives.submit(upload, ssh, target, f"{jobdir}/{key}/copy-result",
-                                      sources, targets, modes, debug=debug)
+                                      sources, targets, modes, debug=debug,
+                                      **({"channels": channels} if channels else {}))
             else:
-                job = streams.submit(upload_stream, endpoint, key, input_source)
+                job = streams.submit(upload_stream, endpoint, key, input_source,
+                                     **({"channels": channels} if channels else {}))
             jobs.append(job)
             job.add_done_callback(report_result)
         if broker.wait():
@@ -412,7 +461,7 @@ def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=False):
 
 
 def prepare_copies(config, specs, explicit):
-    mounts = [Path(mount["target"]) for mount in config["mounts"].values()]
+    mounts = [Path(mount["target"]) for mount in (*config["mounts"].values(), *config.get("volumes", {}).values())]
     workdir = config["workdir"]
     cli_copies = copy_plan(specs, workdir, mounts, explicit=explicit)
     task_groups = {}
@@ -564,14 +613,15 @@ def embedded_gate(protocol, render_source):
 
 
 def run_session(name, config, rclone_ini, known_hosts, command, forward, terminal, color, attempted, *,
-                copies=(), task_copies=None, store=None, debug=False, connect_label=CONNECTING, unclaimed=None, timings=False):
+                copies=(), task_copies=None, store=None, debug=False, connect_label=CONNECTING, unclaimed=None, timings=False,
+                volumes=None):
     proxy, identity, public = ssh_options(name, store)
     target = "root@colab-runtime"
     drive_stage = "/dev/shm/oncolab-" + secrets.token_hex(12)
     render_source = tuple(inspect.getsource(item) for item in
                           (format_duration, display_label, SetupTimeline, completed_steps, setup_summary_socket, progress))
     remote = "\n".join((f"_ONCOLAB_DEBUG = {debug!r}", *render_source, inspect.getsource(diagnostics),
-                        files("oncolab").joinpath("remote.py").read_text()))
+                        inspect.getsource(expand_profile_env), files("oncolab").joinpath("remote.py").read_text()))
     jobdir = drive_stage + "-job"
     result = jobdir + "/copy-result"
     labels = preparation_labels(config, bool(copies))
@@ -626,7 +676,6 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         config["terminal_handoff"] = STARTING_RUNNER
     parallel = os.environ.get("ONCOLAB_PARALLEL_SETUP", "1") == "1"
     python = ["uv", "run", "--no-project", "python3", "-c"]
-    owner_code = None
     if parallel:
         control = drive_stage + "-gate/control.sock"
         protocol = files("oncolab").joinpath("ssh_pipeline.py").read_text()
@@ -641,7 +690,6 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                       pipeline_dirs={path: {name: value for name, value in entries.items()
                                            if name not in ("env.json", "rclone.conf")}
                                      for path, entries in staging.items()})
-        owner_code = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config)])
         # The setup channel is detached; mirror the TERM that OpenSSH sends
         # on the command's PTY without overriding a profile value.
         setup_env = {"TERM": os.environ.get("TERM", "dumb"), **env} if tty == "-t" else env
@@ -661,10 +709,12 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             staged_input = json.dumps([sorted(unclaimed), encoded_staging]).encode()
         else:
             staged_input = json.dumps(encoded_staging).encode() if staging else b""
-        payload = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config), *command])
     trust = (["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}"]
              if known_hosts else ["-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={os.devnull}"])
-    with (TemporaryDirectory(prefix="oc-", dir="/tmp") as tmp,
+    runtime_directory = volumes.transport_directory() if volumes and volumes.tokens else TemporaryDirectory(
+        prefix="oc-", dir="/tmp",
+    )
+    with (runtime_directory as tmp,
           ThreadPoolExecutor(3 if parallel else 2) as transfers,
           (TemporaryFile() if parallel else nullcontext()) as owner_errors):
         ssh = ["ssh", "-F", os.devnull, "-S", f"{tmp}/ssh", "-o", "LogLevel=ERROR", "-A" if forward else "-a"]
@@ -673,7 +723,8 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         proxy_log = Path(tmp) / "proxy-ssh.log"
         proxy_log.touch(mode=0o600)
         proxy_command = f"{shlex.join(proxy)} 2> {shlex.quote(str(proxy_log))}"
-        connect_options = [*identity, "-M", "-T", "-o", "ControlPersist=60",
+        persist = RECOVERY_SECONDS if volumes and volumes.tokens else 60
+        connect_options = [*identity, "-M", "-T", "-o", f"ControlPersist={persist}",
                            "-o", "ConnectTimeout=30", "-o", "ConnectionAttempts=1",
                            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
                            "-o", "ProxyCommand=" + proxy_command.replace("%", "%%"), *trust]
@@ -713,11 +764,16 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         bootstrap_ready = False
         owner = None
 
-        def close_master():
+        channels = CopyChannels() if volumes and volumes.tokens and (sources or groups) else None
+        channel_options = {"channels": channels} if channels else {}
+
+        def close_master(*, recover=False):
             nonlocal master_closed
             if master_closed:
                 return
             master_closed = True
+            if recover and volumes and volumes.keep_transport(ssh, target, tmp):
+                return
             try:
                 if pending:
                     # The runner claims these names by rename; never remove active files.
@@ -741,6 +797,12 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 except (OSError, sp.TimeoutExpired):
                     pass
 
+        def stop_transfers():
+            if channels and attempted.is_set() and volumes.has_unflushed_writes:
+                channels.cancel()
+            else:
+                close_master()
+
         stage = shlex.join(["python3", "-c", STAGE]) if staged_input else "true"
 
         async def connect():
@@ -757,6 +819,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             # The first exec publishes its socket; setup can then overlap the
             # config transfer and the second exec as before.
             attempted.set()
+            owner_code = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config)])
             try:
                 owner = sp.Popen(
                     [*ssh, "-E", str(owner_log), "-T", "-o", "ProxyCommand=false",
@@ -778,6 +841,10 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             if connected.returncode:
                 return connected, False
             bootstrap_ready = True
+            if volumes:
+                config["setup"] = await asyncio.to_thread(
+                    volumes.setup, ssh, target, config["setup"], drive_stage + "-volumes",
+                )
             return connected, await start_owner() if parallel and terminal_connect else True
 
         try:
@@ -831,11 +898,15 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 summary_reader = Thread(target=read_setup_summary,
                                         args=(local_summary, summary_stop, labels, color), daemon=True)
                 summary_reader.start()
+            if not parallel:
+                payload = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config), *command])
             # No replay after dispatch becomes possible: a lost mux response
             # does not establish whether the remote runner launched.
             attempted.set()
-            transfer = transfers.submit(upload, ssh, target, result, sources, targets, debug=debug) if sources else None
-            task_upload = transfers.submit(upload_tasks, ssh, target, jobdir, groups, endpoint, debug=debug) if groups else None
+            transfer = transfers.submit(upload, ssh, target, result, sources, targets,
+                                        debug=debug, **channel_options) if sources else None
+            task_upload = transfers.submit(upload_tasks, ssh, target, jobdir, groups, endpoint,
+                                           debug=debug, **channel_options) if groups else None
             # Keep native SSH errors separate from the command's stderr.
             # Mux and payload failures can both return 255; only a captured
             # SSH error is evidence for reporting a connection failure.
@@ -872,7 +943,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             if status == 0:
                 pending.clear()
             if status and ((transfer and not transfer.done()) or (task_upload and not task_upload.done())):
-                close_master()
+                stop_transfers()
             if transfer:
                 error, _ = transfer.result()
                 if error:
@@ -883,15 +954,24 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     transfer_errors = task_upload.result(timeout=3)
                 except TimeoutError:
                     # The payload has exited; no remote teardown can still be waiting on this broker.
-                    close_master()
+                    stop_transfers()
                     transfer_errors = task_upload.result()
                 if transfer_errors:
                     status = status or 1
+            if volumes and attempted.is_set() and volumes.has_unflushed_writes:
+                status = status or 125
             return status, False
         finally:
             summary_stop.set()
+            if volumes:
+                # Use the same dispatch proof as the SSH retry/release logic.
+                # A definite mux refusal (or missing bootstrap executable)
+                # cannot leave a running volume to recover.
+                volumes.dispatched = attempted.is_set()
+            if channels and volumes.unconfirmed:
+                channels.cancel()
             try:
-                close_master()
+                close_master(recover=True)
             finally:
                 try:
                     if owner is not None:
@@ -1050,6 +1130,8 @@ def parse_args():
                         help="Copy using separate literal paths; repeatable")
     parser.add_argument("--mount", action="append", default=[], metavar="source=REMOTE:PATH,target=PATH[,readonly]",
                         help="Mount an rclone remote path; read/write by default, add ,readonly for read-only; repeatable")
+    parser.add_argument("-v", "--volume", action="append", default=[], metavar="LOCAL:TARGET[:ro|rw]",
+                        help="Mount a local directory over SSH; read/write by default; repeatable")
     parser.add_argument("-p", "--publish", action="append", default=[], metavar="LOCAL_PORT:REMOTE_PORT",
                         help="Forward a local loopback TCP port to the VM; repeatable")
     parser.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]",
@@ -1096,7 +1178,7 @@ def parse_args():
 
 def command_line(parser, args, command):
     try:
-        config, rclone_path, known_hosts = plan(args.config, cli_mounts=args.mount, cli_ports=args.publish)
+        config, rclone_path, known_hosts = plan(args.config, cli_mounts=args.mount, cli_ports=args.publish, cli_volumes=args.volume)
         config["command_env"] = parse_env(args.env)
         copies, task_groups = prepare_copies(config, args.copy, args.copy_to)
         ini = read_rclone_config(rclone_path) if rclone_path is not None else None
@@ -1104,12 +1186,22 @@ def command_line(parser, args, command):
         parser.error(str(exc))
     color = not os.environ.get("NO_COLOR")
     terminal = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
+    volumes = config.pop("volumes", {})
     with TemporaryDirectory(prefix="oncolab-session-") as directory:
-        return execute(args, command, config, ini, known_hosts, copies, task_groups,
-                       terminal, color, Path(directory) / "sessions.json")
+        store = Path(directory) / "sessions.json"
+        if not volumes:
+            return execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store)
+        try:
+            with LocalVolumes(volumes, color) as local:
+                return execute(args, command, config, ini, known_hosts, copies, task_groups,
+                               terminal, color, store, volumes=local)
+        except OSError as exc:
+            write_diagnostic(outcome("Local volume setup failed", str(exc), color=color))
+            return 1
 
 
-def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups, terminal, color, store, attempted):
+def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups, terminal, color, store, attempted,
+              *, volumes=None):
     labels = preparation_labels(config, bool(copies))
     unclaimed = set()
     connection = AllocationLabel()
@@ -1125,7 +1217,8 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
                 return run_session(name, config, ini, known_hosts, command,
                                    args.forward_agent, terminal, color, attempted, copies=copies,
                                    store=store, debug=args.debug, task_copies=task_groups,
-                                   connect_label=connection, unclaimed=unclaimed, timings=args.timings)
+                                   connect_label=connection, unclaimed=unclaimed, timings=args.timings,
+                                   **({"volumes": volumes} if volumes else {}))
             except SSHBootstrapError as exc:
                 if attempted.is_set():
                     raise
@@ -1147,7 +1240,7 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
             unclaimed_credentials(name, color)
 
 
-def execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store):
+def execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *, volumes=None):
     name = None
     attempted = Event()
     try:
@@ -1155,7 +1248,8 @@ def execute(args, command, config, ini, known_hosts, copies, task_groups, termin
         if not name:
             return status
         status, fallback = retry_ssh(name, args, config, ini, known_hosts, command, copies,
-                                     task_groups, terminal, color, store, attempted)
+                                     task_groups, terminal, color, store, attempted,
+                                     **({"volumes": volumes} if volumes else {}))
         if fallback:
             release(name, terminal, color, store, debug=args.debug)
         # OpenSSH's positive 255 is indistinguishable from a legitimate

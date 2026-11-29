@@ -35,6 +35,64 @@ keeps only the jobs on the dependency chain that determined when setup ended.
 Command output is unchanged. Setup commands show captured output on failure,
 service and readiness output stays quiet, and teardown output goes to stderr.
 
+## Local volumes
+
+To mount a directory from the machine running oncolab, use repeatable
+`-v LOCAL:TARGET[:ro|rw]` (or `--volume`). This is separate from
+`--mount`, which mounts an rclone remote such as Google Drive.
+
+```sh
+mkdir -p results
+oncolab -v ./data:/content/data:ro -v ./results:/content/results -- python3 -c \
+  'from pathlib import Path; print(list(Path("data").iterdir())); Path("results/hello.txt").write_text("hello")'
+```
+
+Install a recent rclone with `rclone serve nfs` on the local computer. The VM
+uses its native NFS client; the local computer needs neither root nor FUSE.
+Only the selected directories are exported, through a loopback SSH reverse
+forward. The NFS server does not authenticate clients; only use this on a
+trusted local computer with a trusted VM and command. Never expose the NFS
+port publicly. Volumes are not POSIX-equivalent to local bind mounts: do not
+rely on cross-machine file locking or allow concurrent writers to the same
+directory from different sessions.
+
+For setup steps that need the volume, declare it as a named dependency:
+
+```toml
+[setup.input]
+volume = { source = "./data", target = "/content/data", readonly = true }
+
+[setup.inspect]
+needs = ["input"]
+run = ["ls", "/content/data"]
+```
+
+CLI sources are relative to the current local directory; profile sources
+are relative to the profile. Use existing directories. The default is
+read/write; request read-only explicitly for inputs. Copies cannot target
+a mounted directory. Setup jobs without a dependency can run concurrently
+with mounting; the command starts after setup succeeds.
+
+Writable volumes use a local rclone cache. On orderly teardown, oncolab
+syncs and unmounts the VM's filesystem, then drains the host's pending writes
+before releasing the VM. A command-side `fsync` is not a confirmation of
+host writeback. If oncolab cannot confirm the flush, it reports a failure and
+retains its cache and recovery information. If the SSH connection is still
+usable, oncolab keeps the original transport and local exports available for
+up to ten minutes and prints a reconnect command. Use that command to stop
+processes still using the mount, then run `sync -f /path/to/mount` followed by
+`umount /path/to/mount` on the VM. On the host, check the VFS queue and stats
+over the rclone socket recorded in `transport.json`; only stop the VM after
+confirming the writes are on the host. If the transport is already lost or
+expires, the local cache can only contain bytes already received.
+
+The reported cache directory may contain private file data. Do not remove
+it until you have recovered or discarded those writes. When a volume contains
+oncolab's private writeback directory, rclone hides that subtree automatically.
+You cannot export the private directory itself or one of its subdirectories.
+This filter does not protect the cache if a parent directory is renamed on a
+writable volume. Mount your whole home only into an environment you trust.
+
 ## Profiles
 
 No profile is loaded from the current project automatically. The default is
@@ -49,13 +107,24 @@ workdir = "/content/project"
 
 [env]
 MODE = "train"
+PATH = "/content/tools/bin:${PATH}"
 ```
 
 Put `workdir` before any table header. It must be an absolute path on the VM
 filesystem. It is created if needed and is the starting directory for setup
 and the command, before any `cd` in the entrypoint. The `[env]` table sets
-literal string values for setup (including Drive preparation and rclone), task
-teardown, the entrypoint, and the command. Drive helpers search their
+values for setup (including Drive preparation and rclone), task teardown,
+the entrypoint, and the command.
+
+`${NAME}` expands once from the VM's environment before any values in `[env]`
+are applied. For example, the PATH above prepends a directory without a shell
+entrypoint. References do not use local variables, other entries in `[env]`,
+or CLI overrides. An unset reference is an error; for `PATH`, an empty
+referenced value is also an error to avoid inserting the current directory.
+Write `$${NAME}` for literal `${NAME}`. Bare `$NAME` and shell expressions are
+not evaluated. CLI `--env NAME=VALUE` values remain literal.
+
+Drive helpers search their
 installation directory (`$HOME/.local/bin`), then the profile's `PATH`,
 then the VM's original paths. The profile's own commands keep their
 `PATH` unchanged. oncolab reserves rclone's private control transport
@@ -220,22 +289,23 @@ public URL.
 
 An optional top-level `entrypoint` array prefixes the command arguments, like
 [Docker's exec form](https://docs.docker.com/reference/dockerfile/#entrypoint).
-Put it before the first TOML table. Use `[env]` for fixed environment variables.
-Use an entrypoint when you need to extend a value from the VM, such as `PATH`:
+Put it before the first TOML table. To set or extend environment variables,
+use [`[env]`](#working-directory-and-environment) instead.
+
+For a profile that runs CPU-heavy jobs at a lower scheduling priority:
 
 ```toml
-entrypoint = ["sh", "-c", 'export PATH="/content/tools/bin:$PATH"; exec "$@"', "entrypoint"]
+entrypoint = ["nice", "-n", "10"]
 ```
 
-The shell expands `$PATH` on the VM and `exec "$@"` runs the command you passed
-to oncolab, with its arguments intact. The final `"entrypoint"` is a label,
-not an executable. `sh -c` takes that slot as `$0`; without it, the first
-word of your command would go there instead of into `"$@"`.
+With that profile, `oncolab -- python train.py` runs
+`nice -n 10 python train.py` on the VM. This applies to the requested command,
+not to SSH or the setup steps.
 
-A wrapper script can instead be installed by setup and invoked as
-`entrypoint = ["/path/to/runner"]`; finish the wrapper with `exec "$@"`.
-A wrapper can switch users, but default root-owned FUSE mounts are not
-accessible to the new UID.
+For custom launch logic, the entrypoint can point to a script installed by setup.
+
+An entrypoint that switches users may lose access to root-owned FUSE mounts.
+Changing only `HOME` does not change the UID.
 
 ## Examples
 
@@ -245,8 +315,8 @@ accessible to the new UID.
 | [work.toml](../examples/work.toml) | Mounts one Drive folder read-only. |
 | [drive.toml](../examples/drive.toml) | Mounts two folders with distinct read/write settings. Create `rclone-colab.conf` beside the profile or set `[rclone].config` to an existing file. |
 | [git-on.toml](../examples/git-on.toml) | Prepares Git and Git-on alongside a Drive mount, as in the demo. Set `[rclone].config` as in the two-folder example, adapt the mount, and review the install commands before use. |
-| [path.toml](../examples/path.toml) | Installs a small script and adds its directory to the command’s `PATH`. |
-| [showcase.toml](../examples/showcase.toml) | Demonstrates the configuration format, including per-task copies, a managed process, readiness, and teardown. The input files are illustrative and not bundled. The comment about `-v` describes future work. |
+| [path.toml](../examples/path.toml) | Prepends a tool directory to the VM PATH using `[env]`. |
+| [showcase.toml](../examples/showcase.toml) | Demonstrates the configuration format, including per-task copies, a managed process, readiness, and teardown. The input files are illustrative and not bundled. |
 
 ## Security and cleanup
 

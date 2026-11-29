@@ -16,6 +16,7 @@ from tempfile import TemporaryFile
 
 if __package__:
     from .diagnostics import outcome, safe_subprocess_details
+    from .env import expand_profile_env
     from .progress import progress
     from .ssh_pipeline import (SETUP_CANCEL, SETUP_LISTENING, CommandStateUnknown, SetupGate,
                                receive, stdin_packets, staging_directories)
@@ -757,6 +758,7 @@ async def pipeline_setup(run, lifecycle, plan, drive, gate):
     descriptor = None
     try:
         setup_env, command_env = json.loads(await stream.readline())
+        setup_env = expand_profile_env(setup_env, os.environ)
         lifecycle.environment = os.environ | setup_env
 
         async def receive_drive():
@@ -879,6 +881,7 @@ def main():
         work = plan["mounts"].get("mounts.work")
         if work:
             os.environ["COLAB_DRIVE"] = work["target"]
+        setup_env = expand_profile_env(setup_env, os.environ)
         lifecycle.environment = os.environ | setup_env
         options = {"labels": plan["progress_labels"]} if "progress_labels" in plan else {}
         # Replaying hook diagnostics while the live renderer owns the
