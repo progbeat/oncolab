@@ -204,17 +204,22 @@ public URL.
 
 An optional top-level `entrypoint` array prefixes the command arguments, like
 [Docker's exec form](https://docs.docker.com/reference/dockerfile/#entrypoint).
-Put it before the first TOML table. For example:
+Put it before the first TOML table. Use `[env]` for fixed environment variables.
+Use an entrypoint when you need to extend a value from the VM, such as `PATH`:
 
 ```toml
-entrypoint = ["sh", "-c", 'export MY_VAR=value; exec "$@"', "oncolab"]
+entrypoint = ["sh", "-c", 'export PATH="/content/tools/bin:$PATH"; exec "$@"', "entrypoint"]
 ```
 
-The last item becomes the shell's `$0`. A wrapper script can instead be
-installed by setup and invoked as `entrypoint = ["/path/to/runner"]`; finish
-the wrapper with `exec "$@"`. A wrapper can switch users, but default root-owned
-FUSE mounts are not accessible to the new UID. Changing only `HOME` does not
-change the UID.
+The shell expands `$PATH` on the VM and `exec "$@"` runs the command you passed
+to oncolab, with its arguments intact. The final `"entrypoint"` is a label,
+not an executable. `sh -c` takes that slot as `$0`; without it, the first
+word of your command would go there instead of into `"$@"`.
+
+A wrapper script can instead be installed by setup and invoked as
+`entrypoint = ["/path/to/runner"]`; finish the wrapper with `exec "$@"`.
+A wrapper can switch users, but default root-owned FUSE mounts are not
+accessible to the new UID.
 
 ## Examples
 
@@ -224,7 +229,7 @@ change the UID.
 | [work.toml](../examples/work.toml) | Mounts one Drive folder read-only. |
 | [drive.toml](../examples/drive.toml) | Mounts two folders with distinct read/write settings. Create `rclone-colab.conf` beside the profile or set `[rclone].config` to an existing file. |
 | [git-on.toml](../examples/git-on.toml) | Prepares Git and Git-on alongside a Drive mount, as in the demo. Set `[rclone].config` as in the two-folder example, adapt the mount, and review the install commands before use. |
-| [home.toml](../examples/home.toml) | Creates a directory and sets `HOME` for your command. |
+| [path.toml](../examples/path.toml) | Installs a small script and adds its directory to the command’s `PATH`. |
 | [showcase.toml](../examples/showcase.toml) | Demonstrates the configuration format, including per-task copies, a managed process, readiness, and teardown. The input files are illustrative and not bundled. The comment about `-v` describes future work. |
 
 ## Security and cleanup
