@@ -3,6 +3,7 @@
 [![CI: passing](https://img.shields.io/github/actions/workflow/status/progbeat/oncolab/tests.yml?branch=master&event=push&label=CI)](https://github.com/progbeat/oncolab/actions/workflows/tests.yml)
 [![Latest release](https://img.shields.io/github/v/release/progbeat/oncolab)](https://github.com/progbeat/oncolab/releases/latest)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue)](https://github.com/progbeat/oncolab/blob/master/pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/progbeat/oncolab/blob/master/LICENSE)
 
 Run a command on a fresh Google Colab VM from your terminal. No notebook needed.
 Use a GPU for a script, open a remote shell, or preview a remote server on localhost.
