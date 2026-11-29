@@ -28,7 +28,7 @@ from .config import plan, read_rclone_config
 from .copy import ARCHIVE_WORKERS, COPY_FAILED, INPUT_CLOSED, copy_plan, send_archive, send_input
 from .diagnostics import outcome, safe_subprocess_details
 from .duration import format_duration
-from .env import parse_env
+from .env import expand_profile_env, parse_env
 from .volumes import LocalVolumes
 from .progress import (
     ALLOCATING, CONNECTING, STARTING_RUNNER, WAITING, SetupTimeline, completed_steps, display_label, preparation_labels,
@@ -573,7 +573,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
     render_source = tuple(inspect.getsource(item) for item in
                           (format_duration, display_label, SetupTimeline, completed_steps, setup_summary_socket, progress))
     remote = "\n".join((f"_ONCOLAB_DEBUG = {debug!r}", *render_source, inspect.getsource(diagnostics),
-                        files("oncolab").joinpath("remote.py").read_text()))
+                        inspect.getsource(expand_profile_env), files("oncolab").joinpath("remote.py").read_text()))
     jobdir = drive_stage + "-job"
     result = jobdir + "/copy-result"
     labels = preparation_labels(config, bool(copies))

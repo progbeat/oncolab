@@ -24,9 +24,29 @@ def parse_env(assignments):
 
 
 def parse_config_env(value):
-    """Validate an [env] table, keeping values literal."""
+    """Validate an [env] table before it is sent to the VM."""
     if not isinstance(value, dict):
         raise ConfigError("env must be a table")
     for name, entry in value.items():
         _validate(name, entry, "env")
     return dict(value)
+
+
+
+def expand_profile_env(profile, inherited):
+    """Resolve simple references once against the VM environment, not the host."""
+    import re
+
+    pattern = re.compile(r"(\$?)\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+    expanded = {}
+    for name, value in profile.items():
+        def replace(match):
+            escaped, reference = match.groups()
+            if escaped:
+                return match[0][1:]
+            if reference not in inherited or (name == "PATH" and not inherited[reference]):
+                raise RuntimeError(f"[env].{name} requires a value for ${{{reference}}} on the VM.")
+            return inherited[reference]
+
+        expanded[name] = pattern.sub(replace, value)
+    return expanded

@@ -1,0 +1,11 @@
+# Run: oncolab --config examples/path.toml -- oncolab-hello
+[env]
+PATH = "/content/tools/bin:${PATH}"
+
+[setup.tool]
+description = "Preparing a sample tool…"
+run = '''
+mkdir -p /content/tools/bin
+printf '%s\n' '#!/bin/sh' 'printf "hello from PATH\n"' > /content/tools/bin/oncolab-hello
+chmod +x /content/tools/bin/oncolab-hello
+'''

@@ -81,13 +81,24 @@ workdir = "/content/project"
 
 [env]
 MODE = "train"
+PATH = "/content/tools/bin:${PATH}"
 ```
 
 Put `workdir` before any table header. It must be an absolute path on the VM
 filesystem. It is created if needed and is the starting directory for setup
 and the command, before any `cd` in the entrypoint. The `[env]` table sets
-literal string values for setup (including Drive preparation and rclone), task
-teardown, the entrypoint, and the command. Drive helpers search their
+values for setup (including Drive preparation and rclone), task teardown,
+the entrypoint, and the command.
+
+`${NAME}` expands once from the VM's environment before any values in `[env]`
+are applied. For example, the PATH above prepends a directory without a shell
+entrypoint. References do not use local variables, other entries in `[env]`,
+or CLI overrides. An unset reference is an error; for `PATH`, an empty
+referenced value is also an error to avoid inserting the current directory.
+Write `$${NAME}` for literal `${NAME}`. Bare `$NAME` and shell expressions are
+not evaluated. CLI `--env NAME=VALUE` values remain literal.
+
+Drive helpers search their
 installation directory (`$HOME/.local/bin`), then the profile's `PATH`,
 then the VM's original paths. The profile's own commands keep their
 `PATH` unchanged. oncolab reserves rclone's private control transport
@@ -251,17 +262,22 @@ public URL.
 
 An optional top-level `entrypoint` array prefixes the command arguments, like
 [Docker's exec form](https://docs.docker.com/reference/dockerfile/#entrypoint).
-Put it before the first TOML table. For example:
+Put it before the first TOML table. To set or extend environment variables,
+use [`[env]`](#working-directory-and-environment) instead. An entrypoint is
+useful for shell operations, for example to set the command's file-creation mask:
 
 ```toml
-entrypoint = ["sh", "-c", 'export MY_VAR=value; exec "$@"', "oncolab"]
+entrypoint = ["sh", "-c", 'umask 077; exec "$@"', "entrypoint"]
 ```
 
-The last item becomes the shell's `$0`. A wrapper script can instead be
-installed by setup and invoked as `entrypoint = ["/path/to/runner"]`; finish
-the wrapper with `exec "$@"`. A wrapper can switch users, but default root-owned
-FUSE mounts are not accessible to the new UID. Changing only `HOME` does not
-change the UID.
+The final `"entrypoint"` is the shell's `$0`, not another command. Without it,
+the first word of the requested command would occupy `$0` instead of appearing
+in `"$@"`.
+
+A wrapper script can instead be installed by setup and invoked as
+`entrypoint = ["/path/to/runner"]`; finish it with `exec "$@"`.
+A wrapper can switch users, but default root-owned FUSE mounts are not
+accessible to the new UID. Changing only `HOME` does not change the UID.
 
 ## Examples
 
@@ -271,6 +287,7 @@ change the UID.
 | [work.toml](../examples/work.toml) | Mounts one Drive folder read-only. |
 | [drive.toml](../examples/drive.toml) | Mounts two folders with distinct read/write settings. Create `rclone-colab.conf` beside the profile or set `[rclone].config` to an existing file. |
 | [git-on.toml](../examples/git-on.toml) | Prepares Git and Git-on alongside a Drive mount, as in the demo. Set `[rclone].config` as in the two-folder example, adapt the mount, and review the install commands before use. |
+| [path.toml](../examples/path.toml) | Prepends a tool directory to the VM PATH using `[env]`. |
 | [home.toml](../examples/home.toml) | Creates a directory and sets `HOME` for your command. |
 | [showcase.toml](../examples/showcase.toml) | Demonstrates the configuration format, including per-task copies, a managed process, readiness, and teardown. The input files are illustrative and not bundled. |
 

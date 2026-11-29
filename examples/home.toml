@@ -1,4 +1,5 @@
-entrypoint = ["sh", "-c", 'export HOME=/content/my-home; exec "$@"', "oncolab"]
+[env]
+HOME = "/content/my-home"
 
 [setup.home]
 description = "Preparing HOME…"
