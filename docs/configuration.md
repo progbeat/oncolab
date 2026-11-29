@@ -77,10 +77,18 @@ Writable volumes use a local rclone cache. On orderly teardown, oncolab
 syncs and unmounts the VM's filesystem, then drains the host's pending writes
 before releasing the VM. A command-side `fsync` is not a confirmation of
 host writeback. If oncolab cannot confirm the flush, it reports a failure and
-retains its cache and recovery information; files that never reached the host
-cannot be recovered from that cache. The reported cache directory may
-contain private file data. Do not remove it until you have recovered or
-discarded the pending writes.
+retains its cache and recovery information. If the SSH connection is still
+usable, oncolab keeps the original transport and local exports available for
+up to ten minutes and prints a reconnect command. Use that command to stop
+processes still using the mount, then run `sync -f /path/to/mount` followed by
+`umount /path/to/mount` on the VM. On the host, check the VFS queue and stats
+over the rclone socket recorded in `transport.json`; only stop the VM after
+confirming the writes are on the host. If the transport is already lost or
+expires, the local cache can only contain bytes already received.
+
+The reported cache directory may contain private file data. Do not remove
+it until you have recovered or discarded those writes. An export cannot
+overlap oncolab's private writeback state directory.
 
 ## Profiles
 

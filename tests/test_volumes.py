@@ -53,6 +53,20 @@ teardown = ["true"]
             with self.assertRaisesRegex(ConfigError, "manages its own"):
                 plan(profile)
 
+    def test_writable_volume_overlap_uses_host_identity(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            (root / "Named").mkdir()
+            (root / "Named" / "child").mkdir()
+            alias = root / "named"
+            if not alias.is_dir():
+                self.skipTest("case-sensitive filesystem")
+            profile = root / "profile.toml"
+            profile.touch()
+            for source in (alias, alias / "child"):
+                with self.subTest(source=source), self.assertRaisesRegex(ConfigError, "source overlaps"):
+                    plan(profile, cli_volumes=[f"{root / 'Named'}:/mnt/a", f"{source}:/mnt/b"])
+
     def test_copy_cannot_write_through_volume(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -144,3 +158,35 @@ class VolumeLifecycleTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 export.drain()
         self.assertFalse(export.flushed)
+
+    def test_never_exports_the_private_writeback_root(self):
+        with tempfile.TemporaryDirectory() as name:
+            volume = {"source": str(Path(name).resolve()), "target": "/mnt/data", "read_only": True}
+            with (patch.dict("os.environ", {"XDG_STATE_HOME": name}),
+                  patch("oncolab.volumes.shutil.which", return_value="/rclone"),
+                  patch("oncolab.volumes.Export") as export):
+                with self.assertRaisesRegex(OSError, "overlaps.*private writeback"):
+                    with LocalVolumes({"root": volume}, False):
+                        self.fail("the export must not start")
+                export.assert_not_called()
+
+    def test_keeps_transport_and_export_when_writes_unconfirmed(self):
+        with tempfile.TemporaryDirectory() as name:
+            d = Path(name)
+            local = LocalVolumes({}, False)
+            local.state = d
+            local.dispatched = True
+            export = Mock(flushed=False, cache=d, rc_path=d / "rclone.sock")
+            local.exports = {"data": export}
+            local.tokens = {"token": export}
+            with local.transport_directory() as directory:
+                with patch("oncolab.volumes.subprocess.run", return_value=Mock(returncode=0)):
+                    self.assertTrue(local.keep_transport(["ssh"], "VM", directory))
+            try:
+                with patch("oncolab.volumes.write_diagnostic"):
+                    local.__exit__(None, None, None)
+                export.lease.assert_called_once()
+                self.assertTrue(Path(directory).is_dir())
+                self.assertIn(str(Path(directory) / "ssh"), (d / "transport.json").read_text())
+            finally:
+                Path(directory).rmdir()

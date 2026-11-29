@@ -29,7 +29,7 @@ from .copy import ARCHIVE_WORKERS, COPY_FAILED, INPUT_CLOSED, copy_plan, send_ar
 from .diagnostics import outcome, safe_subprocess_details
 from .duration import format_duration
 from .env import expand_profile_env, parse_env
-from .volumes import LocalVolumes
+from .volumes import LocalVolumes, RECOVERY_SECONDS
 from .progress import (
     ALLOCATING, CONNECTING, STARTING_RUNNER, WAITING, SetupTimeline, completed_steps, display_label, preparation_labels,
     progress, run_step, setup_summary_socket,
@@ -663,7 +663,10 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             staged_input = json.dumps(encoded_staging).encode() if staging else b""
     trust = (["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}"]
              if known_hosts else ["-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={os.devnull}"])
-    with (TemporaryDirectory(prefix="oc-", dir="/tmp") as tmp,
+    runtime_directory = volumes.transport_directory() if volumes and volumes.tokens else TemporaryDirectory(
+        prefix="oc-", dir="/tmp",
+    )
+    with (runtime_directory as tmp,
           ThreadPoolExecutor(3 if parallel else 2) as transfers,
           (TemporaryFile() if parallel else nullcontext()) as owner_errors):
         ssh = ["ssh", "-F", os.devnull, "-S", f"{tmp}/ssh", "-o", "LogLevel=ERROR", "-A" if forward else "-a"]
@@ -672,7 +675,8 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         proxy_log = Path(tmp) / "proxy-ssh.log"
         proxy_log.touch(mode=0o600)
         proxy_command = f"{shlex.join(proxy)} 2> {shlex.quote(str(proxy_log))}"
-        connect_options = [*identity, "-M", "-T", "-o", "ControlPersist=60",
+        persist = RECOVERY_SECONDS if volumes and volumes.tokens else 60
+        connect_options = [*identity, "-M", "-T", "-o", f"ControlPersist={persist}",
                            "-o", "ConnectTimeout=30", "-o", "ConnectionAttempts=1",
                            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
                            "-o", "ProxyCommand=" + proxy_command.replace("%", "%%"), *trust]
@@ -712,11 +716,13 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         bootstrap_ready = False
         owner = None
 
-        def close_master():
+        def close_master(*, recover=False):
             nonlocal master_closed
             if master_closed:
                 return
             master_closed = True
+            if recover and volumes and volumes.keep_transport(ssh, target, tmp):
+                return
             try:
                 if pending:
                     # The runner claims these names by rename; never remove active files.
@@ -897,11 +903,13 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     transfer_errors = task_upload.result()
                 if transfer_errors:
                     status = status or 1
+            if volumes and volumes.unconfirmed:
+                status = status or 125
             return status, False
         finally:
             summary_stop.set()
             try:
-                close_master()
+                close_master(recover=True)
             finally:
                 try:
                     if owner is not None:

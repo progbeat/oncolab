@@ -5,32 +5,44 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
 import subprocess
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from importlib.resources import files
 from pathlib import Path
-from tempfile import TemporaryDirectory, mkdtemp
+from tempfile import mkdtemp
 from threading import Lock, Thread
 
 from .allocation import write_diagnostic
+from .config import directories_overlap, directory_span
 from .diagnostics import outcome
 
 
-# EOF on this pipe closes the export even if oncolab is killed without cleanup.
+RECOVERY_SECONDS = 600
+
+# A closed owner pipe ends the export, unless an orderly exit granted it a
+# short recovery lease alongside the matching SSH control connection.
 SUPERVISE = """import select, subprocess, sys
 with subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL) as child:
     while child.poll() is None:
         if select.select([sys.stdin], [], [], .2)[0]:
-            child.terminate()
-            try:
-                child.wait(timeout=4)
-            except subprocess.TimeoutExpired:
-                child.kill()
+            lease = sys.stdin.buffer.readline().strip()
+            if lease.isdigit():
+                try:
+                    child.wait(timeout=int(lease))
+                except subprocess.TimeoutExpired:
+                    pass
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    child.kill()
             break
 sys.exit(child.returncode)
 """
@@ -58,6 +70,7 @@ class Export:
         self.rc_path = temporary / "rc.sock"
         self.cache = cache
         self.flushed = False
+        self.leased = False
         self.lock = Lock()
         options = ["--read-only"] if volume["read_only"] else [
             "--cache-dir", str(cache), "--vfs-cache-mode", "full",
@@ -100,8 +113,7 @@ class Export:
 
     def drain(self):
         with self.lock:
-            if self.flushed:
-                return
+            self.flushed = False
             deadline = time.monotonic() + 110
             accelerated = set()
             while time.monotonic() < deadline:
@@ -124,8 +136,17 @@ class Export:
                 time.sleep(.2)
             raise TimeoutError("rclone did not confirm writeback to the source directory")
 
+    def lease(self):
+        if self.process.poll() is not None:
+            raise OSError("The local volume server has already stopped.")
+        self.process.stdin.write(f"{RECOVERY_SECONDS}\n".encode())
+        self.process.stdin.flush()
+        self.leased = True
+
     def close(self):
         self.process.stdin.close()
+        if self.leased:
+            return
         try:
             self.process.wait(timeout=6)
         except subprocess.TimeoutExpired:
@@ -156,6 +177,8 @@ class LocalVolumes:
         self.tokens = {}
         self.dispatched = False
         self.state = None
+        self.temporary = None
+        self.kept_transport = None
         self.stack = ExitStack()
 
     def __enter__(self):
@@ -165,10 +188,13 @@ class LocalVolumes:
         if not rclone:
             raise OSError("Local volumes require rclone on this computer. Install rclone and try again.")
         try:
-            tmp = Path(self.stack.enter_context(TemporaryDirectory(prefix="oc-vol-", dir="/tmp")))
+            root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "oncolab/volumes"
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            state_span = directory_span(root.resolve())
+            if any(directories_overlap(state_span, directory_span(Path(v["source"]))) for v in self.plans.values()):
+                raise OSError("A local volume overlaps oncolab's private writeback state directory.")
+            tmp = self.temporary = Path(mkdtemp(prefix="oc-vol-", dir="/tmp"))
             if any(not volume["read_only"] for volume in self.plans.values()):
-                root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "oncolab/volumes"
-                root.mkdir(parents=True, exist_ok=True)
                 self.state = Path(mkdtemp(prefix="session-", dir=root))
             for number, (name, volume) in enumerate(self.plans.items()):
                 directory = tmp / str(number)
@@ -251,13 +277,68 @@ class LocalVolumes:
             changed[name] = step
         return changed
 
-    def __exit__(self, *exc):
+    @property
+    def unconfirmed(self):
+        return self.dispatched and any(not ex.flushed for ex in self.tokens.values())
+
+    @contextmanager
+    def transport_directory(self):
+        directory = Path(mkdtemp(prefix="oc-", dir="/tmp"))
         try:
-            self.stack.close()
+            yield str(directory)
         finally:
-            if self.state:
-                if self.dispatched and any(not ex.flushed for ex in self.tokens.values()):
-                    write_diagnostic(outcome("Volume writes unconfirmed", f"Kept the local cache at {self.state}.",
+            if directory != self.kept_transport:
+                shutil.rmtree(directory, ignore_errors=True)
+
+    def keep_transport(self, ssh, target, directory):
+        if not self.unconfirmed:
+            return False
+        try:
+            result = subprocess.run([*ssh, "-o", "ProxyCommand=false", "-O", "check", target],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if result.returncode:
+            return False
+        self.kept_transport = Path(directory)
+        return True
+
+    def __exit__(self, *exc):
+        leased = False
+        try:
+            if self.kept_transport is not None and self.unconfirmed:
+                leased = True
+                try:
+                    for export in self.exports.values():
+                        export.lease()
+                    control = self.kept_transport / "ssh"
+                    command = shlex.join(["ssh", "-F", os.devnull, "-S", str(control),
+                                          "-o", "ProxyCommand=false", "root@colab-runtime"])
+                    (self.state / "transport.json").write_text(json.dumps({
+                        "ssh": command, "recovery_seconds": RECOVERY_SECONDS,
+                        "rclone_sockets": {name: str(ex.rc_path) for name, ex in self.exports.items()
+                                           if ex.cache is not None},
+                    }, indent=2) + "\n")
+                    write_diagnostic(outcome("Volume recovery available",
+                                             f"Connection retained for up to {RECOVERY_SECONDS // 60} minutes. "
+                                             f"Reconnect with: {command}", color=self.color))
+                except OSError:
+                    write_diagnostic(outcome("Volume recovery unavailable",
+                                             "Could not preserve the local export or recovery instructions.",
                                              color=self.color))
-                else:
-                    shutil.rmtree(self.state, ignore_errors=True)
+        finally:
+            try:
+                self.stack.close()
+            finally:
+                if not leased:
+                    if self.temporary:
+                        shutil.rmtree(self.temporary, ignore_errors=True)
+                    if self.kept_transport:
+                        shutil.rmtree(self.kept_transport, ignore_errors=True)
+                if self.state:
+                    if self.unconfirmed:
+                        write_diagnostic(outcome("Volume writes unconfirmed", f"Kept the local cache at {self.state}.",
+                                                 color=self.color))
+                    else:
+                        shutil.rmtree(self.state, ignore_errors=True)

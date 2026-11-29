@@ -120,6 +120,21 @@ def task_copies(value, base, where):
     return copies
 
 
+def directory_span(path):
+    """Filesystem identity of a directory and its ancestors, including aliases."""
+    def identity(entry):
+        st = entry.stat()
+        return st.st_dev, st.st_ino
+
+    return identity(path), {identity(parent) for parent in path.parents}
+
+
+def directories_overlap(left, right):
+    left_id, left_ancestors = left
+    right_id, right_ancestors = right
+    return left_id == right_id or left_id in right_ancestors or right_id in left_ancestors
+
+
 def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=()):
     from .env import parse_config_env
     if path is None:
@@ -150,7 +165,7 @@ def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=()):
     if known_hosts is not None and not known_hosts.is_file():
         raise ConfigError(f"Known hosts file not found: {known_hosts}")
 
-    mounts, targets, env_names, volumes = {}, [], set(), {}
+    mounts, targets, env_names, volumes, identities = {}, [], set(), {}, {}
 
     def mount_target(value, where):
         target = PurePosixPath(string(value, where + ".target"))
@@ -171,10 +186,9 @@ def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=()):
         if any(target.is_relative_to(p) or p.is_relative_to(target) for p in targets):
             raise ConfigError(f"{where}.target overlaps another mount")
         read_only = boolean(entry.get("readonly", False), where + ".readonly")
-        for old in volumes.values():
-            other = Path(old["source"])
-            if not (read_only and old["read_only"]) and (
-                    source.is_relative_to(other) or other.is_relative_to(source)):
+        span = identities[name] = directory_span(source)
+        for other, other_span in identities.items():
+            if other != name and not (read_only and volumes[other]["read_only"]) and directories_overlap(span, other_span):
                 raise ConfigError(f"{where}.source overlaps another local volume with write access")
         targets.append(target)
         volumes[name] = {"source": str(source), "target": str(target), "read_only": read_only}
