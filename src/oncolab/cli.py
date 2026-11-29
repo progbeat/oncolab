@@ -19,7 +19,7 @@ from importlib.resources import files
 from pathlib import Path
 from signal import SIGINT, SIG_IGN, signal
 from tempfile import TemporaryDirectory, TemporaryFile
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic, sleep
 
 from . import diagnostics, ssh_pipeline
@@ -199,7 +199,41 @@ def copy_helper(debug):
     return f"_ONCOLAB_DEBUG = {debug!r}\n" + files("oncolab").joinpath("copy.py").read_text()
 
 
-def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=False):
+class CopyChannels:
+    """Cancel transfer channels without tearing down the shared SSH master."""
+
+    def __init__(self):
+        self.cancelled = Event()
+        self.lock = Lock()
+        self.stops = set()
+
+    @contextmanager
+    def track(self, stop):
+        with self.lock:
+            if self.cancelled.is_set():
+                with suppress(OSError):
+                    stop()
+            else:
+                self.stops.add(stop)
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.stops.discard(stop)
+
+    def cancel(self):
+        with self.lock:
+            self.cancelled.set()
+            for stop in tuple(self.stops):
+                with suppress(OSError):
+                    stop()
+
+
+def copy_channel(channels, stop):
+    return channels.track(stop) if channels else nullcontext()
+
+
+def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=False, channels=None):
     helper = copy_helper(debug)
     channel = [*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no", target]
     args = [json.dumps(targets)]
@@ -209,7 +243,7 @@ def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=Fal
     try:
         with TemporaryFile() as diagnostic, sp.Popen(
             [*channel, command], stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=diagnostic,
-        ) as process:
+        ) as process, copy_channel(channels, process.terminate):
             try:
                 with process.stdin:
                     send_archive(process.stdin, sources)
@@ -232,8 +266,18 @@ def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=Fal
         error = str(exc)
     # If the receiver never launched, wake the remote runner as a failure.
     mark = shlex.join(["python3", "-c", helper, result, "--failed"])
-    notified = sp.run([*channel, mark], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
-                      stderr=sp.DEVNULL).returncode == 0
+    if channels:
+        if channels.cancelled.is_set():
+            return error, False
+        try:
+            with sp.Popen([*channel, mark], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+                          stderr=sp.DEVNULL) as process, channels.track(process.terminate):
+                notified = process.wait() == 0
+        except OSError:
+            notified = False
+    else:
+        notified = sp.run([*channel, mark], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+                          stderr=sp.DEVNULL).returncode == 0
     return error, notified
 
 
@@ -325,24 +369,25 @@ def call_command_ssh(argv, log_path, transfer, owner, *, on_wait_cancel=None):
             return status, log, refused
 
 
-def upload_stream(endpoint, key, source):
+def upload_stream(endpoint, key, source, *, channels=None):
     # Unlike an SSH exec channel, each streamlocal forward is not counted
     # against MaxSessions. Keep data off the control channel and payload stdin.
     local_error = None
     try:
         with socket.socket(socket.AF_UNIX) as link:
             link.connect(str(endpoint))
-            link.sendall(key.encode("ascii") + b"\n")
-            try:
-                with link.makefile("wb") as stream:
-                    send_input(stream, source)
-            except (OSError, ValueError) as exc:
-                local_error = exc
-            try:
-                link.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
-            reply = link.recv(1)
+            with copy_channel(channels, lambda: link.shutdown(socket.SHUT_RDWR)):
+                link.sendall(key.encode("ascii") + b"\n")
+                try:
+                    with link.makefile("wb") as stream:
+                        send_input(stream, source)
+                except (OSError, ValueError) as exc:
+                    local_error = exc
+                try:
+                    link.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                reply = link.recv(1)
     except OSError as exc:
         return f"could not open task stdin for {source.name}: {exc}", False
     status = reply[0] if reply else None
@@ -355,7 +400,7 @@ def upload_stream(endpoint, key, source):
     return f"could not stream {source.name} to task stdin: {detail}", notified
 
 
-def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=False):
+def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=False, channels=None):
     channel = [*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no", target]
     helper = copy_helper(debug)
     types = {key: source is not None for key, (_, source) in groups.items()}
@@ -367,6 +412,7 @@ def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=False):
         TemporaryFile() as diagnostic,
         sp.Popen([*channel, command], stdin=sp.DEVNULL, stdout=sp.PIPE,
                  stderr=diagnostic, text=True) as broker,
+        copy_channel(channels, broker.terminate),
     ):
         def report_result(job):
             if job.cancelled():
@@ -391,9 +437,11 @@ def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=False):
             if input_source is None:
                 sources, targets, modes = zip(*entries)
                 job = archives.submit(upload, ssh, target, f"{jobdir}/{key}/copy-result",
-                                      sources, targets, modes, debug=debug)
+                                      sources, targets, modes, debug=debug,
+                                      **({"channels": channels} if channels else {}))
             else:
-                job = streams.submit(upload_stream, endpoint, key, input_source)
+                job = streams.submit(upload_stream, endpoint, key, input_source,
+                                     **({"channels": channels} if channels else {}))
             jobs.append(job)
             job.add_done_callback(report_result)
         if broker.wait():
@@ -716,6 +764,9 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         bootstrap_ready = False
         owner = None
 
+        channels = CopyChannels() if volumes and volumes.tokens and (sources or groups) else None
+        channel_options = {"channels": channels} if channels else {}
+
         def close_master(*, recover=False):
             nonlocal master_closed
             if master_closed:
@@ -745,6 +796,12 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     sp.run([*ssh, "-O", "exit", target], stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=5)
                 except (OSError, sp.TimeoutExpired):
                     pass
+
+        def stop_transfers():
+            if channels and attempted.is_set() and volumes.has_unflushed_writes:
+                channels.cancel()
+            else:
+                close_master()
 
         stage = shlex.join(["python3", "-c", STAGE]) if staged_input else "true"
 
@@ -846,8 +903,10 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             # No replay after dispatch becomes possible: a lost mux response
             # does not establish whether the remote runner launched.
             attempted.set()
-            transfer = transfers.submit(upload, ssh, target, result, sources, targets, debug=debug) if sources else None
-            task_upload = transfers.submit(upload_tasks, ssh, target, jobdir, groups, endpoint, debug=debug) if groups else None
+            transfer = transfers.submit(upload, ssh, target, result, sources, targets,
+                                        debug=debug, **channel_options) if sources else None
+            task_upload = transfers.submit(upload_tasks, ssh, target, jobdir, groups, endpoint,
+                                           debug=debug, **channel_options) if groups else None
             # Keep native SSH errors separate from the command's stderr.
             # Mux and payload failures can both return 255; only a captured
             # SSH error is evidence for reporting a connection failure.
@@ -884,7 +943,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             if status == 0:
                 pending.clear()
             if status and ((transfer and not transfer.done()) or (task_upload and not task_upload.done())):
-                close_master()
+                stop_transfers()
             if transfer:
                 error, _ = transfer.result()
                 if error:
@@ -895,7 +954,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     transfer_errors = task_upload.result(timeout=3)
                 except TimeoutError:
                     # The payload has exited; no remote teardown can still be waiting on this broker.
-                    close_master()
+                    stop_transfers()
                     transfer_errors = task_upload.result()
                 if transfer_errors:
                     status = status or 1
@@ -909,6 +968,8 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 # A definite mux refusal (or missing bootstrap executable)
                 # cannot leave a running volume to recover.
                 volumes.dispatched = attempted.is_set()
+            if channels and volumes.unconfirmed:
+                channels.cancel()
             try:
                 close_master(recover=True)
             finally:

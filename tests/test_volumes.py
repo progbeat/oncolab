@@ -1,11 +1,13 @@
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from unittest.mock import Mock, call, patch
 
-from oncolab import volume_hook
-from oncolab.cli import prepare_copies
+from oncolab import cli, volume_hook
+from oncolab.cli import CopyChannels, prepare_copies
 from oncolab.config import ConfigError, plan
 from oncolab.volumes import Export, LocalVolumes, reverse_port
 
@@ -192,3 +194,48 @@ class VolumeLifecycleTests(unittest.TestCase):
                 self.assertIn(str(Path(directory) / "ssh"), (d / "transport.json").read_text())
             finally:
                 Path(directory).rmdir()
+
+
+    def test_cancelling_copies_stops_existing_and_late_channels(self):
+        channels = CopyChannels()
+        existing, late = Mock(), Mock()
+        with channels.track(existing):
+            channels.cancel()
+            existing.assert_called_once()
+        with channels.track(late):
+            late.assert_called_once()
+        self.assertFalse(channels.stops)
+
+    def test_failed_volume_teardown_does_not_close_master_for_pending_copy(self):
+        started, stopped = Event(), Event()
+        local = LocalVolumes({}, False)
+        local.tokens = {"token": Mock(flushed=False)}
+        local.setup = Mock(side_effect=lambda _ssh, _target, steps, _private: steps)
+        local.keep_transport = Mock(return_value=True)
+
+        def pending_copy(*_args, channels=None, **_kwargs):
+            with channels.track(stopped.set):
+                started.set()
+                self.assertTrue(stopped.wait(2), "the copy channel was not cancelled")
+            return []
+
+        def failed_teardown(*_args, **_kwargs):
+            self.assertTrue(started.wait(2))
+            return 125, b"", False
+
+        config = {"setup": {"reader": {"description": "Reader", "needs": []}},
+                  "workdir": "/content", "entrypoint": [], "mounts": {}}
+        with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
+              patch.object(cli, "ssh_options", return_value=(["colab", "ssh"], [], None)),
+              patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+              patch.object(cli, "upload_tasks", side_effect=pending_copy),
+              patch.object(cli, "call_command_ssh", side_effect=failed_teardown),
+              patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
+            self.assertEqual(cli.run_session(
+                "vm", config, None, None, ["true"], False, False, False, Event(),
+                task_copies={"reader": [(Path("/fixture"), "-", 0o600)]}, volumes=local,
+            ), (125, False))
+        self.assertTrue(local.unconfirmed)
+        self.assertTrue(stopped.is_set())
+        local.keep_transport.assert_called_once()
+        self.assertFalse(any("-O" in c.args[0] and "exit" in c.args[0] for c in run.call_args_list))
