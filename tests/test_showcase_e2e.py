@@ -40,6 +40,8 @@ if command[:4] == ["uv", "run", "--no-project", "python3"]:
         raise SystemExit(127)
     command = command[3:]
 assert command[0] == "python3"
+if "command_gate_main(progress)" in command[2]:
+    os.environ["TEST_COMMAND_VALUE"] = "ssh-only"
 os.execv(sys.executable, [sys.executable, *command[1:]])
 '''
 
@@ -71,22 +73,30 @@ class Showcase(unittest.TestCase):
             ssh.write_text(f"#!{sys.executable}\n{SSH}")
             ssh.chmod(0o755)
             # Task stdin writes a file before the dependent copy is materialized.
-            (root / "prepare.sh").write_text('test "$VALUE" = shared\nprintf setup > prepared\n')
+            (root / "prepare.sh").write_text('test "$VALUE" = shared\ntest "$COMMAND_ONLY" = shared-only\nprintf setup > prepared\n')
             (root / "data.txt").write_text("copied")
             profile = root / "test.toml"
             prepare = ('copy = "prepare.sh:-"\nrun = ["bash", "-e", "-o", "pipefail", "-s"]' if streamed
-                       else """run = 'test "$VALUE" = shared; printf setup > prepared'""")
+                       else """run = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf setup > prepared'""")
             profile.write_text(f'''workdir = "{work}"
 ports = ["18080:8765"]
-entrypoint = ["sh", "-ec", 'test "$SHARED" = profile; exec "$@"', "entrypoint"]
+[command]
+needs = []
+entrypoint = ["sh", "-ec", 'test "$SHARED" = profile; test "$COMMAND_ONLY" = ssh-only; exec "$@"', "entrypoint"]
 [env]
 VALUE = "shared"
 SHARED = "profile"
+COMMAND_ONLY = "shared-only"
+[profiles.web.command]
+needs = ["transfer"]
+[profiles.web.command.env]
+VALUE = "${{NOT_DEFINED_ON_REMOTE}}"
+COMMAND_ONLY = "${{TEST_COMMAND_VALUE}}"
 [setup.transfer]
 needs = ["prepare"]
 copy = [{{ source = "data.txt", target = "data", chmod = 0o640 }}]
 run = 'test "$(cat prepared)" = setup'
-teardown = 'test "$VALUE" = shared; printf teardown > done'
+teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf teardown > done'
 [setup.prepare]
 {prepare}
 ''')
@@ -95,7 +105,7 @@ teardown = 'test "$VALUE" = shared; printf teardown > done'
             env.pop("ONCOLAB_PARALLEL_SETUP", None)
             if missing_uv:
                 env.update(TEST_OWNER_UV_MISSING="1", TEST_RELEASE_MARKER=str(root / "released"))
-            result = subprocess.run([executable, "--config", str(profile), "-e", "VALUE=override", "--",
+            result = subprocess.run([executable, "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",
                                      "sh", "-ec", 'test "$VALUE" = override; test "$SHARED" = profile; test -z "$(find "$FAKE_RAM" -name "*env.json")"; cat'],
                                     env=env, input="main stdin\n", text=True, capture_output=True, timeout=20)
             if missing_uv:

@@ -17,11 +17,11 @@ from oncolab.config import ConfigError, plan
 
 
 class Configuration(unittest.TestCase):
-    def parse(self, text):
+    def parse(self, text, **options):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.toml"
             config.write_text(text)
-            return plan(config)
+            return plan(config, **options)
 
     def test_no_implicit_project_config(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}):
@@ -51,6 +51,96 @@ run = ["printf", "%s", "a b"]
         self.assertEqual(rclone_path.name, "drive.conf")
         self.assertEqual(config["mounts"]["mounts.ref"]["source"], "ref:files")
         self.assertIsNone(host)
+
+    def test_profile_replaces_baseline_and_cli_adds_transitive_needs(self):
+        text = """
+workdir = "/content/base"
+ports = ["8080:80"]
+entrypoint = ["env", "BASE=1"]
+[env]
+SHARED = "base"
+KEEP = "yes"
+[command]
+needs = ["basic"]
+[command.env]
+MODE = "base"
+KEEP = "command"
+[profiles.web]
+ports = []
+workdir = "/content/web"
+[profiles.web.env]
+SHARED = "web"
+[profiles.web.command]
+needs = ["node"]
+entrypoint = []
+[profiles.web.command.env]
+MODE = "web"
+[setup.basic]
+run = "true"
+[setup.node]
+run = "true"
+needs = ["package"]
+[setup.apt-extra]
+run = "true"
+needs = ["package"]
+[setup.package]
+run = "true"
+[setup.omitted]
+run = "true"
+"""
+        base, *_ = self.parse(text)
+        self.assertEqual(list(base["setup"]), ["basic"])
+        self.assertEqual(base["entrypoint"], ["env", "BASE=1"])
+        web, *_ = self.parse(text, profile="web", cli_needs=["apt-*,node"],
+                             cli_ports=["8181:81"])
+        self.assertEqual(list(web["setup"]), ["package", "node", "apt-extra"])
+        self.assertEqual(web["workdir"], "/content/web")
+        self.assertEqual(web["ports"], [(8181, 81)])
+        self.assertEqual(web["entrypoint"], [])
+        self.assertEqual(web["env"], {"SHARED": "web", "KEEP": "yes"})
+        self.assertEqual(web["profile_command_env"], {"MODE": "web", "KEEP": "command"})
+
+    def test_unselected_named_resources_do_not_resolve_local_inputs(self):
+        text = """
+[command]
+needs = []
+[setup.drive]
+mount = { source = "remote:path", target = "/mnt/drive" }
+[setup.local]
+volume = { source = "not-present", target = "/mnt/local" }
+"""
+        with patch("oncolab.config.default_rclone_config", return_value=Path("drive.conf")) as rclone:
+            skipped, ini, _ = self.parse(text, cli_volumes=["/tmp:/mnt/explicit:ro"])
+            self.assertIsNone(ini)
+            self.assertEqual(skipped["mounts"], {})
+            self.assertEqual(list(skipped["volumes"]), ["local-volume-1"])
+            rclone.assert_not_called()
+            selected, ini, _ = self.parse(text, cli_needs=["drive"], cli_mounts=[
+                "source=remote:another,target=/mnt/other"])
+            self.assertEqual(ini, Path("drive.conf"))
+            self.assertEqual(set(selected["mounts"]), {"mounts.drive", "mounts.cli-1"})
+            rclone.assert_called_once()
+
+    def test_legacy_job_can_wait_for_cli_volume(self):
+        text = """
+[setup.inspect]
+run = "true"
+needs = ["local-volume-1"]
+"""
+        config, *_ = self.parse(text, cli_volumes=[f"{tempfile.gettempdir()}:/mnt/explicit:ro"])
+        self.assertEqual(list(config["setup"]), ["local-volume-1", "inspect"])
+        skipped, *_ = self.parse("[command]\nneeds = []\n" + text)
+        self.assertEqual(skipped["setup"], {})
+
+    def test_invalid_launch_selectors(self):
+        for config, options, message in (
+            ("", {"profile": "missing"}, "Unknown profile"),
+            ("", {"cli_needs": ["apt-*"]}, "no setup steps match"),
+            ("[command]\nneeds = ['missing']", {}, "unknown setup step"),
+            ("entrypoint = []\n[command]\nentrypoint = []", {}, "not both"),
+        ):
+            with self.subTest(config=config, options=options), self.assertRaisesRegex(ConfigError, message):
+                self.parse(config, **options)
 
     def test_bad_dependency_and_cycle(self):
         for text in (

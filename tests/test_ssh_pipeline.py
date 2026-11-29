@@ -299,6 +299,7 @@ class ParallelSSH(unittest.TestCase):
                     'assert os.environ["SETUP_VALUE"] == "early"; '
                     'assert os.environ["COMMAND_VALUE"] == "late"; '
                     'assert os.environ["COLAB_DRIVE"] == "/mock/drive"; '
+                    'assert os.environ["COMMAND_DRIVE"] == "/mock/drive"; '
                     f'print(sys.stdin.read(), end=""); raise SystemExit({payload_status})'
                 )
                 gate = embedded_gate(inspect.getsource(ssh_pipeline),
@@ -314,7 +315,8 @@ class ParallelSSH(unittest.TestCase):
                 command_env = {"COMMAND_VALUE": "late"}
                 if native_env:
                     command_env["PYTHONHOME"] = "/nonexistent"
-                owner.stdin.write(packet({"SETUP_VALUE": "early"}, command_env))
+                owner.stdin.write(packet({"SETUP_VALUE": "early"}, command_env,
+                                         {"COMMAND_DRIVE": "${COLAB_DRIVE}"}))
                 owner.stdin.flush()
                 wait_file(root / "independent")
                 wait_file(root / "prerequisites")

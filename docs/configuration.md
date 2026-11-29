@@ -100,6 +100,57 @@ No profile is loaded from the current project automatically. The default is
 `~/.config/oncolab/config.toml`); `--config` selects a file explicitly.
 Profiles can execute code. Use only profiles and scripts you trust.
 
+`--config FILE` chooses a TOML file. `--profile NAME` chooses one named launch
+profile inside it. Without `--profile`, oncolab uses the base configuration.
+The command itself still comes from the CLI.
+
+### Choosing setup jobs
+
+```toml
+[command]
+needs = ["git"]
+
+[setup.git]
+run = "command -v git >/dev/null"
+
+[setup.node]
+run = "apt-get update -qq && apt-get install -y -qq nodejs npm"
+
+[profiles.web]
+ports = ["5173:5173"]
+
+[profiles.web.command]
+needs = ["git", "node"]
+
+[profiles.web.command.env]
+NODE_ENV = "development"
+```
+
+`oncolab -- git --version` selects only the git job. Add Node for one run with
+`oncolab --needs node -- npx --version`, or use the named profile with
+`oncolab --profile web -- npm run dev` when the working directory has the app.
+`--needs` accepts comma-separated names and shell-style globs (quote them, as in
+`--needs 'apt-*'`). Names are the short names under `[setup.*]`. A selector
+that matches nothing is an error before VM allocation.
+
+`[command].needs` selects baseline jobs; `--needs` adds to that selection.
+Each job's dependencies are included automatically, and every job runs once.
+Omit the baseline to keep running all configured jobs, or set `needs = []`
+to run only explicitly requested jobs and their dependencies. CLI copies,
+Drive mounts, and local volumes
+requested with `--copy`, `--mount`, or `--volume` are independent of this
+selection.
+
+### Profile overrides
+
+A profile can override `workdir`, `ports`, shared `env`, and the command's
+`needs`, `entrypoint`, or `env`. Setup job definitions remain shared.
+Omitted fields inherit the base value. Lists replace the base list when
+specified; use an empty list to clear it. Environment tables merge by key.
+Profiles do not stack or inherit from one another. After selecting a profile,
+CLI options work as usual; for example, `--needs` adds to the selected
+profile's baseline and `--publish` adds a port mapping.
+
 ### Working directory and environment
 
 ```toml
@@ -115,6 +166,13 @@ filesystem. It is created if needed and is the starting directory for setup
 and the command, before any `cd` in the entrypoint. The `[env]` table sets
 values for setup (including Drive preparation and rclone), task teardown,
 the entrypoint, and the command.
+
+Use `[command.env]` (or `[profiles.<name>.command.env]`) for values that
+should reach the entrypoint and command but not setup or teardown. For the
+command, CLI `--env` takes precedence over `[command.env]`, which takes
+precedence over shared `[env]`. Command-only references use the same syntax, but expand against the command’s
+SSH environment, including oncolab-provided mount variables, before
+applying configured environment values.
 
 `${NAME}` expands once from the VM's environment before any values in `[env]`
 are applied. For example, the PATH above prepends a directory without a shell
@@ -287,20 +345,25 @@ public URL.
 
 ### Entrypoint
 
-An optional top-level `entrypoint` array prefixes the command arguments, like
+An optional `[command].entrypoint` array prefixes the command arguments, like
 [Docker's exec form](https://docs.docker.com/reference/dockerfile/#entrypoint).
-Put it before the first TOML table. To set or extend environment variables,
-use [`[env]`](#working-directory-and-environment) instead.
+To set or extend environment variables, use
+[`[env]` or `[command.env]`](#working-directory-and-environment) instead.
 
 For a profile that runs CPU-heavy jobs at a lower scheduling priority:
 
 ```toml
+[command]
 entrypoint = ["nice", "-n", "10"]
 ```
 
 With that profile, `oncolab -- python train.py` runs
 `nice -n 10 python train.py` on the VM. This applies to the requested command,
 not to SSH or the setup steps.
+
+The existing top-level `entrypoint` spelling remains supported before the first
+TOML table. Do not set both base spellings in the same file. A named profile can override either
+base spelling via `[profiles.<name>.command].entrypoint`.
 
 For custom launch logic, the entrypoint can point to a script installed by setup.
 

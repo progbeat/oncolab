@@ -757,7 +757,7 @@ async def pipeline_setup(run, lifecycle, plan, drive, gate):
     watching = None
     descriptor = None
     try:
-        setup_env, command_env = json.loads(await stream.readline())
+        setup_env, command_env, profile_command_env = json.loads(await stream.readline())
         setup_env = expand_profile_env(setup_env, os.environ)
         lifecycle.environment = os.environ | setup_env
 
@@ -796,7 +796,7 @@ async def pipeline_setup(run, lifecycle, plan, drive, gate):
         await accepted
         inherited = {key: value for key, value in os.environ.items()
                      if key in ("PATH", "COLAB_DRIVE") or key.startswith("ONCOLAB_MOUNT_")}
-        return status, inherited | setup_env | command_env
+        return status, inherited, setup_env | command_env, profile_command_env
     finally:
         transport.close()
         if watching is not None:
@@ -834,7 +834,7 @@ def main():
     os.environ["PATH"] = str(Path.home() / ".local/bin") + ":" + os.environ["PATH"]
     drive = None
     jobdir = Path(plan["jobdir"]) if "jobdir" in plan else None
-    setup_env, command_env = {}, {}
+    setup_env, command_env, profile_command_env = {}, {}, {}
     lifecycle = Lifecycle()
     status = 1
     previous = {n: signal(n, lifecycle.interrupt) for n in (SIGINT, SIGHUP, SIGTERM)}
@@ -873,7 +873,7 @@ def main():
                 try:
                     with claimed.open() as file:
                         claimed.unlink()
-                        setup_env, command_env = json.load(file)
+                        setup_env, command_env, profile_command_env = json.load(file)
                 finally:
                     claimed.unlink(missing_ok=True)
         if not plan.get("copy_supplies_workdir"):
@@ -882,6 +882,7 @@ def main():
         if work:
             os.environ["COLAB_DRIVE"] = work["target"]
         setup_env = expand_profile_env(setup_env, os.environ)
+        command_env = expand_profile_env(profile_command_env, os.environ, "command.env") | command_env
         lifecycle.environment = os.environ | setup_env
         options = {"labels": plan["progress_labels"]} if "progress_labels" in plan else {}
         # Replaying hook diagnostics while the live renderer owns the
@@ -893,7 +894,7 @@ def main():
             # synchronous preflight already failed.
             sys.stdout.buffer.write(SETUP_LISTENING)
             sys.stdout.buffer.flush()
-            status, command_env = progress(lambda run: pipeline_setup(run, lifecycle, plan, drive, gate),
+            status, runtime_env, command_env, profile_command_env = progress(lambda run: pipeline_setup(run, lifecycle, plan, drive, gate),
                                            False, False, capture=True)
             send_setup_output(gate, lifecycle)
         else:
@@ -913,7 +914,7 @@ def main():
                 environment = {name: value for name, value in (lifecycle.environment | command_env).items()
                                if value is not None}
                 if owner:
-                    gate.send("run", os.getcwd(), command_env)
+                    gate.send("run", os.getcwd(), runtime_env, command_env, profile_command_env)
                     sent_result = True
                     status = gate.receive_status(lambda: lifecycle.interrupted)
                 else:
