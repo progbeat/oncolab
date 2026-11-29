@@ -265,7 +265,7 @@ class VolumeLifecycleTests(unittest.TestCase):
         started, stopped = Event(), Event()
         local = LocalVolumes({}, False)
         local.tokens = {"token": Mock(flushed=False)}
-        local.setup = Mock(side_effect=lambda _ssh, _target, steps, _private: steps)
+        local.setup = Mock(side_effect=lambda _ssh, _target, steps, _private, *, conditional: steps)
         local.keep_transport = Mock(return_value=True)
 
         def pending_copy(*_args, channels=None, **_kwargs):

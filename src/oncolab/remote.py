@@ -393,6 +393,10 @@ class TaskInput:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
 
+class SetupPreflightError(RuntimeError):
+    pass
+
+
 class Lifecycle:
     def __init__(self):
         self.setup = None
@@ -456,6 +460,9 @@ class Lifecycle:
             if result == 0:
                 self.check_services()
             status = result
+            return status
+        except SetupPreflightError as exc:
+            self.write_setup_output(remote_outcome("Setup failed", str(exc)))
             return status
         except asyncio.CancelledError:
             if not self.interrupted:
@@ -566,6 +573,56 @@ class Lifecycle:
         return released and not failed
 
 
+async def active_setup(setup, roots, environment):
+    """Resolve guards before admitting the dependencies of a skipped job."""
+    active, seen = {}, set()
+    pending = list(roots)
+    while pending:
+        wave = [name for name in dict.fromkeys(pending) if name not in seen]
+        seen.update(wave)
+
+        async def needed(name):
+            if check := setup[name].get("skip_if"):
+                try:
+                    result = await command_result(check, environment)
+                except OSError as exc:
+                    raise SetupPreflightError(f"setup.{name}.skip_if could not start: {exc.strerror}.") from exc
+                if result.returncode not in (0, 1):
+                    raise SetupPreflightError(f"setup.{name}.skip_if failed (exit {result.returncode}).")
+                return bool(result.returncode)
+            return True
+
+        probes = [asyncio.create_task(needed(name)) for name in wave]
+        try:
+            outcomes = await asyncio.gather(*probes)
+        except BaseException:
+            for probe in probes:
+                probe.cancel()
+            await asyncio.gather(*probes, return_exceptions=True)
+            raise
+        pending = []
+        for name, outcome in zip(wave, outcomes):
+            if outcome:
+                active[name] = setup[name]
+                pending.extend(setup[name]["needs"])
+    return {name: {**step, "needs": [dep for dep in step["needs"] if dep in active]}
+            for name, step in setup.items() if name in active}
+
+
+async def unconfirmed_unused_volume(configured, active, environment):
+    async def confirm(name, argv):
+        try:
+            result = await command_result(argv, environment, timeout=3)
+        except OSError:
+            return name
+        return name if result.returncode else None
+
+    outcomes = await asyncio.gather(*(confirm(name, step["unused_volume_flush"])
+                                      for name, step in configured.items()
+                                      if name not in active and "unused_volume_flush" in step))
+    return next((name for name in outcomes if name is not None), None)
+
+
 async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
     lifecycle = lifecycle or Lifecycle()
     tasks = {}
@@ -626,38 +683,84 @@ async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
             return result
         submit("copy", "Copying files…", copy, step={"copy_result": copy_result})
 
+    configured = plan["setup"]
+    setup = configured
+    if "setup_roots" in plan:
+        try:
+            try:
+                copy_status = await tasks["copy"] if copy_supplies_workdir else 0
+                setup = {} if copy_status else await active_setup(configured, plan["setup_roots"],
+                                                                 lifecycle.environment)
+                unconfirmed = await unconfirmed_unused_volume(configured, setup, lifecycle.environment)
+            except (SetupPreflightError, asyncio.CancelledError):
+                # The preflight failed before any remote volume could be mounted.
+                # Keep its diagnostic (or cancellation) even if the transport is gone.
+                await unconfirmed_unused_volume(configured, {}, lifecycle.environment)
+                raise
+            if copy_status:
+                return copy_status
+            if unconfirmed is not None:
+                raise SetupPreflightError(f"Could not confirm writeback for skipped volume {unconfirmed!r}.")
+        except BaseException:
+            for task in tasks.values():
+                task.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            raise
+
     drive_tasks = []
     bash = ["bash", "-eo", "pipefail", "-c"]
-    if drive:
-        drive.environment = drive_environment(lifecycle.environment if lifecycle.environment is not None else os.environ)
-        workdir_ready = ("copy",) if copy_supplies_workdir else ()
+    setup_mounts = {step.get("mount") for step in configured.values()}
+    active_mounts = {step.get("mount") for step in setup.values()}
+    explicit_mounts = set(plan.get("explicit_mounts", ()))
+    cli_mounts = [name for name in plan.get("mounts", {})
+                  if name not in active_mounts and (name not in setup_mounts or name in explicit_mounts)]
+    use_drive = drive and (cli_mounts or any("mount" in step for step in setup.values())
+                           or not plan.get("mounts"))
+    environment = lifecycle.environment if lifecycle.environment is not None else os.environ
+    workdir_ready = ("copy",) if copy_supplies_workdir else ()
 
-        def install(script):
-            return partial(command_result, [*bash, script], drive.environment)
+    installer_environment = drive_environment(environment)
 
-        submit("fuse", "Preparing FUSE…", install(FUSE), *workdir_ready)
-        submit("rclone", "Preparing rclone…", install(RCLONE), *workdir_ready)
+    async def install(script, executable=None):
+        result = await command_result([*bash, script], installer_environment)
+        if executable and not result.returncode and not shutil.which(executable, path=environment.get("PATH", os.defpath)):
+            raise RuntimeError(f"{executable} is not on the setup PATH; include ~/.local/bin and the system paths.")
+        return result
+
+    standards = {"std:fusermount3": ("fuse", "Preparing FUSE…", FUSE),
+                 "std:rclone": ("rclone", "Preparing rclone…", RCLONE)}
+
+    def setup_key(name):
+        return standards[name][0] if name in standards else f"setup:{name}"
+
+    for name, (key, description, script) in standards.items():
+        if use_drive or name in setup:
+            executable = name.removeprefix("std:") if name in setup else None
+            submit(key, description, partial(install, script, executable), *workdir_ready)
+    if use_drive:
+        drive.environment = installer_environment
         drive_dependencies = ("fuse", "rclone")
         if drive_config is not None:
             submit("drive-config", "Receiving Drive config…", drive_config)
             drive_dependencies += ("drive-config",)
         submit("rcd", "Starting Drive mounts…", drive.start, *drive_dependencies)
         drive_tasks.extend(("fuse", "rclone", "rcd"))
-        setup_mounts = {step.get("mount") for step in plan["setup"].values()}
-        for name, mount in plan["mounts"].items():
-            if name in setup_mounts:
-                continue
+        for name in cli_mounts:
+            mount = plan["mounts"][name]
+
             async def attach(mount=mount):
                 await drive.attach(mount)
             submit(name, f"Mounting {name.removeprefix('mounts.')}…", attach, "rcd",
                    step={"mount_target": mount["target"]})
             drive_tasks.append(name)
 
-    for name, step in plan["setup"].items():
-        dependencies = [f"setup:{dep}" for dep in step["needs"]]
+    for name, step in setup.items():
+        if name in standards:
+            continue
+        dependencies = [setup_key(dep) for dep in step["needs"]]
         if copy_supplies_workdir:
             dependencies.append("copy")
-        key = f"setup:{name}"
+        key = setup_key(name)
         if mount_key := step.get("mount"):
             mount = plan["mounts"][mount_key]
 
@@ -697,11 +800,11 @@ async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
 
     # Sealing the config can finish after an unrelated setup job. Model it
     # as a non-display prerequisite so its mount dependencies are not lost.
-    if drive and setup_event:
+    if use_drive and setup_event:
         setup_event("setup-job", "drive-seal", None, drive_tasks)
         setup_event("setup-active", "drive-seal", time.monotonic())
     try:
-        if drive:
+        if use_drive:
             try:
                 mount_results = ()
                 try:
@@ -723,6 +826,8 @@ async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
                 drive.seal()
             if setup_event:
                 setup_event("setup-done", "drive-seal", time.monotonic(), 0)
+        elif drive:
+            drive.seal()
         results = await asyncio.gather(*tasks.values(), return_exceptions=True)
     finally:
         for task in tasks.values():

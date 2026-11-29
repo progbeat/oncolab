@@ -15,6 +15,7 @@ import time
 import unicodedata
 from contextlib import ExitStack, contextmanager
 from importlib.resources import files
+from inspect import getsource
 from pathlib import Path
 from tempfile import mkdtemp
 from threading import Lock, Thread
@@ -22,6 +23,7 @@ from threading import Lock, Thread
 from .allocation import write_diagnostic
 from .config import directory_span
 from .diagnostics import outcome
+from .volume_hook import confirm_writeback
 
 
 # Internal hooks run on the Colab VM, independently of the user's PATH.
@@ -317,7 +319,7 @@ class LocalVolumes:
         self.stack.callback(thread.join)
         self.stack.callback(server.shutdown)
 
-    def setup(self, ssh, target, steps, private_dir):
+    def setup(self, ssh, target, steps, private_dir, *, conditional=False):
         if not self.exports:
             return steps
         setup_name = "local-volume-hooks"
@@ -346,6 +348,12 @@ class LocalVolumes:
                 step = {**step, "needs": [setup_name, *step["needs"]],
                         "argv": [SYSTEM_PYTHON, "-I", helper, "mount", *args],
                         "teardown": [SYSTEM_PYTHON, "-I", helper, "unmount", *args]}
+                if conditional and export in tokens:
+                    # An unused volume has no remote mount or installed helper, but
+                    # still needs to acknowledge its host's (empty) writeback queue.
+                    flush = ("import sys\nfrom urllib.request import ProxyHandler, Request, build_opener\n"
+                             + getsource(confirm_writeback) + "\nconfirm_writeback(*sys.argv[1:])")
+                    step["unused_volume_flush"] = [SYSTEM_PYTHON, "-I", "-c", flush, str(flush_port), tokens[export]]
             changed[name] = step
         return changed
 

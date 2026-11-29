@@ -847,6 +847,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             if volumes:
                 config["setup"] = await asyncio.to_thread(
                     volumes.setup, ssh, target, config["setup"], drive_stage + "-volumes",
+                    conditional="setup_roots" in config,
                 )
             return connected, await start_owner() if parallel and terminal_connect else True
 

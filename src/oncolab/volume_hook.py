@@ -15,6 +15,14 @@ def mounted(target):
     return None
 
 
+def confirm_writeback(flush_port, token):
+    opener = build_opener(ProxyHandler({}))
+    request = Request(f"http://127.0.0.1:{flush_port}/{token}", method="POST")
+    with opener.open(request, timeout=125) as response:
+        if response.status != 204:
+            raise ValueError("Host did not confirm volume writeback.")
+
+
 def run(action, target, port, mode, flush_port, token):
     match = mounted(target)
     ours = match and match[:2] == ("127.0.0.1:/", "nfs") and f"port={port}" in match[2]
@@ -36,11 +44,7 @@ def run(action, target, port, mode, flush_port, token):
             subprocess.run(["/usr/bin/umount", target], check=True, timeout=30, stdin=subprocess.DEVNULL)
         if mode == "rw":
             # The kernel's acknowledgement does not drain rclone's host-side VFS.
-            opener = build_opener(ProxyHandler({}))
-            request = Request(f"http://127.0.0.1:{flush_port}/{token}", method="POST")
-            with opener.open(request, timeout=125) as response:
-                if response.status != 204:
-                    raise ValueError("Host did not confirm volume writeback.")
+            confirm_writeback(flush_port, token)
 
 
 if __name__ == "__main__":
