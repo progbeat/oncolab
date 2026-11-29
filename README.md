@@ -54,8 +54,10 @@ Save a profile in `~/.config/oncolab/config.toml` or select one with `--config`.
 
 - [Set up tools before your command](https://github.com/progbeat/oncolab/blob/master/examples/setup.toml).
 - [Mount a Google Drive folder](https://github.com/progbeat/oncolab/blob/master/examples/work.toml).
-  Use a [dedicated rclone config](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#google-drive-mounts):
-  oncolab sends that file to the VM.
+  The example selects a [dedicated rclone config](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#google-drive-mounts).
+  Create it beside the profile with `rclone --config ./rclone-colab.conf config`.
+  oncolab sends the **entire selected file** to the VM, including any other
+  remotes or credentials in it.
 - [Browse more profiles](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#examples)
   for environment variables, multiple mounts, and custom setup.
 

@@ -153,9 +153,10 @@ step with `copy = "prepare.sh:-"` and run `["bash", "-s"]`.
    remotes you want to use on the VM. Choose OAuth scopes that grant only the
    access you need. `drive.file` is limited to files the app can access; use
    `drive.readonly` for read-only access to existing files.
-2. Copy [the one-folder profile](../examples/work.toml) to `work.toml`, substitute
-   your remote and folder, and run `oncolab --config work.toml -- ls /mnt/work`.
-   Set `[rclone].config` to use a dedicated file, or omit it to use the default.
+2. Copy [the one-folder profile](../examples/work.toml) beside your
+   `rclone-colab.conf`. It selects that file explicitly. Substitute your remote
+   and folder, then run `oncolab --config work.toml -- ls /mnt/work`. Change
+   `[rclone].config` to select a different file, or omit it to use the default.
 3. To write through a mount, use `readonly = false` (the default) **and** a remote
    whose OAuth grant permits writing to the intended files.
 
