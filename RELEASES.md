@@ -1,4 +1,5 @@
-# 0.4.0
-<!-- Bump: minor -->
-- Interactive setup shows a `Setting up…` timer with active jobs indented underneath. SSH progress finishes before the remote setup handoff. By default, completed rows disappear and preparation leaves no output before the command starts.
-- Use `--timings` to keep the elapsed times for successful VM creation, SSH connection, and setup on stderr. During setup, finished jobs stay visible only while they can still be on the dependency chain that determines when setup ends. After setup, only the jobs on that chain remain, with check marks and their own elapsed times. `--timings` does not enable debug logging or change the command's output.
+# 0.4.1
+<!-- Bump: patch -->
+- License oncolab under MIT and include the license in the wheel and source distribution.
+- Shorten the quick start, highlight common commands and add a port-forwarding example, and move detailed troubleshooting into its own guide.
+- Show how to extend the VM's `PATH` with an entrypoint, including what the shell's final label does.

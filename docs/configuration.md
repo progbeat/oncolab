@@ -20,6 +20,21 @@ trust the VM and the software running there. The official Colab CLI must be
 available as `colab` on PATH. Version 0.8.0 was used to test this release; the
 dependency is not pinned.
 
+## Retry and progress reference
+
+See [troubleshooting](troubleshooting.md) for fixes to common problems.
+Allocation retries temporary failures in lookup or creation, starting with a
+one-second delay. A server-provided `Retry-After` is never shortened.
+`COLAB_CLI_REQUEST_TIMEOUT`, `COLAB_CLI_RETRY_BACKOFF`, and
+`COLAB_CLI_ASSIGN_RETRIES` still apply; `--attempts` overrides the last one.
+Once the VM has been allocated, retryable SSH failures receive a fresh
+attempt budget on that VM. Key and host verification failures are not retried.
+
+Use `--timings` to retain completed phases on stderr. The setup summary
+keeps only the jobs on the dependency chain that determined when setup ended.
+Command output is unchanged. Setup commands show captured output on failure,
+service and readiness output stays quiet, and teardown output goes to stderr.
+
 ## Profiles
 
 No profile is loaded from the current project automatically. The default is
@@ -138,9 +153,10 @@ step with `copy = "prepare.sh:-"` and run `["bash", "-s"]`.
    remotes you want to use on the VM. Choose OAuth scopes that grant only the
    access you need. `drive.file` is limited to files the app can access; use
    `drive.readonly` for read-only access to existing files.
-2. Copy [the one-folder profile](../examples/work.toml) to `work.toml`, substitute
-   your remote and folder, and run `oncolab --config work.toml -- ls /mnt/work`.
-   Set `[rclone].config` to use a dedicated file, or omit it to use the default.
+2. Copy [the one-folder profile](../examples/work.toml) beside your
+   `rclone-colab.conf`. It selects that file explicitly. Substitute your remote
+   and folder, then run `oncolab --config work.toml -- ls /mnt/work`. Change
+   `[rclone].config` to select a different file, or omit it to use the default.
 3. To write through a mount, use `readonly = false` (the default) **and** a remote
    whose OAuth grant permits writing to the intended files.
 
@@ -204,17 +220,22 @@ public URL.
 
 An optional top-level `entrypoint` array prefixes the command arguments, like
 [Docker's exec form](https://docs.docker.com/reference/dockerfile/#entrypoint).
-Put it before the first TOML table. For example:
+Put it before the first TOML table. Use `[env]` for fixed environment variables.
+Use an entrypoint when you need to extend a value from the VM, such as `PATH`:
 
 ```toml
-entrypoint = ["sh", "-c", 'export MY_VAR=value; exec "$@"', "oncolab"]
+entrypoint = ["sh", "-c", 'export PATH="/content/tools/bin:$PATH"; exec "$@"', "entrypoint"]
 ```
 
-The last item becomes the shell's `$0`. A wrapper script can instead be
-installed by setup and invoked as `entrypoint = ["/path/to/runner"]`; finish
-the wrapper with `exec "$@"`. A wrapper can switch users, but default root-owned
-FUSE mounts are not accessible to the new UID. Changing only `HOME` does not
-change the UID.
+The shell expands `$PATH` on the VM and `exec "$@"` runs the command you passed
+to oncolab, with its arguments intact. The final `"entrypoint"` is a label,
+not an executable. `sh -c` takes that slot as `$0`; without it, the first
+word of your command would go there instead of into `"$@"`.
+
+A wrapper script can instead be installed by setup and invoked as
+`entrypoint = ["/path/to/runner"]`; finish the wrapper with `exec "$@"`.
+A wrapper can switch users, but default root-owned FUSE mounts are not
+accessible to the new UID.
 
 ## Examples
 
@@ -224,7 +245,7 @@ change the UID.
 | [work.toml](../examples/work.toml) | Mounts one Drive folder read-only. |
 | [drive.toml](../examples/drive.toml) | Mounts two folders with distinct read/write settings. Create `rclone-colab.conf` beside the profile or set `[rclone].config` to an existing file. |
 | [git-on.toml](../examples/git-on.toml) | Prepares Git and Git-on alongside a Drive mount, as in the demo. Set `[rclone].config` as in the two-folder example, adapt the mount, and review the install commands before use. |
-| [home.toml](../examples/home.toml) | Creates a directory and sets `HOME` for your command. |
+| [path.toml](../examples/path.toml) | Installs a small script and adds its directory to the command’s `PATH`. |
 | [showcase.toml](../examples/showcase.toml) | Demonstrates the configuration format, including per-task copies, a managed process, readiness, and teardown. The input files are illustrative and not bundled. The comment about `-v` describes future work. |
 
 ## Security and cleanup
