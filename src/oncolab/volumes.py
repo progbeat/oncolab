@@ -119,7 +119,7 @@ def state_filter(root, source):
             directories = [root, *root.parents[:depth - 1]]
             relative = "/".join(stored_directory_name(path) for path in reversed(directories))
             literal = re.sub(r"([\\*?\[\]{}])", r"\\\1", relative)
-            return ["--ignore-case", "--exclude", f"/{literal}/**"]
+            return ["--exclude", f"/{literal}/**"]
     raise OSError("Could not locate oncolab's private writeback state directory relative to the export.")
 
 

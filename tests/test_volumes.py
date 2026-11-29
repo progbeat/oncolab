@@ -184,7 +184,7 @@ class VolumeLifecycleTests(unittest.TestCase):
                   patch("oncolab.volumes.Export") as export):
                 with LocalVolumes({"home": volume}, False):
                     self.assertEqual(export.call_args.args[-1],
-                                     ["--ignore-case", "--exclude", r"/.local/state\[one\]/oncolab/volumes/**"])
+                                     ["--exclude", r"/.local/state\[one\]/oncolab/volumes/**"])
 
     def test_state_filter_uses_the_spelling_rclone_sees_on_disk(self):
         with tempfile.TemporaryDirectory() as name:
@@ -196,7 +196,7 @@ class VolumeLifecycleTests(unittest.TestCase):
                 self.skipTest("filesystem does not resolve equivalent Unicode names")
             actual = next(source.iterdir()).name
             self.assertEqual(state_filter((alias / "oncolab/volumes").resolve(), source),
-                             ["--ignore-case", "--exclude", f"/{actual}/oncolab/volumes/**"])
+                             ["--exclude", f"/{actual}/oncolab/volumes/**"])
 
     def test_state_filter_disallows_exporting_root_or_children_only(self):
         with tempfile.TemporaryDirectory() as name:
