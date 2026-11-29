@@ -24,6 +24,32 @@ from .diagnostics import outcome
 
 
 RECOVERY_SECONDS = 600
+# Keep exporters alive until the independently timed mux close has run.
+EXPORT_GRACE_SECONDS = 30
+CLOSE_TRANSPORT = """import json, os, subprocess, sys, time
+deadline = time.monotonic() + int(sys.argv[1])
+forwards = json.loads(sys.argv[2])
+target, mux = sys.argv[3], sys.argv[4:]
+def control(*args):
+    try:
+        return subprocess.run(mux + list(args) + [target], stdin=subprocess.DEVNULL,
+                              timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+while time.monotonic() < deadline:
+    for pid, binding in forwards[:]:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            if not control("cancel", "-R", binding):
+                control("exit")
+                sys.exit(1)
+            forwards.remove([pid, binding])
+    if not forwards:
+        break
+    time.sleep(1)
+control("exit")
+"""
 
 # A closed owner pipe ends the export, unless an orderly exit granted it a
 # short recovery lease alongside the matching SSH control connection.
@@ -139,7 +165,7 @@ class Export:
     def lease(self):
         if self.process.poll() is not None:
             raise OSError("The local volume server has already stopped.")
-        self.process.stdin.write(f"{RECOVERY_SECONDS}\n".encode())
+        self.process.stdin.write(f"{RECOVERY_SECONDS + EXPORT_GRACE_SECONDS}\n".encode())
         self.process.stdin.flush()
         self.leased = True
 
@@ -179,6 +205,9 @@ class LocalVolumes:
         self.state = None
         self.temporary = None
         self.kept_transport = None
+        self.forwarded_flush_port = None
+        self.forwarded_exports = {}
+        self.recovery_command = None
         self.stack = ExitStack()
 
     def __enter__(self):
@@ -264,10 +293,13 @@ class LocalVolumes:
             "teardown": ["python3", "-c", "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", private_dir],
         }}
         flush_port = reverse_port(ssh, target, self.flush_port) if self.tokens else 0
+        self.forwarded_flush_port = flush_port or None
         tokens = {export: token for token, export in self.tokens.items()}
+        self.forwarded_exports = {}
         for name, step in steps.items():
             if export := self.exports.get(name):
                 port = reverse_port(ssh, target, export.port)
+                self.forwarded_exports[name] = port
                 volume = export.volume
                 args = [volume["target"], str(port), "ro" if volume["read_only"] else "rw",
                         str(flush_port), tokens.get(export, "")]
@@ -297,49 +329,67 @@ class LocalVolumes:
     def keep_transport(self, ssh, target, directory):
         if not self.unconfirmed:
             return False
+        mux = [*ssh, "-o", "ProxyCommand=false", "-O"]
+        quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+
+        def cancel(remote, local):
+            binding = f"127.0.0.1:{remote}:127.0.0.1:{local}"
+            return subprocess.run([*mux, "cancel", "-R", binding, target], timeout=4, **quiet).returncode == 0
+
+        leased = {}
         try:
-            result = subprocess.run([*ssh, "-o", "ProxyCommand=false", "-O", "check", target],
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, timeout=2)
+            if subprocess.run([*mux, "check", target], timeout=2, **quiet).returncode:
+                return False
+            if self.forwarded_flush_port and not cancel(self.forwarded_flush_port, self.flush_port):
+                return False  # The in-process flush listener does not outlive oncolab.
+            for name, export in self.exports.items():
+                remote = self.forwarded_exports[name]
+                try:
+                    export.lease()
+                except OSError:
+                    if not cancel(remote, export.port):
+                        return False
+                else:
+                    leased[name] = export
+            if not any(not ex.flushed and ex.cache is not None for ex in leased.values()):
+                return False
+
+            # A new recovery shell can reset the mux idle timer. Close it at
+            # the original deadline; cancel individual ports if an exporter dies.
+            bindings = [[ex.process.pid, f"127.0.0.1:{self.forwarded_exports[name]}:127.0.0.1:{ex.port}"]
+                        for name, ex in leased.items()]
+            control = Path(directory) / "ssh"
+            command = shlex.join(["ssh", "-F", os.devnull, "-S", str(control),
+                                  "-o", "ProxyCommand=false", "root@colab-runtime"])
+            (self.state / "transport.json").write_text(json.dumps({
+                "ssh": command, "recovery_seconds": RECOVERY_SECONDS,
+                "rclone_sockets": {name: str(ex.rc_path) for name, ex in leased.items() if ex.cache is not None},
+            }, indent=2) + "\n")
+            subprocess.Popen([sys.executable, "-c", CLOSE_TRANSPORT, str(RECOVERY_SECONDS),
+                              json.dumps(bindings), target, *mux], start_new_session=True, **quiet)
         except (OSError, subprocess.SubprocessError):
             return False
-        if result.returncode:
-            return False
         self.kept_transport = Path(directory)
+        self.recovery_command = command
         return True
 
     def __exit__(self, *exc):
-        leased = False
         try:
-            if self.kept_transport is not None and self.unconfirmed:
-                leased = True
-                try:
-                    for export in self.exports.values():
-                        export.lease()
-                    control = self.kept_transport / "ssh"
-                    command = shlex.join(["ssh", "-F", os.devnull, "-S", str(control),
-                                          "-o", "ProxyCommand=false", "root@colab-runtime"])
-                    (self.state / "transport.json").write_text(json.dumps({
-                        "ssh": command, "recovery_seconds": RECOVERY_SECONDS,
-                        "rclone_sockets": {name: str(ex.rc_path) for name, ex in self.exports.items()
-                                           if ex.cache is not None},
-                    }, indent=2) + "\n")
-                    write_diagnostic(outcome("Volume recovery available",
-                                             f"Connection retained for up to {RECOVERY_SECONDS // 60} minutes. "
-                                             f"Reconnect with: {command}", color=self.color))
-                except OSError:
-                    write_diagnostic(outcome("Volume recovery unavailable",
-                                             "Could not preserve the local export or recovery instructions.",
-                                             color=self.color))
+            if self.recovery_command is not None:
+                write_diagnostic(outcome("Volume recovery available",
+                                         f"Connection retained for up to {RECOVERY_SECONDS // 60} minutes. "
+                                         f"Reconnect with: {self.recovery_command}", color=self.color))
+            else:
+                for export in self.exports.values():
+                    export.leased = False
+                if self.state:
+                    (self.state / "transport.json").unlink(missing_ok=True)
         finally:
             try:
                 self.stack.close()
             finally:
-                if not leased:
-                    if self.temporary:
-                        shutil.rmtree(self.temporary, ignore_errors=True)
-                    if self.kept_transport:
-                        shutil.rmtree(self.kept_transport, ignore_errors=True)
+                if self.temporary and self.kept_transport is None:
+                    shutil.rmtree(self.temporary, ignore_errors=True)
                 if self.state:
                     if self.unconfirmed:
                         write_diagnostic(outcome("Volume writes unconfirmed", f"Kept the local cache at {self.state}.",

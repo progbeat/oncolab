@@ -177,15 +177,22 @@ class VolumeLifecycleTests(unittest.TestCase):
             d = Path(name)
             local = LocalVolumes({}, False)
             local.state = d
-            export = Mock(flushed=False, cache=d, rc_path=d / "rclone.sock")
+            export = Mock(flushed=False, cache=d, rc_path=d / "rclone.sock", port=8100)
+            export.process.pid = 123
+            local.forwarded_exports = {"data": 9100}
             local.exports = {"data": export}
             local.tokens = {"token": export}
             with local.transport_directory() as directory:
-                with patch("oncolab.volumes.subprocess.run", return_value=Mock(returncode=0)) as probe:
+                with (patch("oncolab.volumes.subprocess.run", return_value=Mock(returncode=0)) as probe,
+                      patch("oncolab.volumes.subprocess.Popen") as timer):
                     self.assertFalse(local.keep_transport(["ssh"], "VM", directory))
                     probe.assert_not_called()
                     local.dispatched = True
+                    local.forwarded_flush_port = 9001
+                    local.flush_port = 8001
                     self.assertTrue(local.keep_transport(["ssh"], "VM", directory))
+                    self.assertIn("127.0.0.1:9001:127.0.0.1:8001", probe.call_args.args[0])
+                    self.assertEqual(timer.call_args.args[0][-1], "-O")
             try:
                 with patch("oncolab.volumes.write_diagnostic"):
                     local.__exit__(None, None, None)
@@ -239,3 +246,24 @@ class VolumeLifecycleTests(unittest.TestCase):
         self.assertTrue(stopped.is_set())
         local.keep_transport.assert_called_once()
         self.assertFalse(any("-O" in c.args[0] and "exit" in c.args[0] for c in run.call_args_list))
+
+    def test_recovery_keeps_writable_export_if_another_export_stopped(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            local = LocalVolumes({}, False)
+            local.state = root
+            local.dispatched = True
+            dead = Mock(port=8001, cache=None)
+            dead.lease.side_effect = OSError("stopped")
+            live = Mock(port=8002, cache=root, flushed=False, rc_path=root / "live.sock")
+            live.process.pid = 234
+            local.exports = {"dead": dead, "live": live}
+            local.tokens = {"live-token": live}
+            local.forwarded_exports = {"dead": 9001, "live": 9002}
+            with (patch("oncolab.volumes.subprocess.run", return_value=Mock(returncode=0)) as mux,
+                  patch("oncolab.volumes.subprocess.Popen") as timer):
+                self.assertTrue(local.keep_transport(["ssh"], "VM", root))
+            self.assertIn("127.0.0.1:9001:127.0.0.1:8001", mux.call_args.args[0])
+            live.lease.assert_called_once()
+            self.assertIn("127.0.0.1:9002:127.0.0.1:8002", timer.call_args.args[0][4])
+            self.assertNotIn("dead", (root / "transport.json").read_text())
