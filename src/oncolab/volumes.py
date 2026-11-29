@@ -278,8 +278,12 @@ class LocalVolumes:
         return changed
 
     @property
+    def has_unflushed_writes(self):
+        return any(not ex.flushed for ex in self.tokens.values())
+
+    @property
     def unconfirmed(self):
-        return self.dispatched and any(not ex.flushed for ex in self.tokens.values())
+        return self.dispatched and self.has_unflushed_writes
 
     @contextmanager
     def transport_directory(self):

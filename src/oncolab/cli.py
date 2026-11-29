@@ -762,8 +762,6 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             # The first exec publishes its socket; setup can then overlap the
             # config transfer and the second exec as before.
             attempted.set()
-            if volumes:
-                volumes.dispatched = True
             owner_code = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config)])
             try:
                 owner = sp.Popen(
@@ -845,8 +843,6 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 summary_reader.start()
             if not parallel:
                 payload = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config), *command])
-            if volumes:
-                volumes.dispatched = True
             # No replay after dispatch becomes possible: a lost mux response
             # does not establish whether the remote runner launched.
             attempted.set()
@@ -903,11 +899,16 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     transfer_errors = task_upload.result()
                 if transfer_errors:
                     status = status or 1
-            if volumes and volumes.unconfirmed:
+            if volumes and attempted.is_set() and volumes.has_unflushed_writes:
                 status = status or 125
             return status, False
         finally:
             summary_stop.set()
+            if volumes:
+                # Use the same dispatch proof as the SSH retry/release logic.
+                # A definite mux refusal (or missing bootstrap executable)
+                # cannot leave a running volume to recover.
+                volumes.dispatched = attempted.is_set()
             try:
                 close_master(recover=True)
             finally:

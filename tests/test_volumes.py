@@ -175,12 +175,14 @@ class VolumeLifecycleTests(unittest.TestCase):
             d = Path(name)
             local = LocalVolumes({}, False)
             local.state = d
-            local.dispatched = True
             export = Mock(flushed=False, cache=d, rc_path=d / "rclone.sock")
             local.exports = {"data": export}
             local.tokens = {"token": export}
             with local.transport_directory() as directory:
-                with patch("oncolab.volumes.subprocess.run", return_value=Mock(returncode=0)):
+                with patch("oncolab.volumes.subprocess.run", return_value=Mock(returncode=0)) as probe:
+                    self.assertFalse(local.keep_transport(["ssh"], "VM", directory))
+                    probe.assert_not_called()
+                    local.dispatched = True
                     self.assertTrue(local.keep_transport(["ssh"], "VM", directory))
             try:
                 with patch("oncolab.volumes.write_diagnostic"):
