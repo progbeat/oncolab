@@ -9,7 +9,7 @@ from unittest.mock import Mock, call, patch
 from oncolab import cli, volume_hook
 from oncolab.cli import CopyChannels, prepare_copies
 from oncolab.config import ConfigError, plan
-from oncolab.volumes import Export, LocalVolumes, reverse_port
+from oncolab.volumes import Export, LocalVolumes, reverse_port, state_filter
 
 
 class VolumePlanTests(unittest.TestCase):
@@ -91,8 +91,11 @@ class VolumeLifecycleTests(unittest.TestCase):
             tasks = local.setup(["ssh"], "VM", steps, "/dev/shm/fixture")
         self.assertEqual(forward.call_args_list, [call(["ssh"], "VM", 8000), call(["ssh"], "VM", 9000)])
         self.assertEqual(tasks["data"]["needs"], ["local-volume-hooks", "prepare"])
+        for step in (tasks["local-volume-hooks"], tasks["data"]):
+            for hook in ("argv", "teardown"):
+                self.assertEqual(step[hook][:2], ["/usr/bin/python3", "-I"])
         self.assertEqual(tasks["data"]["teardown"], [
-            "python3", "/dev/shm/fixture/volume.py", "unmount", "/mnt/data", "9001", "rw", "8001", "one-run-token",
+            "/usr/bin/python3", "-I", "/dev/shm/fixture/volume.py", "unmount", "/mnt/data", "9001", "rw", "8001", "one-run-token",
         ])
         self.assertEqual(steps["data"], {"needs": ["prepare"]})
 
@@ -123,12 +126,22 @@ class VolumeLifecycleTests(unittest.TestCase):
                 sequence.append("flush") or opener.return_value.open.return_value
             )
             volume_hook.run("unmount", "/mnt/data", "9001", "rw", "9002", "token")
-            self.assertEqual(sequence, ["sync", "umount", "flush"])
+            self.assertEqual(sequence, ["/usr/bin/sync", "/usr/bin/umount", "flush"])
             command.side_effect = OSError("busy")
             opener.reset_mock()
             with self.assertRaises(OSError):
                 volume_hook.run("unmount", "/mnt/data", "9001", "rw", "9002", "token")
             opener.assert_not_called()
+
+    def test_mount_uses_system_mount_with_restricted_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = str(Path(directory).resolve() / "mount")
+            with (patch.dict(os.environ, {"PATH": "/opt/venv/bin"}),
+                  patch.object(volume_hook, "mounted", return_value=None),
+                  patch.object(volume_hook.subprocess, "run") as command):
+                volume_hook.run("mount", target, "9001", "ro", "0", "")
+                self.assertEqual(command.call_args.args[0][0], "/usr/bin/mount")
+                self.assertEqual(command.call_args.args[0][-1], target)
 
     def test_reverse_port_never_uses_non_numeric_output(self):
         with patch("oncolab.volumes.subprocess.run", return_value=Mock(returncode=0, stdout="not a port")):
@@ -161,16 +174,30 @@ class VolumeLifecycleTests(unittest.TestCase):
                 export.drain()
         self.assertFalse(export.flushed)
 
-    def test_never_exports_the_private_writeback_root(self):
+    def test_hides_writeback_state_when_exporting_an_ancestor(self):
         with tempfile.TemporaryDirectory() as name:
-            volume = {"source": str(Path(name).resolve()), "target": "/mnt/data", "read_only": True}
-            with (patch.dict("os.environ", {"XDG_STATE_HOME": name}),
+            source = Path(name).resolve()
+            state = source / ".local/state[one]"
+            volume = {"source": str(source), "target": "/mnt/data", "read_only": True}
+            with (patch.dict("os.environ", {"XDG_STATE_HOME": str(state)}),
                   patch("oncolab.volumes.shutil.which", return_value="/rclone"),
                   patch("oncolab.volumes.Export") as export):
-                with self.assertRaisesRegex(OSError, "overlaps.*private writeback"):
-                    with LocalVolumes({"root": volume}, False):
-                        self.fail("the export must not start")
-                export.assert_not_called()
+                with LocalVolumes({"home": volume}, False):
+                    self.assertEqual(export.call_args.args[-1],
+                                     ["--ignore-case", "--exclude", r"/.local/state\[one\]/oncolab/volumes/**"])
+
+    def test_state_filter_disallows_exporting_root_or_children_only(self):
+        with tempfile.TemporaryDirectory() as name:
+            source = Path(name).resolve()
+            state = source / "oncolab/volumes"
+            child = state / "session"
+            child.mkdir(parents=True)
+            project = source / "project"
+            project.mkdir()
+            self.assertEqual(state_filter(state, project), [])
+            for path in (state, child):
+                with self.subTest(path=path), self.assertRaisesRegex(OSError, "private writeback"):
+                    state_filter(state, path)
 
     def test_keeps_transport_and_export_when_writes_unconfirmed(self):
         with tempfile.TemporaryDirectory() as name:

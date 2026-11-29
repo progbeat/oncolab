@@ -19,10 +19,12 @@ from tempfile import mkdtemp
 from threading import Lock, Thread
 
 from .allocation import write_diagnostic
-from .config import directories_overlap, directory_span
+from .config import directory_span
 from .diagnostics import outcome
 
 
+# Internal hooks run on the Colab VM, independently of the user's PATH.
+SYSTEM_PYTHON = "/usr/bin/python3"
 RECOVERY_SECONDS = 600
 # Keep exporters alive until the independently timed mux close has run.
 EXPORT_GRACE_SECONDS = 30
@@ -90,8 +92,23 @@ class UnixHTTP(http.client.HTTPConnection):
         self.sock = client
 
 
+def state_filter(root, source):
+    root_id, root_ancestors = directory_span(root)
+    source_id, source_ancestors = directory_span(source)
+    if root_id == source_id or root_id in source_ancestors:
+        raise OSError("A local volume cannot export oncolab's private writeback state directory.")
+    if source_id not in root_ancestors:
+        return []
+    for ancestor in root.parents:
+        if ancestor.samefile(source):
+            relative = root.relative_to(ancestor).as_posix()
+            literal = re.sub(r"([\\*?\[\]{}])", r"\\\1", relative)
+            return ["--ignore-case", "--exclude", f"/{literal}/**"]
+    raise OSError("Could not locate oncolab's private writeback state directory relative to the export.")
+
+
 class Export:
-    def __init__(self, rclone, volume, temporary, cache):
+    def __init__(self, rclone, volume, temporary, cache, filter_args):
         self.volume = volume
         self.rc_path = temporary / "rc.sock"
         self.cache = cache
@@ -106,7 +123,7 @@ class Export:
         with log.open("wb") as output:
             self.process = subprocess.Popen(
                 [sys.executable, "-c", SUPERVISE, rclone, "serve", "nfs",
-                 "--config", os.devnull, "--addr", "127.0.0.1:0", *options, volume["source"]],
+                 "--config", os.devnull, "--addr", "127.0.0.1:0", *options, *filter_args, volume["source"]],
                 stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
                 # Keep the host cache alive while the foreground command handles Ctrl+C.
                 start_new_session=True,
@@ -219,9 +236,9 @@ class LocalVolumes:
         try:
             root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "oncolab/volumes"
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            state_span = directory_span(root.resolve())
-            if any(directories_overlap(state_span, directory_span(Path(v["source"]))) for v in self.plans.values()):
-                raise OSError("A local volume overlaps oncolab's private writeback state directory.")
+            root = root.resolve()
+            filters = {name: state_filter(root, Path(volume["source"]))
+                       for name, volume in self.plans.items()}
             tmp = self.temporary = Path(mkdtemp(prefix="oc-vol-", dir="/tmp"))
             if any(not volume["read_only"] for volume in self.plans.values()):
                 self.state = Path(mkdtemp(prefix="session-", dir=root))
@@ -231,7 +248,7 @@ class LocalVolumes:
                 cache = self.state / str(number) if not volume["read_only"] else None
                 if cache is not None:
                     cache.mkdir(mode=0o700)
-                export = self.exports[name] = Export(rclone, volume, directory, cache)
+                export = self.exports[name] = Export(rclone, volume, directory, cache, filters[name])
                 self.stack.callback(export.close)
             if self.state:
                 (self.state / "recovery.json").write_text(json.dumps({
@@ -289,8 +306,8 @@ class LocalVolumes:
                   "p.parent.mkdir(mode=0o700); p.write_text(sys.argv[2])")
         changed = {setup_name: {
             "description": "Preparing local volume mounts…", "needs": [],
-            "argv": ["python3", "-c", create, helper, source],
-            "teardown": ["python3", "-c", "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", private_dir],
+            "argv": [SYSTEM_PYTHON, "-I", "-c", create, helper, source],
+            "teardown": [SYSTEM_PYTHON, "-I", "-c", "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", private_dir],
         }}
         flush_port = reverse_port(ssh, target, self.flush_port) if self.tokens else 0
         self.forwarded_flush_port = flush_port or None
@@ -304,8 +321,8 @@ class LocalVolumes:
                 args = [volume["target"], str(port), "ro" if volume["read_only"] else "rw",
                         str(flush_port), tokens.get(export, "")]
                 step = {**step, "needs": [setup_name, *step["needs"]],
-                        "argv": ["python3", helper, "mount", *args],
-                        "teardown": ["python3", helper, "unmount", *args]}
+                        "argv": [SYSTEM_PYTHON, "-I", helper, "mount", *args],
+                        "teardown": [SYSTEM_PYTHON, "-I", helper, "unmount", *args]}
             changed[name] = step
         return changed
 

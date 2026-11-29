@@ -87,8 +87,11 @@ confirming the writes are on the host. If the transport is already lost or
 expires, the local cache can only contain bytes already received.
 
 The reported cache directory may contain private file data. Do not remove
-it until you have recovered or discarded those writes. An export cannot
-overlap oncolab's private writeback state directory.
+it until you have recovered or discarded those writes. When a volume contains
+oncolab's private writeback directory, rclone hides that subtree automatically.
+You cannot export the private directory itself or one of its subdirectories.
+This filter does not protect the cache if a parent directory is renamed on a
+writable volume. Mount your whole home only into an environment you trust.
 
 ## Profiles
 

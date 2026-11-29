@@ -25,15 +25,15 @@ def run(action, target, port, mode, flush_port, token):
         path.mkdir(parents=True, exist_ok=True)
         options = (f"vers=3,tcp,mountproto=tcp,nolock,noresvport,nosuid,nodev,{mode},"
                    f"addr=127.0.0.1,mountaddr=127.0.0.1,port={port},mountport={port}")
-        subprocess.run(["mount", "-i", "-t", "nfs", "-o", options, "127.0.0.1:/", target],
+        subprocess.run(["/usr/bin/mount", "-i", "-t", "nfs", "-o", options, "127.0.0.1:/", target],
                        check=True, timeout=20, stdin=subprocess.DEVNULL)
     else:
         if match and not ours:
             raise ValueError("Volume target is no longer the expected mount; refusing to unmount it.")
         if ours:
             if mode == "rw":
-                subprocess.run(["sync", "-f", target], check=True, timeout=30, stdin=subprocess.DEVNULL)
-            subprocess.run(["umount", target], check=True, timeout=30, stdin=subprocess.DEVNULL)
+                subprocess.run(["/usr/bin/sync", "-f", target], check=True, timeout=30, stdin=subprocess.DEVNULL)
+            subprocess.run(["/usr/bin/umount", target], check=True, timeout=30, stdin=subprocess.DEVNULL)
         if mode == "rw":
             # The kernel's acknowledgement does not drain rclone's host-side VFS.
             opener = build_opener(ProxyHandler({}))
