@@ -52,9 +52,8 @@ a minimal reproduction, and the user impact. Assess whether the code can be
 simpler without losing functionality or performance.
 
 Assess whether the tests are minimal. For bug fixes, check that the minimal
-repro fails for the expected reason before the fix and passes after it. If
-tests can be removed or combined without losing meaningful coverage, explain
-what would still cover the behavior. If none can, say so.
+repro fails for the expected reason before the fix and passes after it. Flag
+redundant tests only when you can explain how coverage would be preserved.
 
 Summarize the overall impact and verification limits. Separate blockers from
 suggestions. End with APPROVE or REQUEST CHANGES.
