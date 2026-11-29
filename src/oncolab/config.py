@@ -139,25 +139,28 @@ def directories_overlap(left, right):
 def launch_settings(root, profile):
     from .env import parse_config_env
 
-    base = table(root.get("command", {}), ("needs", "env", "entrypoint"), "command")
+    base = table(root.get("launch", {}), ("needs", "env", "entrypoint"), "launch")
     if "entrypoint" in base and "entrypoint" in root:
-        raise ConfigError("Use either entrypoint or command.entrypoint, not both")
+        raise ConfigError("Use either top-level entrypoint or launch.entrypoint, not both")
     profiles = root.get("profiles", {})
     if not isinstance(profiles, dict):
         raise ConfigError("profiles must be a table")
     if profile is not None and profile not in profiles:
         raise ConfigError(f"Unknown profile {profile!r}")
     where = f"profiles.{profile}"
-    overlay = table(profiles[profile], ("workdir", "ports", "env", "command"), where) if profile is not None else {}
-    overrides = table(overlay.get("command", {}), ("needs", "env", "entrypoint"), where + ".command")
+    overlay = profiles[profile] if profile is not None else {}
+    if isinstance(overlay, dict) and "command" in overlay:
+        raise ConfigError(f"Profile {profile!r}: rename the command table to launch")
+    table(overlay, ("workdir", "ports", "env", "launch"), where)
+    overrides = table(overlay.get("launch", {}), ("needs", "env", "entrypoint"), where + ".launch")
 
     def merged_env(base, override, name):
         return (parse_config_env(base.get("env", {}), name)
                 | parse_config_env(override.get("env", {}), where + "." + name))
 
     command = base | overrides
-    command["env"] = (parse_config_env(base.get("env", {}), "command.env")
-                      | parse_config_env(overrides.get("env", {}), where + ".command.env"))
+    command["env"] = (parse_config_env(base.get("env", {}), "launch.env")
+                      | parse_config_env(overrides.get("env", {}), where + ".launch.env"))
     command.setdefault("entrypoint", root.get("entrypoint", []))
     return (
         root | overlay, command, merged_env(root, overlay, "env"),
@@ -174,10 +177,10 @@ def selected_setup(entries, command, cli_needs, cli_volume_names):
                       "teardown", "copy", "mount", "volume"), where)
         graph[name] = strings(entry.get("needs", []), f"{where}.needs")
     graph.update((name, []) for name in cli_volume_names)
-    roots = strings(command["needs"], "command.needs") if "needs" in command else list(entries)
+    roots = strings(command["needs"], "launch.needs") if "needs" in command else list(entries)
     for name in roots:
         if name not in entries:
-            raise ConfigError(f"command.needs: unknown setup step {name!r}")
+            raise ConfigError(f"launch.needs: unknown setup step {name!r}")
     for group in cli_needs:
         for selector in group.split(","):
             selector = selector.strip()
@@ -219,7 +222,9 @@ def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=None, cli
     if "mounts" in root:
         raise ConfigError("Legacy [mounts.*] entries must be migrated to [setup.<name>].mount. "
                           "Select a dedicated [rclone].config: oncolab transfers the whole file.")
-    table(root, ("rclone", "setup", "entrypoint", "ssh", "workdir", "env", "ports", "command", "profiles"), str(path))
+    if "command" in root:
+        raise ConfigError("Rename [command] to [launch]")
+    table(root, ("rclone", "setup", "entrypoint", "ssh", "workdir", "env", "ports", "launch", "profiles"), str(path))
     root, command, env = launch_settings(root, profile)
     workdir = PurePosixPath(string(root.get("workdir", "/content"), "workdir"))
     if workdir.anchor != "/" or ".." in workdir.parts:

@@ -919,7 +919,7 @@ def main():
                     takeover()
                     try:
                         expanded = expand_profile_env(profile_command_env, os.environ | {"PATH": ssh_path},
-                                                      "command.env")
+                                                      "launch.env")
                     except RuntimeError as exc:
                         report("Command could not start", str(exc))
                         status = 1

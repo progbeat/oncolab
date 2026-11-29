@@ -60,9 +60,9 @@ entrypoint = ["env", "BASE=1"]
 [env]
 SHARED = "base"
 KEEP = "yes"
-[command]
+[launch]
 needs = ["basic"]
-[command.env]
+[launch.env]
 MODE = "base"
 KEEP = "command"
 [profiles.web]
@@ -70,10 +70,10 @@ ports = []
 workdir = "/content/web"
 [profiles.web.env]
 SHARED = "web"
-[profiles.web.command]
+[profiles.web.launch]
 needs = ["node"]
 entrypoint = []
-[profiles.web.command.env]
+[profiles.web.launch.env]
 MODE = "web"
 [setup.basic]
 run = "true"
@@ -102,7 +102,7 @@ run = "true"
 
     def test_unselected_named_resources_do_not_resolve_local_inputs(self):
         text = """
-[command]
+[launch]
 needs = []
 [setup.drive]
 mount = { source = "remote:path", target = "/mnt/drive" }
@@ -129,15 +129,18 @@ needs = ["local-volume-1"]
 """
         config, *_ = self.parse(text, cli_volumes=[f"{tempfile.gettempdir()}:/mnt/explicit:ro"])
         self.assertEqual(list(config["setup"]), ["local-volume-1", "inspect"])
-        skipped, *_ = self.parse("[command]\nneeds = []\n" + text)
+        skipped, *_ = self.parse("[launch]\nneeds = []\n" + text)
         self.assertEqual(skipped["setup"], {})
 
     def test_invalid_launch_selectors(self):
         for config, options, message in (
             ("", {"profile": "missing"}, "Unknown profile"),
             ("", {"cli_needs": ["apt-*"]}, "no setup steps match"),
-            ("[command]\nneeds = ['missing']", {}, "unknown setup step"),
-            ("entrypoint = []\n[command]\nentrypoint = []", {}, "not both"),
+            ("[launch]\nneeds = ['missing']", {}, "unknown setup step"),
+            ("entrypoint = []\n[launch]\nentrypoint = []", {}, "not both"),
+            ("[command.env]\nNAME = 'value'", {}, r"Rename \[command\] to \[launch\]"),
+            ('[profiles."batch.gpu".command]\nneeds = []', {"profile": "batch.gpu"},
+             "Profile 'batch.gpu': rename the command table to launch"),
         ):
             with self.subTest(config=config, options=options), self.assertRaisesRegex(ConfigError, message):
                 self.parse(config, **options)
@@ -309,7 +312,7 @@ class Teardown(unittest.TestCase):
                 self.assertTrue((root / "setup").exists(), diagnostics)
                 self.assertTrue((root / "teardown").exists())
                 self.assertFalse((root / "payload").exists())
-                self.assertIn("[Command could not start] [command.env].VALUE", diagnostics)
+                self.assertIn("[Command could not start] [launch.env].VALUE", diagnostics)
             release.assert_called_once_with()
 
 

@@ -102,12 +102,16 @@ Profiles can execute code. Use only profiles and scripts you trust.
 
 `--config FILE` chooses a TOML file. `--profile NAME` chooses one named launch
 profile inside it. Without `--profile`, oncolab uses the base configuration.
-The command itself still comes from the CLI.
+Use `[launch]` for settings that control how the command runs. The command
+itself still comes from the CLI.
+
+If upgrading from 0.6.0, replace `command` with `launch` in table headers,
+including named profiles and environment subtables.
 
 ### Choosing setup jobs
 
 ```toml
-[command]
+[launch]
 needs = ["git"]
 
 [setup.git]
@@ -119,10 +123,10 @@ run = "apt-get update -qq && apt-get install -y -qq nodejs npm"
 [profiles.web]
 ports = ["5173:5173"]
 
-[profiles.web.command]
+[profiles.web.launch]
 needs = ["git", "node"]
 
-[profiles.web.command.env]
+[profiles.web.launch.env]
 NODE_ENV = "development"
 ```
 
@@ -133,7 +137,7 @@ NODE_ENV = "development"
 `--needs 'apt-*'`). Names are the short names under `[setup.*]`. A selector
 that matches nothing is an error before VM allocation.
 
-`[command].needs` selects baseline jobs; `--needs` adds to that selection.
+`[launch].needs` selects baseline jobs; `--needs` adds to that selection.
 Each job's dependencies are included automatically, and every job runs once.
 Omit the baseline to keep running all configured jobs, or set `needs = []`
 to run only explicitly requested jobs and their dependencies. CLI copies,
@@ -167,9 +171,9 @@ and the command, before any `cd` in the entrypoint. The `[env]` table sets
 values for setup (including Drive preparation and rclone), task teardown,
 the entrypoint, and the command.
 
-Use `[command.env]` (or `[profiles.<name>.command.env]`) for values that
+Use `[launch.env]` (or `[profiles.<name>.launch.env]`) for values that
 should reach the entrypoint and command but not setup or teardown. For the
-command, CLI `--env` takes precedence over `[command.env]`, which takes
+command, CLI `--env` takes precedence over `[launch.env]`, which takes
 precedence over shared `[env]`. Command-only references use the same syntax, but expand against the command’s
 SSH environment, including oncolab-provided mount variables, before
 applying configured environment values.
@@ -345,15 +349,15 @@ public URL.
 
 ### Entrypoint
 
-An optional `[command].entrypoint` array prefixes the command arguments, like
+An optional `[launch].entrypoint` array prefixes the command arguments, like
 [Docker's exec form](https://docs.docker.com/reference/dockerfile/#entrypoint).
 To set or extend environment variables, use
-[`[env]` or `[command.env]`](#working-directory-and-environment) instead.
+[`[env]` or `[launch.env]`](#working-directory-and-environment) instead.
 
 For a profile that runs CPU-heavy jobs at a lower scheduling priority:
 
 ```toml
-[command]
+[launch]
 entrypoint = ["nice", "-n", "10"]
 ```
 
@@ -363,7 +367,7 @@ not to SSH or the setup steps.
 
 The existing top-level `entrypoint` spelling remains supported before the first
 TOML table. Do not set both base spellings in the same file. A named profile can override either
-base spelling via `[profiles.<name>.command].entrypoint`.
+base spelling via `[profiles.<name>.launch].entrypoint`.
 
 For custom launch logic, the entrypoint can point to a script installed by setup.
 

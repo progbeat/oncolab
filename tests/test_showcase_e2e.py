@@ -80,16 +80,16 @@ class Showcase(unittest.TestCase):
                        else """run = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf setup > prepared'""")
             profile.write_text(f'''workdir = "{work}"
 ports = ["18080:8765"]
-[command]
+[launch]
 needs = []
 entrypoint = ["sh", "-ec", 'test "$SHARED" = profile; test "$COMMAND_ONLY" = ssh-only; exec "$@"', "entrypoint"]
 [env]
 VALUE = "shared"
 SHARED = "profile"
 COMMAND_ONLY = "shared-only"
-[profiles.web.command]
+[profiles.web.launch]
 needs = ["transfer"]
-[profiles.web.command.env]
+[profiles.web.launch.env]
 VALUE = "${{NOT_DEFINED_ON_REMOTE}}"
 COMMAND_ONLY = "${{TEST_COMMAND_VALUE}}"
 [setup.transfer]
