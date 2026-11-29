@@ -1,6 +1,0 @@
-[env]
-HOME = "/content/my-home"
-
-[setup.home]
-description = "Preparing HOME…"
-run = ["mkdir", "-p", "/content/my-home"]
