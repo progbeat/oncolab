@@ -1,6 +1,6 @@
 [project]
 name = "oncolab"
-version = "0.6.0"
+version = "0.7.0"
 description = "Run a terminal command on a fresh Google Colab VM."
 readme = "README.md"
 license = "MIT"

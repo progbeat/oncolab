@@ -396,7 +396,7 @@ def command_gate(path, plan, color, command, render, takeover):
             # PATH must see the command SSH session's original value.
             references = os.environ | {k: v for k, v in runtime_env.items() if k != "PATH"}
             try:
-                expanded = expand_profile_env(profile_env, references, "command.env")
+                expanded = expand_profile_env(profile_env, references, "launch.env")
             except RuntimeError as exc:
                 takeover()
                 pipeline_stderr(f"[Command could not start] {exc}\n".encode())
