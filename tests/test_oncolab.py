@@ -497,25 +497,43 @@ config = "drive.conf"
 [setup.work]
 skip_if = "true"
 mount = { source = "drive:work", target = "/mnt/work" }
+[setup.consumer]
+needs = ["work"]
+run = "true"
 """)
             config, *_ = plan(conf, cli_mounts=["source=drive:work,target=/mnt/work"])
-        drive = Mock(start=AsyncMock(return_value=None), attach=AsyncMock(return_value=None))
+        attaching, finish_attach, consumer_started = (asyncio.Event() for _ in range(3))
+
+        async def attach(_):
+            attaching.set()
+            await finish_attach.wait()
+
+        drive = Mock(start=AsyncMock(return_value=None), attach=AsyncMock(side_effect=attach))
         drive.socket.exists.return_value = False
 
-        async def run(_, command):
+        async def run(description, command):
+            if description == "consumer":
+                consumer_started.set()
             return await command()
 
         real_command = remote.command_result
 
-        async def command(argv, env):
+        async def command(argv, env, *args, **kwargs):
             if argv[-1] in (remote.FUSE, remote.RCLONE):
                 return subprocess.CompletedProcess([], 0)
-            return await real_command(argv, env)
+            return await real_command(argv, env, *args, **kwargs)
 
         lifecycle = remote.Lifecycle()
         lifecycle.configure_environment(config["mounts"], {"OUTPUT": "${COLAB_DRIVE}"})
         with patch.object(remote, "command_result", side_effect=command):
-            self.assertEqual(await remote.setup_all(run, config, drive, lifecycle), 0)
+            setup_task = asyncio.create_task(remote.setup_all(run, config, drive, lifecycle))
+            try:
+                await asyncio.wait_for(attaching.wait(), 3)
+                self.assertFalse(consumer_started.is_set(), "consumer started before Drive was attached")
+            finally:
+                finish_attach.set()
+                self.assertEqual(await asyncio.wait_for(setup_task, 3), 0)
+        self.assertTrue(consumer_started.is_set())
         drive.attach.assert_awaited_once_with(config["mounts"]["mounts.work"])
         self.assertEqual(lifecycle.environment["OUTPUT"], "/mnt/work")
 

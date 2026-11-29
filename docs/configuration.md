@@ -359,8 +359,9 @@ Targets must be empty,
 non-overlapping directories below `/content`, `/mnt`, `/home`, or `/root`.
 For Drive mounts that run, the tool exports `ONCOLAB_MOUNT_<NAME>` to setup jobs
 and the command (uppercased, with hyphens replaced by underscores). A mount named
-`work` also sets `COLAB_DRIVE`. A mount pruned by `skip_if` provides neither
-variable unless the mount is still requested, for example via `--mount`.
+`work` also sets `COLAB_DRIVE`. If `skip_if` skips a named mount but an identical `--mount` is requested,
+jobs that need the named mount still wait for it to be ready. Otherwise, a
+mount pruned by `skip_if` provides neither variable.
 
 All mounts in the session share one rclone config. If `[rclone].config` is
 set, use that file; `~` is expanded and relative paths resolve beside the

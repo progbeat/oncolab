@@ -617,8 +617,7 @@ async def active_setup(setup, roots, environment):
             if outcome:
                 active[name] = setup[name]
                 pending.extend(setup[name]["needs"])
-    return {name: {**step, "needs": [dep for dep in step["needs"] if dep in active]}
-            for name, step in setup.items() if name in active}
+    return {name: step for name, step in setup.items() if name in active}
 
 
 async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
@@ -751,10 +750,15 @@ async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
                    step={"mount_target": mount["target"]})
             drive_tasks.append(name)
 
+    # A skipped named mount can still be provided by an identical --mount.
+    cli_mount_keys = {name: step["mount"] for name, step in configured.items()
+                      if step.get("mount") in cli_mounts}
+
     for name, step in setup.items():
         if name in standards:
             continue
-        dependencies = [setup_key(dep) for dep in step["needs"]]
+        dependencies = [setup_key(dep) if dep in setup else cli_mount_keys[dep]
+                        for dep in step["needs"] if dep in setup or dep in cli_mount_keys]
         if copy_supplies_workdir:
             dependencies.append("copy")
         key = setup_key(name)
