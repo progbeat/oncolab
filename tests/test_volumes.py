@@ -198,6 +198,15 @@ class VolumeLifecycleTests(unittest.TestCase):
             self.assertEqual(state_filter((alias / "oncolab/volumes").resolve(), source),
                              ["--exclude", f"/{actual}/oncolab/volumes/**"])
 
+    def test_state_filter_rejects_names_that_rclone_can_encode(self):
+        with tempfile.TemporaryDirectory() as name:
+            source = Path(name).resolve()
+            for component in ("state\nother", "state\u240aother", "state\uff0fother"):
+                state = source / component / "oncolab/volumes"
+                state.mkdir(parents=True)
+                with self.subTest(component=component), self.assertRaisesRegex(OSError, "unsupported filename"):
+                    state_filter(state, source)
+
     def test_state_filter_disallows_exporting_root_or_children_only(self):
         with tempfile.TemporaryDirectory() as name:
             source = Path(name).resolve()

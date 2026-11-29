@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import time
+import unicodedata
 from contextlib import ExitStack, contextmanager
 from importlib.resources import files
 from pathlib import Path
@@ -118,7 +119,13 @@ def state_filter(root, source):
             depth = len(root.relative_to(ancestor).parts)
             directories = [root, *root.parents[:depth - 1]]
             relative = "/".join(stored_directory_name(path) for path in reversed(directories))
-            literal = re.sub(r"([\\*?\[\]{}])", r"\\\1", relative)
+            # Only use spellings that rclone's local/standard filename
+            # encoders leave unchanged. Never export an unfilterable cache.
+            if any(ch not in "/ ._-[]{}()" and unicodedata.category(ch)[0] not in "LMN"
+                   for ch in relative):
+                raise OSError("Cannot hide oncolab's private writeback state: "
+                              "its path contains unsupported filename characters.")
+            literal = re.sub(r"([\[\]{}])", r"\\\1", relative)
             return ["--exclude", f"/{literal}/**"]
     raise OSError("Could not locate oncolab's private writeback state directory relative to the export.")
 
