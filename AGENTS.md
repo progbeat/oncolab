@@ -1,4 +1,4 @@
-# Contributor and agent instructions
+# Agent instructions
 
 ## Changes
 
