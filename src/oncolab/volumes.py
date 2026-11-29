@@ -92,6 +92,20 @@ class UnixHTTP(http.client.HTTPConnection):
         self.sock = client
 
 
+def stored_directory_name(path):
+    # Python's resolve() may preserve an APFS case or Unicode spelling alias.
+    # rclone filters the names returned by the directory listing.
+    target = path.stat()
+    with os.scandir(path.parent) as entries:
+        for entry in entries:
+            if entry.name != path.name and entry.inode() != target.st_ino:
+                continue
+            candidate = entry.stat(follow_symlinks=False)
+            if (candidate.st_dev, candidate.st_ino) == (target.st_dev, target.st_ino):
+                return entry.name
+    raise OSError("Could not identify the on-disk name of oncolab's private writeback state directory.")
+
+
 def state_filter(root, source):
     root_id, root_ancestors = directory_span(root)
     source_id, source_ancestors = directory_span(source)
@@ -101,7 +115,9 @@ def state_filter(root, source):
         return []
     for ancestor in root.parents:
         if ancestor.samefile(source):
-            relative = root.relative_to(ancestor).as_posix()
+            depth = len(root.relative_to(ancestor).parts)
+            directories = [root, *root.parents[:depth - 1]]
+            relative = "/".join(stored_directory_name(path) for path in reversed(directories))
             literal = re.sub(r"([\\*?\[\]{}])", r"\\\1", relative)
             return ["--ignore-case", "--exclude", f"/{literal}/**"]
     raise OSError("Could not locate oncolab's private writeback state directory relative to the export.")
