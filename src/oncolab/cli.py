@@ -801,6 +801,8 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     pass
 
         def stop_transfers():
+            if volumes:
+                volumes.close_mount_admission()
             if channels and attempted.is_set() and volumes.has_unflushed_writes:
                 channels.cancel()
             else:
@@ -847,6 +849,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             if volumes:
                 config["setup"] = await asyncio.to_thread(
                     volumes.setup, ssh, target, config["setup"], drive_stage + "-volumes",
+                    conditional="setup_roots" in config,
                 )
             return connected, await start_owner() if parallel and terminal_connect else True
 
@@ -967,6 +970,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         finally:
             summary_stop.set()
             if volumes:
+                volumes.close_mount_admission()
                 # Use the same dispatch proof as the SSH retry/release logic.
                 # A definite mux refusal (or missing bootstrap executable)
                 # cannot leave a running volume to recover.

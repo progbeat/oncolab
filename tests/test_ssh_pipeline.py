@@ -213,6 +213,9 @@ class ParallelSSH(unittest.TestCase):
     def test_setup_precedes_drive_config_and_command_waits(self):
         self.run_pipeline()
 
+    def test_pruned_drive_is_not_advertised_in_parallel_channel(self):
+        self.run_pipeline(pruned_mount=True)
+
     def test_timings_retains_only_the_blocking_jobs_on_stderr(self):
         self.run_pipeline(timings=True)
 
@@ -245,7 +248,7 @@ class ParallelSSH(unittest.TestCase):
 
     def run_pipeline(self, *, disconnect=False, setup_fails=False, cancel_owner=False, cancel_client=False,
                      release_fails=False, native_env=False, slow_stderr=False, payload_status=255,
-                     preflight_fails=False, timings=False):
+                     preflight_fails=False, timings=False, pruned_mount=False):
         with tempfile.TemporaryDirectory(prefix="ocp-", dir="/tmp") as directory:
             root = Path(directory)
             if release_fails:
@@ -269,6 +272,12 @@ class ParallelSSH(unittest.TestCase):
                 "setup": {"independent": {"description": "Independent setup", "needs": [],
                                            "argv": [sys.executable, "-c", mark]}},
             }
+            if pruned_mount:
+                config["setup_roots"] = ["cached"]
+                config["setup"] = {
+                    "work": {"description": "work", "needs": [], "mount": "mounts.work"},
+                    "cached": {"description": "cached", "needs": ["work"], "skip_if": ["true"]},
+                }
             if slow_stderr:
                 config["setup"]["independent"]["teardown"] = [
                     sys.executable, "-c",
@@ -303,6 +312,12 @@ class ParallelSSH(unittest.TestCase):
                     'assert os.environ["PATH"].startswith("/content/tools:/opt/command-tools:"); '
                     f'print(sys.stdin.read(), end=""); raise SystemExit({payload_status})'
                 )
+                if pruned_mount:
+                    spawn = (
+                        'import os; '
+                        'assert "COLAB_DRIVE" not in os.environ; '
+                        'assert "ONCOLAB_MOUNT_WORK" not in os.environ'
+                    )
                 gate = embedded_gate(inspect.getsource(ssh_pipeline),
                                      tuple(inspect.getsource(fn) for fn in (format_duration, display_label, SetupTimeline, completed_steps, setup_summary_socket, progress)))
                 command = ["/bin/sh", "-c", 'test "$PYTHONHOME" = /nonexistent && cat; exit 255'] if native_env else [
@@ -317,6 +332,16 @@ class ParallelSSH(unittest.TestCase):
                 command_env = {"COMMAND_VALUE": "late"}
                 if native_env:
                     command_env["PYTHONHOME"] = "/nonexistent"
+                if pruned_mount:
+                    owner.stdin.write(packet({}, {}, {}))
+                    owner.stdin.flush()
+                    out, err = client.communicate(timeout=8)
+                    self.assertEqual((client.returncode, out, err), (0, b"", b""))
+                    owner.wait(timeout=8)
+                    self.assertEqual(owner.returncode, 0)
+                    self.assertTrue((root / "unassigned").exists())
+                    self.assertFalse((root / "prerequisites").exists())
+                    return
                 owner.stdin.write(packet({"SETUP_VALUE": "early"}, command_env,
                                          {"COMMAND_DRIVE": "${COLAB_DRIVE}", "PATH": "/content/tools:${PATH}"}))
                 owner.stdin.flush()

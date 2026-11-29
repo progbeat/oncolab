@@ -145,6 +145,40 @@ needs = ["local-volume-1"]
             with self.subTest(config=config, options=options), self.assertRaisesRegex(ConfigError, message):
                 self.parse(config, **options)
 
+    def test_standard_setup_references_do_not_select_drive_or_shadow_users(self):
+        config, rclone, _ = self.parse("""
+[launch]
+needs = ["fstest", "std:rclone"]
+[setup.fusermount3]
+run = "false"
+[setup.fstest]
+needs = ["std:fusermount3"]
+run = "true"
+[setup.work]
+mount = { source = "drive:work", target = "/mnt/work" }
+""")
+        self.assertEqual(set(config["setup"]), {"fstest", "std:rclone", "std:fusermount3"})
+        self.assertIsNone(rclone)
+        config, *_ = self.parse("", cli_needs=["std:fusermount3"])
+        self.assertEqual(list(config["setup"]), ["std:fusermount3"])
+        with self.assertRaisesRegex(ConfigError, "std:missing"):
+            self.parse('[launch]\nneeds = ["std:missing"]')
+
+    def test_selected_roots_keep_shared_and_direct_dependencies_distinct(self):
+        config, *_ = self.parse("""
+[profiles.web.launch]
+needs = ["tool"]
+[setup.index]
+run = "true"
+[setup.tool]
+needs = ["index"]
+skip_if = ["test", "-x", "/usr/bin/tool"]
+run = "true"
+""", profile="web", cli_needs=["std:rclone"])
+        self.assertEqual(config["setup_roots"], ["tool", "std:rclone"])
+        self.assertEqual(config["setup"]["tool"]["skip_if"], ["test", "-x", "/usr/bin/tool"])
+        self.assertIn("index", config["setup"])
+
     def test_bad_dependency_and_cycle(self):
         for text in (
             '[setup.a]\nrun = "true"\nneeds = ["missing"]',
@@ -288,6 +322,25 @@ class Teardown(unittest.TestCase):
             progress.assert_not_called()
             release.assert_called_once_with()
 
+    def test_pruned_drive_is_not_advertised_in_single_channel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "drive"
+            stage.mkdir(mode=0o700)
+            (stage / "rclone.conf").touch()
+            plan = {
+                "workdir": tmp, "entrypoint": [], "setup_roots": ["cached"],
+                "mounts": {"mounts.work": {"target": "/mnt/work"}},
+                "setup": {
+                    "work": {"description": "work", "needs": [], "mount": "mounts.work"},
+                    "cached": {"description": "cached", "needs": ["work"], "skip_if": ["true"]},
+                },
+            }
+            command = ["/bin/sh", "-ec", 'test -z "${COLAB_DRIVE+x}${ONCOLAB_MOUNT_WORK+x}"']
+            argv = ["remote.py", str(stage), "0", json.dumps(plan), *command]
+            with (patch("sys.argv", argv), patch.dict(os.environ),
+                  patch.object(remote, "enter_workdir"), patch.object(remote, "unassign")):
+                self.assertEqual(remote.main(), 0)
+
     def test_bad_command_env_runs_single_channel_setup_and_teardown(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -407,6 +460,150 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
             drive.server.terminate.assert_not_called()
 
 
+class ConditionalSetup(unittest.IsolatedAsyncioTestCase):
+    async def test_skips_unused_dependencies_but_runs_shared_or_direct_dependencies(self):
+        def step(name, needs=(), check=None, **fields):
+            result = {"description": name, "argv": ["true"], "needs": list(needs), **fields}
+            if check is not None:
+                result["skip_if"] = [sys.executable, "-c", f"raise SystemExit({check})"]
+            return result
+
+        setup = {
+            "index": step("index"),
+            "unused": step("unused"),
+            "one": step("one", ["index", "unused"], check=0, teardown=["false"]),
+            "two": step("two", ["index"], check=1),
+        }
+        for roots, expected in (
+            (["one"], []),
+            (["one", "two"], ["index", "two"]),
+            (["one", "index"], ["index"]),
+        ):
+            with self.subTest(roots=roots):
+                lifecycle = remote.Lifecycle()
+                run = AsyncMock(return_value=subprocess.CompletedProcess([], 0))
+                run.reserve = run.setup_event = None
+                plan = {"setup": setup, "setup_roots": roots}
+                self.assertEqual(await remote.setup_all(run, plan, None, lifecycle), 0)
+                self.assertEqual([call.args[0] for call in run.await_args_list], expected)
+                self.assertNotIn("setup:one", lifecycle.began)
+
+    async def test_cli_mount_survives_deduplication_with_skipped_named_mount(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "oncolab.toml"
+            conf.write_text("""
+[rclone]
+config = "drive.conf"
+[setup.work]
+skip_if = "true"
+mount = { source = "drive:work", target = "/mnt/work" }
+[setup.consumer]
+needs = ["work"]
+run = "true"
+""")
+            config, *_ = plan(conf, cli_mounts=["source=drive:work,target=/mnt/work"])
+        attaching, finish_attach, consumer_started = (asyncio.Event() for _ in range(3))
+
+        async def attach(_):
+            attaching.set()
+            await finish_attach.wait()
+
+        drive = Mock(start=AsyncMock(return_value=None), attach=AsyncMock(side_effect=attach))
+        drive.socket.exists.return_value = False
+
+        async def run(description, command):
+            if description == "consumer":
+                consumer_started.set()
+            return await command()
+
+        real_command = remote.command_result
+
+        async def command(argv, env, *args, **kwargs):
+            if argv[-1] in (remote.FUSE, remote.RCLONE):
+                return subprocess.CompletedProcess([], 0)
+            return await real_command(argv, env, *args, **kwargs)
+
+        lifecycle = remote.Lifecycle()
+        lifecycle.configure_environment(config["mounts"], {"OUTPUT": "${COLAB_DRIVE}"})
+        with patch.object(remote, "command_result", side_effect=command):
+            setup_task = asyncio.create_task(remote.setup_all(run, config, drive, lifecycle))
+            try:
+                await asyncio.wait_for(attaching.wait(), 3)
+                self.assertFalse(consumer_started.is_set(), "consumer started before Drive was attached")
+            finally:
+                finish_attach.set()
+                self.assertEqual(await asyncio.wait_for(setup_task, 3), 0)
+        self.assertTrue(consumer_started.is_set())
+        drive.attach.assert_awaited_once_with(config["mounts"]["mounts.work"])
+        self.assertEqual(lifecycle.environment["OUTPUT"], "/mnt/work")
+
+    async def test_bad_probe_does_not_run_setup(self):
+        for check, diagnostic in (
+            ([sys.executable, "-c", "raise SystemExit(2)"], "exit 2"),
+            (["/oncolab-fixture-missing-binary"], "could not start"),
+        ):
+            setup = {"tool": {"description": "tool", "needs": [], "skip_if": check}}
+            run = AsyncMock()
+            run.setup_event = None
+            lifecycle = remote.Lifecycle()
+            with self.subTest(check=check), patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                self.assertEqual(await lifecycle.prepare(run, {"setup": setup, "setup_roots": ["tool"]}, None), 1)
+                self.assertRegex(stderr.getvalue(), r"\[Setup failed\] setup\.tool\.skip_if.*" + diagnostic)
+            run.assert_not_called()
+
+    async def test_failed_probe_cancels_another_running_probe(self):
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        setup = {name: {"description": name, "needs": [], "skip_if": [name]}
+                 for name in ("slow", "bad")}
+
+        async def probe(argv, _):
+            if argv == ["slow"]:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            await started.wait()
+            return subprocess.CompletedProcess([], 2)
+
+        with patch.object(remote, "command_result", side_effect=probe):
+            with self.assertRaisesRegex(RuntimeError, r"setup\.bad\.skip_if.*exit 2"):
+                await asyncio.wait_for(remote.active_setup(setup, list(setup), None), 1)
+        self.assertTrue(cancelled.is_set())
+
+    async def test_standard_installers_run_standalone_or_once_with_drive(self):
+        async def run(_, command):
+            return await command()
+
+        plan = {"setup": {
+            "std:fusermount3": {"description": "Preparing FUSE…", "needs": []},
+            "std:rclone": {"description": "Preparing rclone…", "needs": []},
+            "work": {"description": "work", "needs": ["std:rclone", "std:fusermount3"],
+                     "mount": "mounts.work"},
+        }, "mounts": {"mounts.work": {"target": "/mnt/work"}}}
+        for with_drive in (False, True):
+            fixture = plan
+            drive = None
+            if with_drive:
+                drive = Mock(start=AsyncMock(return_value=None), attach=AsyncMock(return_value=None))
+                drive.socket.exists.return_value = False
+            else:
+                fixture = {"setup": {k: v for k, v in plan["setup"].items() if k.startswith("std:")}}
+            with (
+                self.subTest(with_drive=with_drive),
+                patch.object(remote, "command_result", new_callable=AsyncMock) as install,
+                patch.object(remote.shutil, "which", return_value="/bin/tool"),
+            ):
+                install.return_value = subprocess.CompletedProcess([], 0)
+                self.assertEqual(await remote.setup_all(run, fixture, drive), 0)
+                self.assertCountEqual([call.args[0][-1] for call in install.await_args_list],
+                                      [remote.FUSE, remote.RCLONE])
+                if drive:
+                    drive.start.assert_awaited_once()
+                    drive.attach.assert_awaited_once()
+
+
 class CLI(unittest.TestCase):
     def test_managed_install_failure_hides_raw_traceback(self):
         from oncolab.progress import progress
@@ -417,7 +614,7 @@ class CLI(unittest.TestCase):
             drive.socket.exists.return_value = False
             with (patch.object(remote, "command_result", new=AsyncMock(return_value=subprocess.CompletedProcess(
                        [], 23, b"", fault))), patch("sys.stderr", new_callable=io.StringIO) as stderr):
-                status = progress(lambda run: remote.setup_all(run, {"setup": {}, "mounts": {}, "debug": debug}, drive),
+                status = progress(lambda run: remote.setup_all(run, {"setup": {}, "mounts": {"mounts.test": {"target": "/mnt/test"}}, "debug": debug}, drive),
                                   False, False, capture=True)
             self.assertEqual(status, 23)
             self.assertIn("Preparing FUSE", stderr.getvalue())

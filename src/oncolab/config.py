@@ -8,6 +8,9 @@ from pathlib import Path, PurePosixPath
 from shutil import which
 
 
+STANDARD_SETUP = {"std:fusermount3": "Preparing FUSE…", "std:rclone": "Preparing rclone…"}
+
+
 class ConfigError(ValueError):
     pass
 
@@ -174,33 +177,35 @@ def selected_setup(entries, command, cli_needs, cli_volume_names):
             raise ConfigError(f"Invalid setup step name: {name!r}")
         where = f"setup.{name}"
         table(entry, ("run", "description", "needs", "start", "ready",
-                      "teardown", "copy", "mount", "volume"), where)
+                      "teardown", "copy", "mount", "volume", "skip_if"), where)
         graph[name] = strings(entry.get("needs", []), f"{where}.needs")
-    graph.update((name, []) for name in cli_volume_names)
+    graph.update((name, []) for name in (*cli_volume_names, *STANDARD_SETUP))
     roots = strings(command["needs"], "launch.needs") if "needs" in command else list(entries)
     for name in roots:
-        if name not in entries:
+        if name not in entries and name not in STANDARD_SETUP:
             raise ConfigError(f"launch.needs: unknown setup step {name!r}")
     for group in cli_needs:
         for selector in group.split(","):
             selector = selector.strip()
-            matches = [name for name in entries if fnmatchcase(name, selector)]
+            matches = ([selector] if selector in STANDARD_SETUP else
+                       [name for name in entries if fnmatchcase(name, selector)])
             if not matches:
                 raise ConfigError(f"--needs: no setup steps match {selector!r}")
             roots.extend(matches)
     selected = set()
-    roots.extend(cli_volume_names)
-    while roots:
-        name = roots.pop()
+    roots = list(dict.fromkeys([*roots, *cli_volume_names]))
+    pending = roots[:]
+    while pending:
+        name = pending.pop()
         if name not in selected:
             selected.add(name)
             for dependency in graph[name]:
                 if dependency not in graph:
                     raise ConfigError(f"setup.{name}: unknown dependency {dependency!r}")
-                roots.append(dependency)
+                pending.append(dependency)
     graph = {name: needs for name, needs in graph.items() if name in selected}
     try:
-        return {name: graph[name] for name in graphlib.TopologicalSorter(graph).static_order()}
+        return {name: graph[name] for name in graphlib.TopologicalSorter(graph).static_order()}, roots
     except graphlib.CycleError as exc:
         raise ConfigError("Setup dependencies contain a cycle") from exc
 
@@ -276,8 +281,10 @@ def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=None, cli
         target = mount_target(entry.get("target"), where)
         mount = {"source": source, "target": str(target),
                  "read_only": boolean(entry.get("readonly", False), f"{where}.readonly")}
-        if alternate and any(old == mount for old in mounts.values()):
-            return None
+        if alternate:
+            for previous, old in mounts.items():
+                if old == mount:
+                    return previous
         mount_env = name.upper().replace("-", "_")
         if mount_env in env_names:
             raise ConfigError(f"Mount {name!r} conflicts with another mount's environment variable")
@@ -301,8 +308,11 @@ def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=None, cli
         while name in entries:
             name += "-local"
         volume_specs[name] = {"source": fields[0], "target": fields[1], "readonly": fields[2:] == ["ro"]}
-    jobs = selected_setup(entries, command, cli_needs, volume_specs)
+    jobs, roots = selected_setup(entries, command, cli_needs, volume_specs)
     for name, needs in jobs.items():
+        if name in STANDARD_SETUP:
+            setup[name] = {"description": STANDARD_SETUP[name], "needs": []}
+            continue
         if name in volume_specs:
             continue
         entry = entries[name]
@@ -319,7 +329,7 @@ def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=None, cli
             raise ConfigError(f"{where}: expected run, start, copy, mount or volume")
         step = {"description": string(entry.get("description", name), f"{where}.description"),
                 "needs": needs}
-        for field in ("run", "start", "ready", "teardown"):
+        for field in ("run", "start", "ready", "teardown", "skip_if"):
             if field in entry:
                 step["argv" if field == "run" else field] = argv(entry[field], f"{where}.{field}")
         if "copy" in entry:
@@ -331,11 +341,12 @@ def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=None, cli
         if "volume" in entry:
             add_volume(name, entry["volume"], where + ".volume", base)
         setup[name] = step
+    explicit_mounts = []
     for index, value in enumerate(cli_mounts, 1):
         name = f"cli-{index}"
         while name.upper().replace("-", "_") in env_names:
             name = "cli-" + name
-        add_mount(name, mount_option(value), "--mount", alternate=True)
+        explicit_mounts.append(add_mount(name, mount_option(value), "--mount", alternate=True))
     for name, spec in volume_specs.items():
         add_volume(name, spec, "--volume", Path.cwd())
         setup[name] = {"description": f"Mounting {volumes[name]['target']}…", "needs": []}
@@ -345,6 +356,10 @@ def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=None, cli
     entrypoint = strings(command["entrypoint"], "entrypoint")
     config = {"mounts": mounts, "setup": setup, "entrypoint": entrypoint,
               "workdir": str(workdir), "env": env}
+    if any("skip_if" in step for step in setup.values()):
+        config["setup_roots"] = roots
+        if explicit_mounts:
+            config["explicit_mounts"] = explicit_mounts
     if command["env"]:
         config["profile_command_env"] = command["env"]
     if volumes:

@@ -393,17 +393,33 @@ class TaskInput:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
 
+class SetupPreflightError(RuntimeError):
+    pass
+
+
 class Lifecycle:
     def __init__(self):
         self.setup = None
         self.command = None
         self.interrupted = 0
         self.environment = None
+        self.profile_environment = None
         self.nodes = {}
         self.began = set()
         self.services = {}
         self.setup_output = None
         self.setup_sink = None
+
+    def configure_environment(self, mounts, profile):
+        self.profile_environment = profile
+        self.inherited_environment = dict(os.environ)
+        for name, mount in mounts.items():
+            var = name.removeprefix("mounts.").upper().replace("-", "_")
+            self.inherited_environment[f"ONCOLAB_MOUNT_{var}"] = mount["target"]
+        if work := mounts.get("mounts.work"):
+            self.inherited_environment["COLAB_DRIVE"] = work["target"]
+        self.setup_environment = expand_profile_env(profile, self.inherited_environment)
+        self.environment = self.inherited_environment | self.setup_environment
 
     def write_setup_output(self, data):
         if self.setup_sink is not None:
@@ -456,6 +472,9 @@ class Lifecycle:
             if result == 0:
                 self.check_services()
             status = result
+            return status
+        except SetupPreflightError as exc:
+            self.write_setup_output(remote_outcome("Setup failed", str(exc)))
             return status
         except asyncio.CancelledError:
             if not self.interrupted:
@@ -566,6 +585,41 @@ class Lifecycle:
         return released and not failed
 
 
+async def active_setup(setup, roots, environment):
+    """Resolve guards before admitting the dependencies of a skipped job."""
+    active, seen = {}, set()
+    pending = list(roots)
+    while pending:
+        wave = [name for name in dict.fromkeys(pending) if name not in seen]
+        seen.update(wave)
+
+        async def needed(name):
+            if check := setup[name].get("skip_if"):
+                try:
+                    result = await command_result(check, environment)
+                except OSError as exc:
+                    raise SetupPreflightError(f"setup.{name}.skip_if could not start: {exc.strerror}.") from exc
+                if result.returncode not in (0, 1):
+                    raise SetupPreflightError(f"setup.{name}.skip_if failed (exit {result.returncode}).")
+                return bool(result.returncode)
+            return True
+
+        probes = [asyncio.create_task(needed(name)) for name in wave]
+        try:
+            outcomes = await asyncio.gather(*probes)
+        except BaseException:
+            for probe in probes:
+                probe.cancel()
+            await asyncio.gather(*probes, return_exceptions=True)
+            raise
+        pending = []
+        for name, outcome in zip(wave, outcomes):
+            if outcome:
+                active[name] = setup[name]
+                pending.extend(setup[name]["needs"])
+    return {name: step for name, step in setup.items() if name in active}
+
+
 async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
     lifecycle = lifecycle or Lifecycle()
     tasks = {}
@@ -626,38 +680,88 @@ async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
             return result
         submit("copy", "Copying files…", copy, step={"copy_result": copy_result})
 
+    configured = plan["setup"]
+    setup = configured
+    if "setup_roots" in plan:
+        try:
+            if copy_supplies_workdir and (copy_status := await tasks["copy"]):
+                return copy_status
+            setup = await active_setup(configured, plan["setup_roots"], lifecycle.environment)
+        except BaseException:
+            for task in tasks.values():
+                task.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            raise
+
     drive_tasks = []
     bash = ["bash", "-eo", "pipefail", "-c"]
-    if drive:
-        drive.environment = drive_environment(lifecycle.environment if lifecycle.environment is not None else os.environ)
-        workdir_ready = ("copy",) if copy_supplies_workdir else ()
+    setup_mounts = {step.get("mount") for step in configured.values()}
+    active_mounts = {step["mount"] for step in setup.values() if "mount" in step}
+    explicit_mounts = set(plan.get("explicit_mounts", ()))
+    cli_mounts = [name for name in plan.get("mounts", {})
+                  if name not in active_mounts and (name not in setup_mounts or name in explicit_mounts)]
+    mounts = plan.get("mounts", {})
+    selected_mounts = {name: mount for name, mount in mounts.items()
+                       if name in active_mounts or name in cli_mounts}
+    use_drive = drive is not None and bool(selected_mounts)
+    if lifecycle.profile_environment is not None and selected_mounts != mounts:
+        try:
+            lifecycle.configure_environment(selected_mounts, lifecycle.profile_environment)
+        except RuntimeError as exc:
+            for task in tasks.values():
+                task.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            raise SetupPreflightError(str(exc)) from exc
+    environment = lifecycle.environment if lifecycle.environment is not None else os.environ
+    workdir_ready = ("copy",) if copy_supplies_workdir else ()
 
-        def install(script):
-            return partial(command_result, [*bash, script], drive.environment)
+    installer_environment = drive_environment(environment)
 
-        submit("fuse", "Preparing FUSE…", install(FUSE), *workdir_ready)
-        submit("rclone", "Preparing rclone…", install(RCLONE), *workdir_ready)
+    async def install(script, executable=None):
+        result = await command_result([*bash, script], installer_environment)
+        if executable and not result.returncode and not shutil.which(executable, path=environment.get("PATH", os.defpath)):
+            raise RuntimeError(f"{executable} is not on the setup PATH; include ~/.local/bin and the system paths.")
+        return result
+
+    standards = {"std:fusermount3": ("fuse", "Preparing FUSE…", FUSE),
+                 "std:rclone": ("rclone", "Preparing rclone…", RCLONE)}
+
+    def setup_key(name):
+        return standards[name][0] if name in standards else f"setup:{name}"
+
+    for name, (key, description, script) in standards.items():
+        if use_drive or name in setup:
+            executable = name.removeprefix("std:") if name in setup else None
+            submit(key, description, partial(install, script, executable), *workdir_ready)
+    if use_drive:
+        drive.environment = installer_environment
         drive_dependencies = ("fuse", "rclone")
         if drive_config is not None:
             submit("drive-config", "Receiving Drive config…", drive_config)
             drive_dependencies += ("drive-config",)
         submit("rcd", "Starting Drive mounts…", drive.start, *drive_dependencies)
         drive_tasks.extend(("fuse", "rclone", "rcd"))
-        setup_mounts = {step.get("mount") for step in plan["setup"].values()}
-        for name, mount in plan["mounts"].items():
-            if name in setup_mounts:
-                continue
+        for name in cli_mounts:
+            mount = plan["mounts"][name]
+
             async def attach(mount=mount):
                 await drive.attach(mount)
             submit(name, f"Mounting {name.removeprefix('mounts.')}…", attach, "rcd",
                    step={"mount_target": mount["target"]})
             drive_tasks.append(name)
 
-    for name, step in plan["setup"].items():
-        dependencies = [f"setup:{dep}" for dep in step["needs"]]
+    # A skipped named mount can still be provided by an identical --mount.
+    cli_mount_keys = {name: step["mount"] for name, step in configured.items()
+                      if step.get("mount") in cli_mounts}
+
+    for name, step in setup.items():
+        if name in standards:
+            continue
+        dependencies = [setup_key(dep) if dep in setup else cli_mount_keys[dep]
+                        for dep in step["needs"] if dep in setup or dep in cli_mount_keys]
         if copy_supplies_workdir:
             dependencies.append("copy")
-        key = f"setup:{name}"
+        key = setup_key(name)
         if mount_key := step.get("mount"):
             mount = plan["mounts"][mount_key]
 
@@ -697,11 +801,11 @@ async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
 
     # Sealing the config can finish after an unrelated setup job. Model it
     # as a non-display prerequisite so its mount dependencies are not lost.
-    if drive and setup_event:
+    if use_drive and setup_event:
         setup_event("setup-job", "drive-seal", None, drive_tasks)
         setup_event("setup-active", "drive-seal", time.monotonic())
     try:
-        if drive:
+        if use_drive:
             try:
                 mount_results = ()
                 try:
@@ -723,6 +827,8 @@ async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
                 drive.seal()
             if setup_event:
                 setup_event("setup-done", "drive-seal", time.monotonic(), 0)
+        elif drive:
+            drive.seal()
         results = await asyncio.gather(*tasks.values(), return_exceptions=True)
     finally:
         for task in tasks.values():
@@ -758,8 +864,7 @@ async def pipeline_setup(run, lifecycle, plan, drive, gate):
     descriptor = None
     try:
         setup_env, command_env, profile_command_env = json.loads(await stream.readline())
-        setup_env = expand_profile_env(setup_env, os.environ)
-        lifecycle.environment = os.environ | setup_env
+        lifecycle.configure_environment(plan["mounts"], setup_env)
 
         async def receive_drive():
             raw = base64.b64decode(json.loads(await stream.readline()), validate=True)
@@ -794,9 +899,9 @@ async def pipeline_setup(run, lifecycle, plan, drive, gate):
         watching = asyncio.create_task(detect_disconnect())
         status = await lifecycle.prepare(run, plan, drive, receive_drive if drive is not None else None)
         await accepted
-        inherited = {key: value for key, value in os.environ.items()
+        inherited = {key: value for key, value in lifecycle.inherited_environment.items()
                      if key in ("PATH", "COLAB_DRIVE") or key.startswith("ONCOLAB_MOUNT_")}
-        return status, inherited, setup_env | command_env, profile_command_env
+        return status, inherited, lifecycle.setup_environment | command_env, profile_command_env
     finally:
         transport.close()
         if watching is not None:
@@ -858,9 +963,6 @@ def main():
             drive = DriveMounts(directory)
             if not owner:
                 (path / "rclone.conf").rename(drive.config)
-            for name, mount in plan["mounts"].items():
-                var = name.removeprefix("mounts.").upper().replace("-", "_")
-                os.environ[f"ONCOLAB_MOUNT_{var}"] = mount["target"]
         if jobdir:
             st = jobdir.lstat()
             if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
@@ -879,11 +981,8 @@ def main():
                     claimed.unlink(missing_ok=True)
         if not plan.get("copy_supplies_workdir"):
             enter_workdir(plan)
-        work = plan["mounts"].get("mounts.work")
-        if work:
-            os.environ["COLAB_DRIVE"] = work["target"]
-        setup_env = expand_profile_env(setup_env, os.environ)
-        lifecycle.environment = os.environ | setup_env
+        if not owner:
+            lifecycle.configure_environment(plan["mounts"], setup_env)
         options = {"labels": plan["progress_labels"]} if "progress_labels" in plan else {}
         # Replaying hook diagnostics while the live renderer owns the
         # cursor can overwrite their first line (or leave stale timer text).
@@ -918,7 +1017,7 @@ def main():
                 else:
                     takeover()
                     try:
-                        expanded = expand_profile_env(profile_command_env, os.environ | {"PATH": ssh_path},
+                        expanded = expand_profile_env(profile_command_env, lifecycle.inherited_environment | {"PATH": ssh_path},
                                                       "launch.env")
                     except RuntimeError as exc:
                         report("Command could not start", str(exc))

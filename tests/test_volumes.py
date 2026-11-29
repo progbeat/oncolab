@@ -1,3 +1,4 @@
+import asyncio
 import os
 import subprocess
 import tempfile
@@ -6,7 +7,7 @@ from pathlib import Path
 from threading import Event, Lock
 from unittest.mock import Mock, call, patch
 
-from oncolab import cli, volume_hook
+from oncolab import cli, remote, volume_hook
 from oncolab.cli import CopyChannels, prepare_copies
 from oncolab.config import ConfigError, plan
 from oncolab.volumes import Export, LocalVolumes, reverse_port, state_filter
@@ -98,6 +99,60 @@ class VolumeLifecycleTests(unittest.TestCase):
             "/usr/bin/python3", "-I", "/dev/shm/fixture/volume.py", "unmount", "/mnt/data", "9001", "rw", "8001", "one-run-token",
         ])
         self.assertEqual(steps["data"], {"needs": ["prepare"]})
+
+    def test_conditional_writable_volume_requires_host_admission(self):
+        local = LocalVolumes({}, False)
+        export = Mock(port=9000, volume={"target": "/mnt/data", "read_only": False}, flushed=False)
+        local.exports = {"data": export}
+        local.tokens = {"one-run-token": export}
+        try:
+            try:
+                local.start_flush_listener()
+            except PermissionError:
+                self.skipTest("sandbox prevents loopback listener")
+            with tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp).resolve() / "volume"
+                export.volume["target"] = str(target)
+
+                def prepare():
+                    with patch("oncolab.volumes.reverse_port", side_effect=[local.flush_port, 9001]):
+                        return local.setup(["ssh"], "VM", {"data": {"needs": []}}, "/dev/shm/fixture",
+                                           conditional=True)
+
+                steps = prepare()
+                steps["skip"] = {"description": "skip", "needs": ["data"], "skip_if": ["true"]}
+
+                async def unexpected(*_):
+                    self.fail("A pruned volume must not reach remote setup")
+
+                self.assertEqual(asyncio.run(remote.setup_all(
+                    unexpected, {"setup": steps, "setup_roots": ["skip"]}, None)), 0)
+                self.assertFalse(local.has_unflushed_writes)
+                argv = steps["data"]["argv"][3:]
+
+                def mount(*_args, **_kwargs):
+                    self.assertTrue(local.has_unflushed_writes)
+
+                with patch.object(volume_hook, "mounted", return_value=None), patch.object(
+                    volume_hook.subprocess, "run", side_effect=mount,
+                ) as run:
+                    volume_hook.run(*argv)
+                    run.assert_called_once()
+                    run.reset_mock()
+                    for close in ("teardown", "transport"):
+                        with self.subTest(close=close):
+                            prepare()
+                            if close == "teardown":
+                                volume_hook.run(*steps["data"]["teardown"][3:])
+                            else:
+                                local.close_mount_admission()
+                            with self.assertRaises(OSError):
+                                volume_hook.run(*argv)
+                            self.assertFalse(local.has_unflushed_writes)
+                    run.assert_not_called()
+                export.drain.assert_not_called()
+        finally:
+            local.stack.close()
 
     def test_drain_waits_for_pending_and_active_writes(self):
         export = Export.__new__(Export)
@@ -265,7 +320,7 @@ class VolumeLifecycleTests(unittest.TestCase):
         started, stopped = Event(), Event()
         local = LocalVolumes({}, False)
         local.tokens = {"token": Mock(flushed=False)}
-        local.setup = Mock(side_effect=lambda _ssh, _target, steps, _private: steps)
+        local.setup = Mock(side_effect=lambda _ssh, _target, steps, _private, *, conditional: steps)
         local.keep_transport = Mock(return_value=True)
 
         def pending_copy(*_args, channels=None, **_kwargs):

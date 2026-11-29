@@ -142,6 +142,26 @@ Drive mounts, and local volumes
 requested with `--copy`, `--mount`, or `--volume` are independent of this
 selection.
 
+### Standard setup jobs
+
+Use the `std:` prefix in setup `needs`, `[launch].needs` (including named
+profiles), or as an exact `--needs` name:
+
+```toml
+[profiles.tools.launch]
+needs = ["std:fusermount3", "std:rclone"]
+```
+
+| Job | Provides on the VM |
+| --- | --- |
+| `std:fusermount3` | The `fusermount3` executable, not necessarily the full `fuse3` package. |
+| `std:rclone` | The `rclone` executable, without copying credentials, starting a daemon, or mounting storage. |
+
+These jobs are opt-in unless another feature needs them. Drive mounts reuse
+the same preparation; each job runs at most once per invocation. An unprefixed name
+still refers to a user-defined setup step. If you replace `PATH`, retain
+`~/.local/bin` and the system directories to use the prepared executables.
+
 ### Profile overrides
 
 A profile can override `workdir`, `ports`, shared `env`, and the command's
@@ -272,6 +292,39 @@ Use `needs` for dependencies and `run` for commands. Older `depends` and
 `script` fields are not supported. To run a local script, stream it into the
 step with `copy = "prepare.sh:-"` and run `["bash", "-s"]`.
 
+#### Skip setup when it is already satisfied
+
+Set `skip_if` to a shell string or an argv array. oncolab checks it on the VM
+in the setup environment before running any selected setup jobs. It must not
+rely on files, mounts, or tools created by another setup job. During this check,
+Drive path variables can describe candidate mounts; they do not confirm that a
+mount exists.
+
+```toml
+[launch]
+needs = ["fuse3"]
+
+[setup.apt-update]
+run = "apt-get update -qq"
+
+[setup.fuse3]
+needs = ["apt-update"]
+skip_if = "command -v fusermount3 >/dev/null"
+run = ["apt-get", "install", "-y", "-qq", "fuse3"]
+```
+
+Exit 0 marks the job satisfied without running its setup or teardown. Exit 1
+runs the job normally. Other statuses or failure to start the predicate fail
+setup. Dependencies needed only by skipped jobs do not run. Dependencies
+requested directly or still required by another job run once. Select roots
+explicitly as above: without `[launch].needs`, every configured job is
+requested directly.
+
+The predicate skips remote jobs, not local preparation. Local files must
+still pass validation, local volumes can start their host-side exports,
+and Drive credentials can be sent to the VM before the predicate runs.
+Do not use `skip_if` to prevent credentials from reaching the VM.
+
 ### Google Drive mounts
 
 1. If you do not already have a config, [install rclone](https://rclone.org/install/)
@@ -304,8 +357,11 @@ from several named remotes in that file. If a source or target contains a
 literal comma, declare the mount in TOML instead of using `--mount`.
 Targets must be empty,
 non-overlapping directories below `/content`, `/mnt`, `/home`, or `/root`.
-The tool exports `ONCOLAB_MOUNT_<NAME>` to setup and the command (uppercased, with
-hyphens replaced by underscores). A mount named `work` also sets `COLAB_DRIVE`.
+For Drive mounts that run, the tool exports `ONCOLAB_MOUNT_<NAME>` to setup jobs
+and the command (uppercased, with hyphens replaced by underscores). A mount named
+`work` also sets `COLAB_DRIVE`. If `skip_if` skips a named mount but an identical `--mount` is requested,
+jobs that need the named mount still wait for it to be ready. Otherwise, a
+mount pruned by `skip_if` provides neither variable.
 
 All mounts in the session share one rclone config. If `[rclone].config` is
 set, use that file; `~` is expanded and relative paths resolve beside the

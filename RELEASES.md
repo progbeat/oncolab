@@ -1,3 +1,4 @@
-# 0.7.0
+# 0.8.0
 <!-- Bump: minor -->
-- Configure setup selection, command-only environment variables, and entrypoints under `[launch]` or `[profiles.<name>.launch]`.
+- Skip setup jobs and unused dependencies with `skip_if`.
+- Request the standard `std:fusermount3` and `std:rclone` setup jobs without enabling Drive mounts.

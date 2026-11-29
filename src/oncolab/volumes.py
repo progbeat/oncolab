@@ -241,6 +241,8 @@ class LocalVolumes:
         self.color = color
         self.exports = {}
         self.tokens = {}
+        self.mount_admission = Lock()
+        self.conditional_mounts = {}
         self.dispatched = False
         self.state = None
         self.temporary = None
@@ -291,18 +293,30 @@ class LocalVolumes:
             raise
 
     def start_flush_listener(self):
-        tokens = self.tokens
+        volumes = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
-                export = tokens.get(self.path.removeprefix("/"))
+                path = self.path.removeprefix("/")
+                arm, token = path.startswith("arm/"), path.removeprefix("arm/")
+                export = volumes.tokens.get(token)
                 if export is None:
                     self.send_error(404)
                     return
                 try:
-                    export.drain()
+                    with volumes.mount_admission:
+                        phase = volumes.conditional_mounts.get(token)
+                        if arm:
+                            if phase != "pending":
+                                raise OSError("Mount admission is closed")
+                            volumes.conditional_mounts[token] = "armed"
+                            export.flushed = False
+                        elif phase == "pending":
+                            volumes.conditional_mounts[token] = "unused"
+                    if not arm and phase not in ("pending", "unused"):
+                        export.drain()
                 except (OSError, ValueError, KeyError, http.client.HTTPException):
-                    self.send_error(503, "Host writeback not confirmed")
+                    self.send_error(503, "Host did not admit the mount" if arm else "Host writeback not confirmed")
                 else:
                     self.send_response(204)
                     self.end_headers()
@@ -317,7 +331,7 @@ class LocalVolumes:
         self.stack.callback(thread.join)
         self.stack.callback(server.shutdown)
 
-    def setup(self, ssh, target, steps, private_dir):
+    def setup(self, ssh, target, steps, private_dir, *, conditional=False):
         if not self.exports:
             return steps
         setup_name = "local-volume-hooks"
@@ -346,8 +360,21 @@ class LocalVolumes:
                 step = {**step, "needs": [setup_name, *step["needs"]],
                         "argv": [SYSTEM_PYTHON, "-I", helper, "mount", *args],
                         "teardown": [SYSTEM_PYTHON, "-I", helper, "unmount", *args]}
+                if conditional and export in tokens:
+                    # No writes are possible until the remote mount hook arms
+                    # this export. Untouched exports need no cleanup request.
+                    with self.mount_admission:
+                        self.conditional_mounts[tokens[export]] = "pending"
+                        export.flushed = True
+                    step["argv"].append("arm")
             changed[name] = step
         return changed
+
+    def close_mount_admission(self):
+        with self.mount_admission:
+            for token, phase in self.conditional_mounts.items():
+                if phase == "pending":
+                    self.conditional_mounts[token] = "unused"
 
     @property
     def has_unflushed_writes(self):
