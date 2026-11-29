@@ -12,6 +12,9 @@ import subprocess as sp
 import sys
 import time
 
+if __package__:
+    from .env import expand_profile_env
+
 
 SETUP_LISTENING = b"oncolab-setup-listening\n"
 SETUP_CANCEL = b'["cancelled",null]\n'
@@ -388,8 +391,18 @@ def command_gate(path, plan, color, command, render, takeover):
             pipeline_stderr(base64.b64decode(data))
         kind, *args = result
         if kind == "run":
-            workdir, env = args
-            environment = {k: v for k, v in (os.environ | env).items() if v is not None}
+            workdir, runtime_env, env, profile_env = args
+            # The setup PATH is still the launch default, but references to
+            # PATH must see the command SSH session's original value.
+            references = os.environ | {k: v for k, v in runtime_env.items() if k != "PATH"}
+            try:
+                expanded = expand_profile_env(profile_env, references, "command.env")
+            except RuntimeError as exc:
+                takeover()
+                pipeline_stderr(f"[Command could not start] {exc}\n".encode())
+                peer.sendall(packet("exit", 1))
+                return receive_cleanup(peer, buffer)
+            environment = {k: v for k, v in (references | runtime_env | env | expanded).items() if v is not None}
             try:
                 status = gated_command(peer, buffer, workdir, environment, command, color=color and live)
             except CommandStateUnknown:

@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import tomllib
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from shutil import which
 
@@ -135,8 +136,73 @@ def directories_overlap(left, right):
     return left_id == right_id or left_id in right_ancestors or right_id in left_ancestors
 
 
-def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=()):
+def launch_settings(root, profile):
     from .env import parse_config_env
+
+    base = table(root.get("command", {}), ("needs", "env", "entrypoint"), "command")
+    if "entrypoint" in base and "entrypoint" in root:
+        raise ConfigError("Use either entrypoint or command.entrypoint, not both")
+    profiles = root.get("profiles", {})
+    if not isinstance(profiles, dict):
+        raise ConfigError("profiles must be a table")
+    if profile is not None and profile not in profiles:
+        raise ConfigError(f"Unknown profile {profile!r}")
+    where = f"profiles.{profile}"
+    overlay = table(profiles[profile], ("workdir", "ports", "env", "command"), where) if profile is not None else {}
+    overrides = table(overlay.get("command", {}), ("needs", "env", "entrypoint"), where + ".command")
+
+    def merged_env(base, override, name):
+        return (parse_config_env(base.get("env", {}), name)
+                | parse_config_env(override.get("env", {}), where + "." + name))
+
+    command = base | overrides
+    command["env"] = (parse_config_env(base.get("env", {}), "command.env")
+                      | parse_config_env(overrides.get("env", {}), where + ".command.env"))
+    command.setdefault("entrypoint", root.get("entrypoint", []))
+    return (
+        root | overlay, command, merged_env(root, overlay, "env"),
+    )
+
+
+def selected_setup(entries, command, cli_needs, cli_volume_names):
+    graph = {}
+    for name, entry in entries.items():
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+            raise ConfigError(f"Invalid setup step name: {name!r}")
+        where = f"setup.{name}"
+        table(entry, ("run", "description", "needs", "start", "ready",
+                      "teardown", "copy", "mount", "volume"), where)
+        graph[name] = strings(entry.get("needs", []), f"{where}.needs")
+    graph.update((name, []) for name in cli_volume_names)
+    roots = strings(command["needs"], "command.needs") if "needs" in command else list(entries)
+    for name in roots:
+        if name not in entries:
+            raise ConfigError(f"command.needs: unknown setup step {name!r}")
+    for group in cli_needs:
+        for selector in group.split(","):
+            selector = selector.strip()
+            matches = [name for name in entries if fnmatchcase(name, selector)]
+            if not matches:
+                raise ConfigError(f"--needs: no setup steps match {selector!r}")
+            roots.extend(matches)
+    selected = set()
+    roots.extend(cli_volume_names)
+    while roots:
+        name = roots.pop()
+        if name not in selected:
+            selected.add(name)
+            for dependency in graph[name]:
+                if dependency not in graph:
+                    raise ConfigError(f"setup.{name}: unknown dependency {dependency!r}")
+                roots.append(dependency)
+    graph = {name: needs for name, needs in graph.items() if name in selected}
+    try:
+        return {name: graph[name] for name in graphlib.TopologicalSorter(graph).static_order()}
+    except graphlib.CycleError as exc:
+        raise ConfigError("Setup dependencies contain a cycle") from exc
+
+
+def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=None, cli_needs=()):
     if path is None:
         path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "oncolab/config.toml"
         if not path.exists():
@@ -153,11 +219,11 @@ def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=()):
     if "mounts" in root:
         raise ConfigError("Legacy [mounts.*] entries must be migrated to [setup.<name>].mount. "
                           "Select a dedicated [rclone].config: oncolab transfers the whole file.")
-    table(root, ("rclone", "setup", "entrypoint", "ssh", "workdir", "env", "ports"), str(path))
+    table(root, ("rclone", "setup", "entrypoint", "ssh", "workdir", "env", "ports", "command", "profiles"), str(path))
+    root, command, env = launch_settings(root, profile)
     workdir = PurePosixPath(string(root.get("workdir", "/content"), "workdir"))
     if workdir.anchor != "/" or ".." in workdir.parts:
         raise ConfigError("workdir must be an absolute VM path without '..'")
-    env = parse_config_env(root.get("env", {}))
     rclone = table(root.get("rclone", {}), ("config",), "rclone")
     forwards = ports([*strings(root.get("ports", []), "ports"), *cli_ports])
     ssh = table(root.get("ssh", {}), ("known_hosts",), "ssh")
@@ -218,14 +284,24 @@ def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=()):
         return key
 
     setup = {}
-    if not isinstance(root.get("setup", {}), dict):
+    entries = root.get("setup", {})
+    if not isinstance(entries, dict):
         raise ConfigError("setup must be a table")
-    for name, entry in root.get("setup", {}).items():
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
-            raise ConfigError(f"Invalid setup step name: {name!r}")
+    volume_specs = {}
+    for index, spec in enumerate(cli_volumes, 1):
+        fields = spec.split(":")
+        if len(fields) not in (2, 3) or (len(fields) == 3 and fields[2] not in ("ro", "rw")):
+            raise ConfigError("--volume must be LOCAL:TARGET[:ro|rw]")
+        name = f"local-volume-{index}"
+        while name in entries:
+            name += "-local"
+        volume_specs[name] = {"source": fields[0], "target": fields[1], "readonly": fields[2:] == ["ro"]}
+    jobs = selected_setup(entries, command, cli_needs, volume_specs)
+    for name, needs in jobs.items():
+        if name in volume_specs:
+            continue
+        entry = entries[name]
         where = f"setup.{name}"
-        table(entry, ("run", "description", "needs", "start", "ready",
-                      "teardown", "copy", "mount", "volume"), where)
         if "volume" in entry and {"run", "start", "ready", "copy", "mount", "teardown"} & entry.keys():
             raise ConfigError(f"{where}: volume manages its own setup and teardown")
         if len({"run", "start", "mount"} & entry.keys()) > 1:
@@ -237,7 +313,7 @@ def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=()):
         if not {"run", "start", "copy", "mount", "volume"} & entry.keys():
             raise ConfigError(f"{where}: expected run, start, copy, mount or volume")
         step = {"description": string(entry.get("description", name), f"{where}.description"),
-                "needs": strings(entry.get("needs", []), f"{where}.needs")}
+                "needs": needs}
         for field in ("run", "start", "ready", "teardown"):
             if field in entry:
                 step["argv" if field == "run" else field] = argv(entry[field], f"{where}.{field}")
@@ -255,30 +331,17 @@ def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=()):
         while name.upper().replace("-", "_") in env_names:
             name = "cli-" + name
         add_mount(name, mount_option(value), "--mount", alternate=True)
-    for index, spec in enumerate(cli_volumes, 1):
-        fields = spec.split(":")
-        if len(fields) not in (2, 3) or (len(fields) == 3 and fields[2] not in ("ro", "rw")):
-            raise ConfigError("--volume must be LOCAL:TARGET[:ro|rw]")
-        name = f"local-volume-{index}"
-        while name in setup:
-            name += "-local"
-        add_volume(name, {"source": fields[0], "target": fields[1],
-                          "readonly": fields[2:] == ["ro"]}, "--volume", Path.cwd())
+    for name, spec in volume_specs.items():
+        add_volume(name, spec, "--volume", Path.cwd())
         setup[name] = {"description": f"Mounting {volumes[name]['target']}…", "needs": []}
+    setup = {name: setup[name] for name in jobs}
     if any(workdir.is_relative_to(target) for target in targets):
         raise ConfigError("workdir must be on the VM filesystem, outside mounts")
-    for name, step in setup.items():
-        for dependency in step["needs"]:
-            if dependency not in setup:
-                raise ConfigError(f"setup.{name}: unknown dependency {dependency!r}")
-    try:
-        order = graphlib.TopologicalSorter({name: step["needs"] for name, step in setup.items()}).static_order()
-        setup = {name: setup[name] for name in order}
-    except graphlib.CycleError as exc:
-        raise ConfigError("Setup dependencies contain a cycle") from exc
-    entrypoint = strings(root.get("entrypoint", []), "entrypoint")
+    entrypoint = strings(command["entrypoint"], "entrypoint")
     config = {"mounts": mounts, "setup": setup, "entrypoint": entrypoint,
               "workdir": str(workdir), "env": env}
+    if command["env"]:
+        config["profile_command_env"] = command["env"]
     if volumes:
         config["volumes"] = volumes
     if forwards:

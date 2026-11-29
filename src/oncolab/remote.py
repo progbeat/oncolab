@@ -757,7 +757,7 @@ async def pipeline_setup(run, lifecycle, plan, drive, gate):
     watching = None
     descriptor = None
     try:
-        setup_env, command_env = json.loads(await stream.readline())
+        setup_env, command_env, profile_command_env = json.loads(await stream.readline())
         setup_env = expand_profile_env(setup_env, os.environ)
         lifecycle.environment = os.environ | setup_env
 
@@ -796,7 +796,7 @@ async def pipeline_setup(run, lifecycle, plan, drive, gate):
         await accepted
         inherited = {key: value for key, value in os.environ.items()
                      if key in ("PATH", "COLAB_DRIVE") or key.startswith("ONCOLAB_MOUNT_")}
-        return status, inherited | setup_env | command_env
+        return status, inherited, setup_env | command_env, profile_command_env
     finally:
         transport.close()
         if watching is not None:
@@ -831,10 +831,11 @@ def main():
             handoff = None
             print("\x1b[A\r" + ("\x1b[K" if erase else ""), end="", flush=True)
 
-    os.environ["PATH"] = str(Path.home() / ".local/bin") + ":" + os.environ["PATH"]
+    ssh_path = os.environ["PATH"]
+    os.environ["PATH"] = str(Path.home() / ".local/bin") + ":" + ssh_path
     drive = None
     jobdir = Path(plan["jobdir"]) if "jobdir" in plan else None
-    setup_env, command_env = {}, {}
+    setup_env, command_env, profile_command_env = {}, {}, {}
     lifecycle = Lifecycle()
     status = 1
     previous = {n: signal(n, lifecycle.interrupt) for n in (SIGINT, SIGHUP, SIGTERM)}
@@ -873,7 +874,7 @@ def main():
                 try:
                     with claimed.open() as file:
                         claimed.unlink()
-                        setup_env, command_env = json.load(file)
+                        setup_env, command_env, profile_command_env = json.load(file)
                 finally:
                     claimed.unlink(missing_ok=True)
         if not plan.get("copy_supplies_workdir"):
@@ -893,7 +894,7 @@ def main():
             # synchronous preflight already failed.
             sys.stdout.buffer.write(SETUP_LISTENING)
             sys.stdout.buffer.flush()
-            status, command_env = progress(lambda run: pipeline_setup(run, lifecycle, plan, drive, gate),
+            status, runtime_env, command_env, profile_command_env = progress(lambda run: pipeline_setup(run, lifecycle, plan, drive, gate),
                                            False, False, capture=True)
             send_setup_output(gate, lifecycle)
         else:
@@ -910,18 +911,26 @@ def main():
             lifecycle.check_services()
             argv = [*plan["entrypoint"], *command]
             try:
-                environment = {name: value for name, value in (lifecycle.environment | command_env).items()
-                               if value is not None}
                 if owner:
-                    gate.send("run", os.getcwd(), command_env)
+                    gate.send("run", os.getcwd(), runtime_env, command_env, profile_command_env)
                     sent_result = True
                     status = gate.receive_status(lambda: lifecycle.interrupted)
                 else:
                     takeover()
-                    with sp.Popen(argv, env=environment) as cmd:
-                        lifecycle.command = cmd
-                        code = cmd.wait()
-                    status = code if code >= 0 else 128 - code
+                    try:
+                        expanded = expand_profile_env(profile_command_env, os.environ | {"PATH": ssh_path},
+                                                      "command.env")
+                    except RuntimeError as exc:
+                        report("Command could not start", str(exc))
+                        status = 1
+                    else:
+                        environment = {name: value for name, value in
+                                       (lifecycle.environment | expanded | command_env).items()
+                                       if value is not None}
+                        with sp.Popen(argv, env=environment) as cmd:
+                            lifecycle.command = cmd
+                            code = cmd.wait()
+                        status = code if code >= 0 else 128 - code
             except OSError as exc:
                 if owner:
                     raise

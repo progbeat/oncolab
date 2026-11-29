@@ -609,7 +609,8 @@ async def wait_setup_listener(process):
 
 
 def embedded_gate(protocol, render_source):
-    return "\n".join((*render_source, protocol, "raise SystemExit(command_gate_main(progress))"))
+    return "\n".join((*render_source, inspect.getsource(expand_profile_env), protocol,
+                      "raise SystemExit(command_gate_main(progress))"))
 
 
 def run_session(name, config, rclone_ini, known_hosts, command, forward, terminal, color, attempted, *,
@@ -628,15 +629,17 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
     config = dict(config)
     env = config.pop("env", {})
     command_env = config.pop("command_env", {})
+    profile_command_env = config.pop("profile_command_env", {})
+    has_env = bool(env or command_env or profile_command_env)
     ports = config.pop("ports", ())
     task_copies = task_copies or {}
     groups = {}
     config["setup"] = {name: dict(step) for name, step in config["setup"].items()}
     markers = {"copy-result": "", "copy-ok": "ok", "copy-failed": "failed"}
     sources, targets = zip(*copies) if copies else ((), ())
-    if env or command_env or sources or task_copies:
+    if has_env or sources or task_copies:
         config["jobdir"] = jobdir
-    if env or command_env:
+    if has_env:
         config["has_env"] = True
     if sources:
         config["copy_result"] = result
@@ -644,8 +647,8 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
     staging = {}
     if rclone_ini is not None:
         staging[drive_stage] = {"rclone.conf": rclone_ini}
-    if env or command_env or sources or task_copies:
-        staging[jobdir] = {"env.json": json.dumps([env, command_env])} if env or command_env else {}
+    if has_env or sources or task_copies:
+        staging[jobdir] = {"env.json": json.dumps([env, command_env, profile_command_env])} if has_env else {}
     if sources:
         staging[jobdir].update(markers)
     for number, (task, entries) in enumerate(task_copies.items()):
@@ -693,7 +696,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         # The setup channel is detached; mirror the TERM that OpenSSH sends
         # on the command's PTY without overriding a profile value.
         setup_env = {"TERM": os.environ.get("TERM", "dumb"), **env} if tty == "-t" else env
-        staged_input = ssh_pipeline.packet(setup_env, command_env)
+        staged_input = ssh_pipeline.packet(setup_env, command_env, profile_command_env)
         if rclone_ini is not None:
             data = rclone_ini.encode() if isinstance(rclone_ini, str) else rclone_ini
             staged_input += (json.dumps(base64.b64encode(data).decode()) + "\n").encode()
@@ -1137,6 +1140,10 @@ def parse_args():
     parser.add_argument("-e", "--env", action="append", default=[], metavar="NAME[=VALUE]",
                         help="Set a value or forward a named local variable; repeatable")
     parser.add_argument("--config", type=Path, help="Use an explicit local TOML configuration")
+    parser.add_argument("--profile", action="append", default=[], metavar="NAME",
+                        help="Select one named launch profile from the configuration")
+    parser.add_argument("--needs", action="append", default=[], metavar="JOBS",
+                        help="Add comma-separated setup jobs or glob patterns to the command's setup")
     hardware = parser.add_mutually_exclusive_group()
     hardware.add_argument("--gpu", metavar="MODEL",
                           help="Request a GPU: T4, L4, G4, A100, H100 (subject to availability)")
@@ -1150,6 +1157,8 @@ def parse_args():
     parser.add_argument("-A", "--forward-agent", action="store_true", help="Forward the local SSH agent")
     parser.add_argument("command", nargs=argparse.REMAINDER, metavar="COMMAND")
     args = parser.parse_args()
+    if len(args.profile) > 1:
+        parser.error("--profile may only be specified once")
     def retry_setting(name, parse, fallback, minimum, maximum):
         try:
             value = parse(os.environ.get(name) or fallback)
@@ -1178,8 +1187,13 @@ def parse_args():
 
 def command_line(parser, args, command):
     try:
-        config, rclone_path, known_hosts = plan(args.config, cli_mounts=args.mount, cli_ports=args.publish, cli_volumes=args.volume)
+        config, rclone_path, known_hosts = plan(
+            args.config, cli_mounts=args.mount, cli_ports=args.publish, cli_volumes=args.volume,
+            profile=args.profile[0] if args.profile else None, cli_needs=args.needs)
         config["command_env"] = parse_env(args.env)
+        if profile_command_env := config.get("profile_command_env"):
+            for name in config["command_env"]:
+                profile_command_env.pop(name, None)
         copies, task_groups = prepare_copies(config, args.copy, args.copy_to)
         ini = read_rclone_config(rclone_path) if rclone_path is not None else None
     except (ValueError, OSError) as exc:
