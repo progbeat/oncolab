@@ -4,8 +4,7 @@
 
 Read [README.md](README.md) and [docs/configuration.md](docs/configuration.md)
 before changing behavior. Keep unrelated behavior unchanged. Document the
-user-facing contract in the repository; an issue or chat is not a substitute
-for documentation.
+user-facing contract in the repository, not just in issues or chat.
 
 ## Verification and review
 
@@ -13,11 +12,10 @@ for documentation.
   fixing a confirmed bug, reduce it to the smallest case that still reproduces
   the failure. Keep that case as a regression test: it must fail for the
   expected reason before the fix and pass afterward.
-- Run `uv run --locked python -m unittest discover -s tests -v` for code
-  changes. Report what you actually verified: mocked or skipped tests do not
-  establish live Colab, SSH, or rclone behavior. For changes that depend on
-  those integrations, run a focused live check when available and state what
-  remains unverified.
+- For code changes, run `uv run --locked python -m unittest discover -s tests -v`.
+  Run focused live checks when changes depend on Colab, SSH, or rclone and
+  those services are available. State what remains unverified; mocked or
+  skipped tests are not live evidence.
 
 ### Cold review
 
@@ -38,8 +36,8 @@ the agreed contract.
    step 1 before committing and publishing them. Repeat the PR review if the
    target branch, merge-base SHA, or head SHA changes after approval.
 
-Do not call a PR ready to merge until both approvals are in and CI has passed
-on the approved PR head. Merge only at the author's explicit request.
+A PR is ready only after both approvals and green CI on the approved head.
+Merge only at the author's explicit request.
 
 #### Reviewer prompt
 
