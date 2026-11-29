@@ -403,11 +403,23 @@ class Lifecycle:
         self.command = None
         self.interrupted = 0
         self.environment = None
+        self.profile_environment = None
         self.nodes = {}
         self.began = set()
         self.services = {}
         self.setup_output = None
         self.setup_sink = None
+
+    def configure_environment(self, mounts, profile):
+        self.profile_environment = profile
+        self.inherited_environment = dict(os.environ)
+        for name, mount in mounts.items():
+            var = name.removeprefix("mounts.").upper().replace("-", "_")
+            self.inherited_environment[f"ONCOLAB_MOUNT_{var}"] = mount["target"]
+        if work := mounts.get("mounts.work"):
+            self.inherited_environment["COLAB_DRIVE"] = work["target"]
+        self.setup_environment = expand_profile_env(profile, self.inherited_environment)
+        self.environment = self.inherited_environment | self.setup_environment
 
     def write_setup_output(self, data):
         if self.setup_sink is not None:
@@ -685,12 +697,22 @@ async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
     drive_tasks = []
     bash = ["bash", "-eo", "pipefail", "-c"]
     setup_mounts = {step.get("mount") for step in configured.values()}
-    active_mounts = {step.get("mount") for step in setup.values()}
+    active_mounts = {step["mount"] for step in setup.values() if "mount" in step}
     explicit_mounts = set(plan.get("explicit_mounts", ()))
     cli_mounts = [name for name in plan.get("mounts", {})
                   if name not in active_mounts and (name not in setup_mounts or name in explicit_mounts)]
-    use_drive = drive and (cli_mounts or any("mount" in step for step in setup.values())
-                           or not plan.get("mounts"))
+    mounts = plan.get("mounts", {})
+    selected_mounts = {name: mount for name, mount in mounts.items()
+                       if name in active_mounts or name in cli_mounts}
+    use_drive = drive is not None and bool(selected_mounts)
+    if lifecycle.profile_environment is not None and selected_mounts != mounts:
+        try:
+            lifecycle.configure_environment(selected_mounts, lifecycle.profile_environment)
+        except RuntimeError as exc:
+            for task in tasks.values():
+                task.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            raise SetupPreflightError(str(exc)) from exc
     environment = lifecycle.environment if lifecycle.environment is not None else os.environ
     workdir_ready = ("copy",) if copy_supplies_workdir else ()
 
@@ -838,8 +860,7 @@ async def pipeline_setup(run, lifecycle, plan, drive, gate):
     descriptor = None
     try:
         setup_env, command_env, profile_command_env = json.loads(await stream.readline())
-        setup_env = expand_profile_env(setup_env, os.environ)
-        lifecycle.environment = os.environ | setup_env
+        lifecycle.configure_environment(plan["mounts"], setup_env)
 
         async def receive_drive():
             raw = base64.b64decode(json.loads(await stream.readline()), validate=True)
@@ -874,9 +895,9 @@ async def pipeline_setup(run, lifecycle, plan, drive, gate):
         watching = asyncio.create_task(detect_disconnect())
         status = await lifecycle.prepare(run, plan, drive, receive_drive if drive is not None else None)
         await accepted
-        inherited = {key: value for key, value in os.environ.items()
+        inherited = {key: value for key, value in lifecycle.inherited_environment.items()
                      if key in ("PATH", "COLAB_DRIVE") or key.startswith("ONCOLAB_MOUNT_")}
-        return status, inherited, setup_env | command_env, profile_command_env
+        return status, inherited, lifecycle.setup_environment | command_env, profile_command_env
     finally:
         transport.close()
         if watching is not None:
@@ -938,9 +959,6 @@ def main():
             drive = DriveMounts(directory)
             if not owner:
                 (path / "rclone.conf").rename(drive.config)
-            for name, mount in plan["mounts"].items():
-                var = name.removeprefix("mounts.").upper().replace("-", "_")
-                os.environ[f"ONCOLAB_MOUNT_{var}"] = mount["target"]
         if jobdir:
             st = jobdir.lstat()
             if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
@@ -959,11 +977,8 @@ def main():
                     claimed.unlink(missing_ok=True)
         if not plan.get("copy_supplies_workdir"):
             enter_workdir(plan)
-        work = plan["mounts"].get("mounts.work")
-        if work:
-            os.environ["COLAB_DRIVE"] = work["target"]
-        setup_env = expand_profile_env(setup_env, os.environ)
-        lifecycle.environment = os.environ | setup_env
+        if not owner:
+            lifecycle.configure_environment(plan["mounts"], setup_env)
         options = {"labels": plan["progress_labels"]} if "progress_labels" in plan else {}
         # Replaying hook diagnostics while the live renderer owns the
         # cursor can overwrite their first line (or leave stale timer text).
@@ -998,7 +1013,7 @@ def main():
                 else:
                     takeover()
                     try:
-                        expanded = expand_profile_env(profile_command_env, os.environ | {"PATH": ssh_path},
+                        expanded = expand_profile_env(profile_command_env, lifecycle.inherited_environment | {"PATH": ssh_path},
                                                       "launch.env")
                     except RuntimeError as exc:
                         report("Command could not start", str(exc))

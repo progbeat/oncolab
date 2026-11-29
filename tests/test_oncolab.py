@@ -322,6 +322,25 @@ class Teardown(unittest.TestCase):
             progress.assert_not_called()
             release.assert_called_once_with()
 
+    def test_pruned_drive_is_not_advertised_in_single_channel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "drive"
+            stage.mkdir(mode=0o700)
+            (stage / "rclone.conf").touch()
+            plan = {
+                "workdir": tmp, "entrypoint": [], "setup_roots": ["cached"],
+                "mounts": {"mounts.work": {"target": "/mnt/work"}},
+                "setup": {
+                    "work": {"description": "work", "needs": [], "mount": "mounts.work"},
+                    "cached": {"description": "cached", "needs": ["work"], "skip_if": ["true"]},
+                },
+            }
+            command = ["/bin/sh", "-ec", 'test -z "${COLAB_DRIVE+x}${ONCOLAB_MOUNT_WORK+x}"']
+            argv = ["remote.py", str(stage), "0", json.dumps(plan), *command]
+            with (patch("sys.argv", argv), patch.dict(os.environ),
+                  patch.object(remote, "enter_workdir"), patch.object(remote, "unassign")):
+                self.assertEqual(remote.main(), 0)
+
     def test_bad_command_env_runs_single_channel_setup_and_teardown(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -493,9 +512,12 @@ mount = { source = "drive:work", target = "/mnt/work" }
                 return subprocess.CompletedProcess([], 0)
             return await real_command(argv, env)
 
+        lifecycle = remote.Lifecycle()
+        lifecycle.configure_environment(config["mounts"], {"OUTPUT": "${COLAB_DRIVE}"})
         with patch.object(remote, "command_result", side_effect=command):
-            self.assertEqual(await remote.setup_all(run, config, drive), 0)
+            self.assertEqual(await remote.setup_all(run, config, drive, lifecycle), 0)
         drive.attach.assert_awaited_once_with(config["mounts"]["mounts.work"])
+        self.assertEqual(lifecycle.environment["OUTPUT"], "/mnt/work")
 
     async def test_bad_probe_does_not_run_setup(self):
         for check, diagnostic in (
@@ -574,7 +596,7 @@ class CLI(unittest.TestCase):
             drive.socket.exists.return_value = False
             with (patch.object(remote, "command_result", new=AsyncMock(return_value=subprocess.CompletedProcess(
                        [], 23, b"", fault))), patch("sys.stderr", new_callable=io.StringIO) as stderr):
-                status = progress(lambda run: remote.setup_all(run, {"setup": {}, "mounts": {}, "debug": debug}, drive),
+                status = progress(lambda run: remote.setup_all(run, {"setup": {}, "mounts": {"mounts.test": {"target": "/mnt/test"}}, "debug": debug}, drive),
                                   False, False, capture=True)
             self.assertEqual(status, 23)
             self.assertIn("Preparing FUSE", stderr.getvalue())

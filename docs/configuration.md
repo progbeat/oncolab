@@ -296,7 +296,9 @@ step with `copy = "prepare.sh:-"` and run `["bash", "-s"]`.
 
 Set `skip_if` to a shell string or an argv array. oncolab checks it on the VM
 in the setup environment before running any selected setup jobs. It must not
-rely on files, mounts, or tools created by another setup job.
+rely on files, mounts, or tools created by another setup job. During this check,
+Drive path variables can describe candidate mounts; they do not confirm that a
+mount exists.
 
 ```toml
 [launch]
@@ -355,8 +357,10 @@ from several named remotes in that file. If a source or target contains a
 literal comma, declare the mount in TOML instead of using `--mount`.
 Targets must be empty,
 non-overlapping directories below `/content`, `/mnt`, `/home`, or `/root`.
-The tool exports `ONCOLAB_MOUNT_<NAME>` to setup and the command (uppercased, with
-hyphens replaced by underscores). A mount named `work` also sets `COLAB_DRIVE`.
+For Drive mounts that run, the tool exports `ONCOLAB_MOUNT_<NAME>` to setup jobs
+and the command (uppercased, with hyphens replaced by underscores). A mount named
+`work` also sets `COLAB_DRIVE`. A mount pruned by `skip_if` provides neither
+variable unless the mount is still requested, for example via `--mount`.
 
 All mounts in the session share one rclone config. If `[rclone].config` is
 set, use that file; `~` is expanded and relative paths resolve beside the
