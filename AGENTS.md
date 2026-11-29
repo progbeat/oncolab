@@ -25,6 +25,12 @@ For each review, spawn a new reviewer subagent with no prior chat context.
 Give it the task requirements and the review target, without implementation
 hints or findings from earlier reviews.
 
+Review findings do not override decisions agreed with the author. Never
+change agreed behavior to resolve a review finding or obtain approval. If a
+reviewer misreads correct behavior, clarify it without changing it: improve
+names or structure, add a targeted comment, or document the agreed contract.
+Then rerun the cold review without coaching the new reviewer.
+
 1. **Before committing:** review the complete intended local change, including
    staged edits and any new files that belong in the commit. Fix confirmed
    blockers and repeat until the reviewer explicitly returns `APPROVE`.
