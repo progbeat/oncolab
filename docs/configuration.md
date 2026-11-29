@@ -290,21 +290,22 @@ public URL.
 An optional top-level `entrypoint` array prefixes the command arguments, like
 [Docker's exec form](https://docs.docker.com/reference/dockerfile/#entrypoint).
 Put it before the first TOML table. To set or extend environment variables,
-use [`[env]`](#working-directory-and-environment) instead. An entrypoint is
-useful for shell operations, for example to set the command's file-creation mask:
+use [`[env]`](#working-directory-and-environment) instead.
+
+For a profile that runs CPU-heavy jobs at a lower scheduling priority:
 
 ```toml
-entrypoint = ["sh", "-c", 'umask 077; exec "$@"', "entrypoint"]
+entrypoint = ["nice", "-n", "10"]
 ```
 
-The final `"entrypoint"` is the shell's `$0`, not another command. Without it,
-the first word of the requested command would occupy `$0` instead of appearing
-in `"$@"`.
+With that profile, `oncolab -- python train.py` runs
+`nice -n 10 python train.py` on the VM. This applies to the requested command,
+not to SSH or the setup steps.
 
-A wrapper script can instead be installed by setup and invoked as
-`entrypoint = ["/path/to/runner"]`; finish it with `exec "$@"`.
-A wrapper can switch users, but default root-owned FUSE mounts are not
-accessible to the new UID. Changing only `HOME` does not change the UID.
+For custom launch logic, the entrypoint can point to a script installed by setup.
+
+An entrypoint that switches users may lose access to root-owned FUSE mounts.
+Changing only `HOME` does not change the UID.
 
 ## Examples
 
