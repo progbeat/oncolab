@@ -20,6 +20,21 @@ trust the VM and the software running there. The official Colab CLI must be
 available as `colab` on PATH. Version 0.8.0 was used to test this release; the
 dependency is not pinned.
 
+## Retry and progress reference
+
+See [troubleshooting](troubleshooting.md) for fixes to common problems.
+Allocation retries temporary failures in lookup or creation, starting with a
+one-second delay. A server-provided `Retry-After` is never shortened.
+`COLAB_CLI_REQUEST_TIMEOUT`, `COLAB_CLI_RETRY_BACKOFF`, and
+`COLAB_CLI_ASSIGN_RETRIES` still apply; `--attempts` overrides the last one.
+Once the VM has been allocated, retryable SSH failures receive a fresh
+attempt budget on that VM. Key and host verification failures are not retried.
+
+Use `--timings` to retain completed phases on stderr. The setup summary
+keeps only the jobs on the dependency chain that determined when setup ended.
+Command output is unchanged. Setup commands show captured output on failure,
+service and readiness output stays quiet, and teardown output goes to stderr.
+
 ## Profiles
 
 No profile is loaded from the current project automatically. The default is
