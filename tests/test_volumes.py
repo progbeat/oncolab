@@ -191,7 +191,7 @@ class VolumeLifecycleTests(unittest.TestCase):
                     local.forwarded_flush_port = 9001
                     local.flush_port = 8001
                     self.assertTrue(local.keep_transport(["ssh"], "VM", directory))
-                    self.assertIn("127.0.0.1:9001:127.0.0.1:8001", probe.call_args.args[0])
+                    self.assertIn("127.0.0.1:0:127.0.0.1:8001", probe.call_args.args[0])
                     self.assertEqual(timer.call_args.args[0][-1], "-O")
             try:
                 with patch("oncolab.volumes.write_diagnostic"):
@@ -260,10 +260,13 @@ class VolumeLifecycleTests(unittest.TestCase):
             local.exports = {"dead": dead, "live": live}
             local.tokens = {"live-token": live}
             local.forwarded_exports = {"dead": 9001, "live": 9002}
-            with (patch("oncolab.volumes.subprocess.run", return_value=Mock(returncode=0)) as mux,
+            with (patch("oncolab.volumes.subprocess.run", side_effect=[
+                    Mock(returncode=0), Mock(returncode=1), Mock(returncode=0),
+                  ]) as mux,
                   patch("oncolab.volumes.subprocess.Popen") as timer):
                 self.assertTrue(local.keep_transport(["ssh"], "VM", root))
+            self.assertIn("127.0.0.1:0:127.0.0.1:8001", mux.call_args_list[-2].args[0])
             self.assertIn("127.0.0.1:9001:127.0.0.1:8001", mux.call_args.args[0])
             live.lease.assert_called_once()
-            self.assertIn("127.0.0.1:9002:127.0.0.1:8002", timer.call_args.args[0][4])
+            self.assertIn("127.0.0.1:0:127.0.0.1:8002", timer.call_args.args[0][4])
             self.assertNotIn("dead", (root / "transport.json").read_text())

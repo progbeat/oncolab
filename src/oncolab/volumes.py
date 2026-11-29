@@ -37,14 +37,14 @@ def control(*args):
     except (OSError, subprocess.SubprocessError):
         return False
 while time.monotonic() < deadline:
-    for pid, binding in forwards[:]:
+    for pid, bindings in forwards[:]:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
-            if not control("cancel", "-R", binding):
+            if not any(control("cancel", "-R", binding) for binding in bindings):
                 control("exit")
                 sys.exit(1)
-            forwards.remove([pid, binding])
+            forwards.remove([pid, bindings])
     if not forwards:
         break
     time.sleep(1)
@@ -332,9 +332,14 @@ class LocalVolumes:
         mux = [*ssh, "-o", "ProxyCommand=false", "-O"]
         quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
 
+        def cancel_bindings(remote, local):
+            # Some OpenSSH builds retain the requested port (zero) in the
+            # mux table; others match the allocated port on cancellation.
+            return [f"127.0.0.1:{port}:127.0.0.1:{local}" for port in (0, remote)]
+
         def cancel(remote, local):
-            binding = f"127.0.0.1:{remote}:127.0.0.1:{local}"
-            return subprocess.run([*mux, "cancel", "-R", binding, target], timeout=4, **quiet).returncode == 0
+            return any(subprocess.run([*mux, "cancel", "-R", binding, target], timeout=4, **quiet).returncode == 0
+                       for binding in cancel_bindings(remote, local))
 
         leased = {}
         try:
@@ -343,11 +348,10 @@ class LocalVolumes:
             if self.forwarded_flush_port and not cancel(self.forwarded_flush_port, self.flush_port):
                 return False  # The in-process flush listener does not outlive oncolab.
             for name, export in self.exports.items():
-                remote = self.forwarded_exports[name]
                 try:
                     export.lease()
                 except OSError:
-                    if not cancel(remote, export.port):
+                    if not cancel(self.forwarded_exports[name], export.port):
                         return False
                 else:
                     leased[name] = export
@@ -356,7 +360,7 @@ class LocalVolumes:
 
             # A new recovery shell can reset the mux idle timer. Close it at
             # the original deadline; cancel individual ports if an exporter dies.
-            bindings = [[ex.process.pid, f"127.0.0.1:{self.forwarded_exports[name]}:127.0.0.1:{ex.port}"]
+            bindings = [[ex.process.pid, cancel_bindings(self.forwarded_exports[name], ex.port)]
                         for name, ex in leased.items()]
             control = Path(directory) / "ssh"
             command = shlex.join(["ssh", "-F", os.devnull, "-S", str(control),
