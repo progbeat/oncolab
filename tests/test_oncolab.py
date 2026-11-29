@@ -497,27 +497,6 @@ mount = { source = "drive:work", target = "/mnt/work" }
             self.assertEqual(await remote.setup_all(run, config, drive), 0)
         drive.attach.assert_awaited_once_with(config["mounts"]["mounts.work"])
 
-    async def test_pruned_writable_volume_confirms_empty_writeback_without_mounting(self):
-        check, flush = ["check"], ["flush"]
-        setup = {
-            "volume": {"description": "volume", "needs": [], "unused_volume_flush": flush},
-            "skip": {"description": "skip", "needs": ["volume"], "skip_if": check},
-        }
-        for guard_status in (0, 2):
-            with self.subTest(guard_status=guard_status):
-                run = AsyncMock()
-                plan = {"setup": setup, "setup_roots": ["skip"]}
-                with patch.object(remote, "command_result", side_effect=[
-                    subprocess.CompletedProcess([], guard_status), subprocess.CompletedProcess([], 0),
-                ]) as command:
-                    if guard_status:
-                        with self.assertRaisesRegex(RuntimeError, r"setup\.skip\.skip_if failed"):
-                            await remote.setup_all(run, plan, None)
-                    else:
-                        self.assertEqual(await remote.setup_all(run, plan, None), 0)
-                self.assertEqual([call.args[0] for call in command.await_args_list], [check, flush])
-                run.assert_not_called()
-
     async def test_bad_probe_does_not_run_setup(self):
         for check, diagnostic in (
             ([sys.executable, "-c", "raise SystemExit(2)"], "exit 2"),

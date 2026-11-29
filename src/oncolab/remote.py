@@ -609,20 +609,6 @@ async def active_setup(setup, roots, environment):
             for name, step in setup.items() if name in active}
 
 
-async def unconfirmed_unused_volume(configured, active, environment):
-    async def confirm(name, argv):
-        try:
-            result = await command_result(argv, environment, timeout=3)
-        except OSError:
-            return name
-        return name if result.returncode else None
-
-    outcomes = await asyncio.gather(*(confirm(name, step["unused_volume_flush"])
-                                      for name, step in configured.items()
-                                      if name not in active and "unused_volume_flush" in step))
-    return next((name for name in outcomes if name is not None), None)
-
-
 async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
     lifecycle = lifecycle or Lifecycle()
     tasks = {}
@@ -687,20 +673,9 @@ async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
     setup = configured
     if "setup_roots" in plan:
         try:
-            try:
-                copy_status = await tasks["copy"] if copy_supplies_workdir else 0
-                setup = {} if copy_status else await active_setup(configured, plan["setup_roots"],
-                                                                 lifecycle.environment)
-                unconfirmed = await unconfirmed_unused_volume(configured, setup, lifecycle.environment)
-            except (SetupPreflightError, asyncio.CancelledError):
-                # The preflight failed before any remote volume could be mounted.
-                # Keep its diagnostic (or cancellation) even if the transport is gone.
-                await unconfirmed_unused_volume(configured, {}, lifecycle.environment)
-                raise
-            if copy_status:
+            if copy_supplies_workdir and (copy_status := await tasks["copy"]):
                 return copy_status
-            if unconfirmed is not None:
-                raise SetupPreflightError(f"Could not confirm writeback for skipped volume {unconfirmed!r}.")
+            setup = await active_setup(configured, plan["setup_roots"], lifecycle.environment)
         except BaseException:
             for task in tasks.values():
                 task.cancel()

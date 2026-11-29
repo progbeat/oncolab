@@ -15,7 +15,6 @@ import time
 import unicodedata
 from contextlib import ExitStack, contextmanager
 from importlib.resources import files
-from inspect import getsource
 from pathlib import Path
 from tempfile import mkdtemp
 from threading import Lock, Thread
@@ -23,7 +22,6 @@ from threading import Lock, Thread
 from .allocation import write_diagnostic
 from .config import directory_span
 from .diagnostics import outcome
-from .volume_hook import confirm_writeback
 
 
 # Internal hooks run on the Colab VM, independently of the user's PATH.
@@ -243,6 +241,8 @@ class LocalVolumes:
         self.color = color
         self.exports = {}
         self.tokens = {}
+        self.mount_admission = Lock()
+        self.conditional_mounts = {}
         self.dispatched = False
         self.state = None
         self.temporary = None
@@ -293,18 +293,30 @@ class LocalVolumes:
             raise
 
     def start_flush_listener(self):
-        tokens = self.tokens
+        volumes = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
-                export = tokens.get(self.path.removeprefix("/"))
+                path = self.path.removeprefix("/")
+                arm, token = path.startswith("arm/"), path.removeprefix("arm/")
+                export = volumes.tokens.get(token)
                 if export is None:
                     self.send_error(404)
                     return
                 try:
-                    export.drain()
+                    with volumes.mount_admission:
+                        phase = volumes.conditional_mounts.get(token)
+                        if arm:
+                            if phase != "pending":
+                                raise OSError("Mount admission is closed")
+                            volumes.conditional_mounts[token] = "armed"
+                            export.flushed = False
+                        elif phase == "pending":
+                            volumes.conditional_mounts[token] = "unused"
+                    if not arm and phase not in ("pending", "unused"):
+                        export.drain()
                 except (OSError, ValueError, KeyError, http.client.HTTPException):
-                    self.send_error(503, "Host writeback not confirmed")
+                    self.send_error(503, "Host did not admit the mount" if arm else "Host writeback not confirmed")
                 else:
                     self.send_response(204)
                     self.end_headers()
@@ -349,13 +361,20 @@ class LocalVolumes:
                         "argv": [SYSTEM_PYTHON, "-I", helper, "mount", *args],
                         "teardown": [SYSTEM_PYTHON, "-I", helper, "unmount", *args]}
                 if conditional and export in tokens:
-                    # An unused volume has no remote mount or installed helper, but
-                    # still needs to acknowledge its host's (empty) writeback queue.
-                    flush = ("import sys\nfrom urllib.request import ProxyHandler, Request, build_opener\n"
-                             + getsource(confirm_writeback) + "\nconfirm_writeback(*sys.argv[1:])")
-                    step["unused_volume_flush"] = [SYSTEM_PYTHON, "-I", "-c", flush, str(flush_port), tokens[export]]
+                    # No writes are possible until the remote mount hook arms
+                    # this export. Untouched exports need no cleanup request.
+                    with self.mount_admission:
+                        self.conditional_mounts[tokens[export]] = "pending"
+                        export.flushed = True
+                    step["argv"].append("arm")
             changed[name] = step
         return changed
+
+    def close_mount_admission(self):
+        with self.mount_admission:
+            for token, phase in self.conditional_mounts.items():
+                if phase == "pending":
+                    self.conditional_mounts[token] = "unused"
 
     @property
     def has_unflushed_writes(self):
