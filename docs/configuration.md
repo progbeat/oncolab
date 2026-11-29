@@ -105,9 +105,6 @@ profile inside it. Without `--profile`, oncolab uses the base configuration.
 Use `[launch]` for settings that control how the command runs. The command
 itself still comes from the CLI.
 
-If upgrading from 0.6.0, replace `command` with `launch` in table headers,
-including named profiles and environment subtables.
-
 ### Choosing setup jobs
 
 ```toml
@@ -365,9 +362,9 @@ With that profile, `oncolab -- python train.py` runs
 `nice -n 10 python train.py` on the VM. This applies to the requested command,
 not to SSH or the setup steps.
 
-The existing top-level `entrypoint` spelling remains supported before the first
-TOML table. Do not set both base spellings in the same file. A named profile can override either
-base spelling via `[profiles.<name>.launch].entrypoint`.
+Set the base entrypoint either as a top-level `entrypoint` before the first TOML
+table or as `[launch].entrypoint`, not both. A named profile can override either
+with `[profiles.<name>.launch].entrypoint`.
 
 For custom launch logic, the entrypoint can point to a script installed by setup.
 
