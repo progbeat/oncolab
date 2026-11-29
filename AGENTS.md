@@ -25,19 +25,18 @@ For each review, spawn a new reviewer subagent with no prior chat context.
 Give it the task requirements and the review target, without implementation
 hints or findings from earlier reviews.
 
-Review findings do not override decisions agreed with the author. Never
-change agreed behavior to resolve a review finding or obtain approval. If a
-reviewer misreads correct behavior, clarify it without changing it: improve
-names or structure, add a targeted comment, or document the agreed contract.
-Then rerun the cold review without coaching the new reviewer.
+Never change behavior agreed with the author to satisfy a review finding or
+obtain approval. If a reviewer misreads correct behavior, clarify it without
+changing it: improve names or structure, add a targeted comment, or document
+the agreed contract.
 
 1. **Before committing:** review the complete intended local change, including
    staged edits and any new files that belong in the commit. Fix confirmed
    blockers and repeat until the reviewer explicitly returns `APPROVE`.
 2. **After publishing:** give a separate reviewer the PR URL. Require an
-   explicit `APPROVE` on the actual PR diff at the final head SHA. If changes
-   are needed, return to step 1 before committing and publishing the fix.
-   If the head or PR diff changes after approval, repeat the PR review.
+   explicit `APPROVE` on the actual PR diff. If fixes are needed, return to
+   step 1 before committing and publishing them. Repeat the PR review if the
+   target branch, merge-base SHA, or head SHA changes after approval.
 
 Do not call a PR ready to merge until both approvals are in and CI has passed
 on the approved PR head. Merge only at the author's explicit request.
@@ -47,7 +46,8 @@ on the approved PR head. Merge only at the author's explicit request.
 ```
 Privately review [complete local changes or PR URL] against the task
 requirements. Do not edit code or send or post anything on the author's
-behalf. For a PR, report the exact head SHA reviewed.
+behalf. For a PR, report the target branch and the exact merge-base and head
+SHAs of the diff you reviewed.
 
 Look for actionable bugs and regressions. For each finding, give its location,
 a minimal reproduction, and the user impact. Assess whether the code can be
