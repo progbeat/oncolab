@@ -18,6 +18,7 @@ for documentation.
   establish live Colab, SSH, or rclone behavior. For changes that depend on
   those integrations, run a focused live check when available and state what
   remains unverified.
+
 ### Cold review
 
 For each review, spawn a new reviewer subagent with no prior chat context.
@@ -37,7 +38,7 @@ on the approved PR head. Merge only at the author's explicit request.
 
 #### Reviewer prompt
 
-```text
+```
 Privately review [complete local changes or PR URL] against the task
 requirements. Do not edit code or send or post anything on the author's
 behalf. For a PR, report the exact head SHA reviewed.
