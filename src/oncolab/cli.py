@@ -243,7 +243,7 @@ def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=Fal
     try:
         with TemporaryFile() as diagnostic, sp.Popen(
             [*channel, command], stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=diagnostic,
-        ) as process, copy_channel(channels, process.terminate):
+        ) as process, copy_channel(channels, lambda: process.terminate()):
             try:
                 with process.stdin:
                     send_archive(process.stdin, sources)
@@ -412,7 +412,7 @@ def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=False, cha
         TemporaryFile() as diagnostic,
         sp.Popen([*channel, command], stdin=sp.DEVNULL, stdout=sp.PIPE,
                  stderr=diagnostic, text=True) as broker,
-        copy_channel(channels, broker.terminate),
+        copy_channel(channels, lambda: broker.terminate()),
     ):
         def report_result(job):
             if job.cancelled():
