@@ -285,6 +285,33 @@ class Teardown(unittest.TestCase):
             progress.assert_not_called()
             release.assert_called_once_with()
 
+    def test_bad_command_env_runs_single_channel_setup_and_teardown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = root / "job"
+            job.mkdir(mode=0o700)
+            (job / "env.json").write_text(json.dumps([{}, {}, {"VALUE": "${OC_TEST_MISSING}"}]))
+            def mark(name):
+                return ["/usr/bin/touch", str(root / name)]
+            plan = {"workdir": tmp, "mounts": {}, "jobdir": str(job), "has_env": True,
+                    "entrypoint": [], "setup": {"mark": {"description": "Mark", "needs": [],
+                    "argv": mark("setup"), "teardown": mark("teardown")}}}
+            argv = ["remote.py", str(root / "drive"), "0", json.dumps(plan), *mark("payload")]
+            with (patch("sys.argv", argv), patch.dict(os.environ),
+                  patch.object(remote, "enter_workdir"),
+                  patch.object(remote, "unassign") as release,
+                  tempfile.TemporaryFile(mode="w+") as stderr, patch("sys.stderr", stderr)):
+                os.environ.pop("OC_TEST_MISSING", None)
+                status = remote.main()
+                stderr.seek(0)
+                diagnostics = stderr.read()
+                self.assertEqual(status, 1, diagnostics)
+                self.assertTrue((root / "setup").exists(), diagnostics)
+                self.assertTrue((root / "teardown").exists())
+                self.assertFalse((root / "payload").exists())
+                self.assertIn("[Command could not start] [command.env].VALUE", diagnostics)
+            release.assert_called_once_with()
+
 
 class CommandHelp(unittest.TestCase):
     def test_mount_help_shows_readonly(self):

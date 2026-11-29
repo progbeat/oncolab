@@ -392,15 +392,17 @@ def command_gate(path, plan, color, command, render, takeover):
         kind, *args = result
         if kind == "run":
             workdir, runtime_env, env, profile_env = args
-            inherited = os.environ | runtime_env
+            # The setup PATH is still the launch default, but references to
+            # PATH must see the command SSH session's original value.
+            references = os.environ | {k: v for k, v in runtime_env.items() if k != "PATH"}
             try:
-                expanded = expand_profile_env(profile_env, inherited, "command.env")
+                expanded = expand_profile_env(profile_env, references, "command.env")
             except RuntimeError as exc:
                 takeover()
                 pipeline_stderr(f"[Command could not start] {exc}\n".encode())
                 peer.sendall(packet("exit", 1))
                 return receive_cleanup(peer, buffer)
-            environment = {k: v for k, v in (inherited | env | expanded).items() if v is not None}
+            environment = {k: v for k, v in (references | runtime_env | env | expanded).items() if v is not None}
             try:
                 status = gated_command(peer, buffer, workdir, environment, command, color=color and live)
             except CommandStateUnknown:

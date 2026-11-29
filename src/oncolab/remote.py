@@ -831,7 +831,8 @@ def main():
             handoff = None
             print("\x1b[A\r" + ("\x1b[K" if erase else ""), end="", flush=True)
 
-    os.environ["PATH"] = str(Path.home() / ".local/bin") + ":" + os.environ["PATH"]
+    ssh_path = os.environ["PATH"]
+    os.environ["PATH"] = str(Path.home() / ".local/bin") + ":" + ssh_path
     drive = None
     jobdir = Path(plan["jobdir"]) if "jobdir" in plan else None
     setup_env, command_env, profile_command_env = {}, {}, {}
@@ -882,7 +883,6 @@ def main():
         if work:
             os.environ["COLAB_DRIVE"] = work["target"]
         setup_env = expand_profile_env(setup_env, os.environ)
-        command_env = expand_profile_env(profile_command_env, os.environ, "command.env") | command_env
         lifecycle.environment = os.environ | setup_env
         options = {"labels": plan["progress_labels"]} if "progress_labels" in plan else {}
         # Replaying hook diagnostics while the live renderer owns the
@@ -911,18 +911,26 @@ def main():
             lifecycle.check_services()
             argv = [*plan["entrypoint"], *command]
             try:
-                environment = {name: value for name, value in (lifecycle.environment | command_env).items()
-                               if value is not None}
                 if owner:
                     gate.send("run", os.getcwd(), runtime_env, command_env, profile_command_env)
                     sent_result = True
                     status = gate.receive_status(lambda: lifecycle.interrupted)
                 else:
                     takeover()
-                    with sp.Popen(argv, env=environment) as cmd:
-                        lifecycle.command = cmd
-                        code = cmd.wait()
-                    status = code if code >= 0 else 128 - code
+                    try:
+                        expanded = expand_profile_env(profile_command_env, os.environ | {"PATH": ssh_path},
+                                                      "command.env")
+                    except RuntimeError as exc:
+                        report("Command could not start", str(exc))
+                        status = 1
+                    else:
+                        environment = {name: value for name, value in
+                                       (lifecycle.environment | expanded | command_env).items()
+                                       if value is not None}
+                        with sp.Popen(argv, env=environment) as cmd:
+                            lifecycle.command = cmd
+                            code = cmd.wait()
+                        status = code if code >= 0 else 128 - code
             except OSError as exc:
                 if owner:
                     raise
