@@ -9,19 +9,51 @@ for documentation.
 
 ## Verification and review
 
-- Verify findings against the code and evidence before acting on them. For each
-  confirmed behavioral bug you fix, keep a focused regression test and show
-  that it fails before the fix and passes afterward.
+- Verify findings against the code and evidence before acting on them. Before
+  fixing a confirmed bug, reduce it to the smallest case that still reproduces
+  the failure. Keep that case as a regression test: it must fail for the
+  expected reason before the fix and pass afterward.
 - Run `uv run --locked python -m unittest discover -s tests -v` for code
   changes. Report what you actually verified: mocked or skipped tests do not
   establish live Colab, SSH, or rclone behavior. For changes that depend on
   those integrations, run a focused live check when available and state what
   remains unverified.
-- Before calling a PR ready to merge, obtain explicit approval from a fresh
-  reviewer who has not seen the implementation discussion, and verify that CI
-  passed. Both must cover the exact final PR commit. If the head changes,
-  obtain fresh approval and verify CI again. Merge only at the author's
-  explicit request.
+### Cold review
+
+For each review, spawn a new reviewer subagent with no prior chat context.
+Give it the task requirements and the review target, without implementation
+hints or findings from earlier reviews.
+
+1. **Before committing:** review the complete intended local change, including
+   staged edits and any new files that belong in the commit. Fix confirmed
+   blockers and repeat until the reviewer explicitly returns `APPROVE`.
+2. **After publishing:** give a separate reviewer the PR URL. Require an
+   explicit `APPROVE` on the actual PR diff at the final head SHA. If changes
+   are needed, return to step 1 before committing and publishing the fix.
+   If the head or PR diff changes after approval, repeat the PR review.
+
+Do not call a PR ready to merge until both approvals are in and CI has passed
+on the approved PR head. Merge only at the author's explicit request.
+
+#### Reviewer prompt
+
+```text
+Privately review [complete local changes or PR URL] against the task
+requirements. Do not edit code or send or post anything on the author's
+behalf. For a PR, report the exact head SHA reviewed.
+
+Look for actionable bugs and regressions. For each finding, give its location,
+a minimal reproduction, and the user impact. Assess whether the code can be
+simpler without losing functionality or performance.
+
+Assess whether the tests are minimal. For bug fixes, check that the minimal
+repro fails for the expected reason before the fix and passes after it. If
+tests can be removed or combined without losing meaningful coverage, explain
+what would still cover the behavior. If none can, say so.
+
+Summarize the overall impact and verification limits. Separate blockers from
+suggestions. End with APPROVE or REQUEST CHANGES.
+```
 
 ## Releases
 
