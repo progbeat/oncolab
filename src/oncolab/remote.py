@@ -10,7 +10,7 @@ import sys
 import time
 from functools import partial
 from pathlib import Path
-from signal import SIGHUP, SIGINT, SIGKILL, SIGTERM, signal
+from signal import SIG_IGN, SIGHUP, SIGINT, SIGKILL, SIGTERM, signal
 from tempfile import TemporaryFile
 
 if __package__:
@@ -994,6 +994,10 @@ def main():
                         with sp.Popen(argv, env=environment) as cmd:
                             lifecycle.command = cmd
                             code = cmd.wait()
+                        if sys.stdin.isatty():
+                            # The single SSH channel shares its foreground group
+                            # with the hooks. Protect orderly teardown as in the gate.
+                            signal(SIGINT, SIG_IGN)
                         status = code if code >= 0 else 128 - code
             except OSError as exc:
                 if owner:
