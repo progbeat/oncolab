@@ -19,7 +19,7 @@ async def stop_vm(endpoint, grant):
         stdout=sp.DEVNULL, stderr=sp.DEVNULL, start_new_session=True,
     )
     try:
-        await asyncio.wait_for(proc.communicate(grant.encode()), timeout=14)
+        await asyncio.wait_for(proc.communicate((grant or "").encode()), timeout=14)
     except (TimeoutError, asyncio.CancelledError):
         with suppress(ProcessLookupError):
             proc.kill()
@@ -71,7 +71,7 @@ class VMSession:
                 return
             endpoint, grant = self.record
             self.unconfirmed = True
-            if isinstance(grant, str) and re.fullmatch(r"[0-9a-f]{64}", grant):
+            if grant is None or isinstance(grant, str) and re.fullmatch(r"[0-9a-f]{64}", grant):
                 try:
                     status = asyncio.run(stop_vm(endpoint, grant))
                     self.unconfirmed = status != 0

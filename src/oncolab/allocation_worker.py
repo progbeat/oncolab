@@ -384,9 +384,9 @@ def stop_owned_vm(endpoint, grant):
     preflight_deadline = started + 3
     session, writer = retry_stop_preflight(lambda _: connect(), preflight_deadline)
     backend = Allocation(session, "NONE", "DEFAULT", False, write_session=writer)
-    # Reauthentication can rotate the grant for the same account.
-    # With a changed grant, absence alone does not confirm release.
-    if release_grant(session) != grant:
+    # With a changed or missing grant, require positive evidence that
+    # this exact VM is visible to these credentials before stopping it.
+    if not grant or release_grant(session) != grant:
         assignments = retry_stop_preflight(
             lambda remaining: backend.assignments(timeout=min(2, remaining)), preflight_deadline)
         if endpoint not in assignments:
@@ -398,7 +398,7 @@ def stop_owned_vm(endpoint, grant):
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--stop":
         endpoint, grant = sys.argv[2], sys.stdin.read(65)
-        if not valid_endpoint(endpoint) or not re.fullmatch(r"[0-9a-f]{64}", grant):
+        if not valid_endpoint(endpoint) or (grant and not re.fullmatch(r"[0-9a-f]{64}", grant)):
             return 1
         try:
             return stop_owned_vm(endpoint, grant)

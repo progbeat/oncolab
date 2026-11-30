@@ -1270,26 +1270,27 @@ def execute(args, command, config, ini, known_hosts, copies, task_groups, termin
     # Stop the VM before joining local I/O that SSH cancellation cannot wake.
     with ThreadPoolExecutor(3) as transfers, vm:
         try:
-            name, status = allocate(args, terminal, color, store, preparation_labels(config, bool(copies)))
-            if name:
-                vm.capture()
-                status = retry_ssh(name, args, config, ini, known_hosts, command, copies,
-                                   task_groups, terminal, color, store, attempted, transfers=transfers,
-                                   **({"volumes": volumes} if volumes else {}))
-                if attempted.is_set() and status < 0:
-                    write_diagnostic(outcome("SSH outcome unconfirmed",
-                                             "The remote command may have run; it was not retried.", color=color))
+            try:
+                name, status = allocate(args, terminal, color, store, preparation_labels(config, bool(copies)))
+                if name:
+                    vm.capture()
+                    status = retry_ssh(name, args, config, ini, known_hosts, command, copies,
+                                       task_groups, terminal, color, store, attempted, transfers=transfers,
+                                       **({"volumes": volumes} if volumes else {}))
+                    if attempted.is_set() and status < 0:
+                        write_diagnostic(outcome("SSH outcome unconfirmed",
+                                                 "The remote command may have run; it was not retried.", color=color))
+            except (AllocationError, OSError) as exc:
+                write_diagnostic(outcome("Could not start session", str(exc), color=color))
+                status = 1
+            except Exception as exc:
+                write_diagnostic(outcome("oncolab failed", "Unexpected internal error. Use --debug for details.", color=color))
+                if args.debug:
+                    debug_internal(exc)
+                status = 1
         except KeyboardInterrupt:
             cancel_footer(False, color)
             status = 130
-        except (AllocationError, OSError) as exc:
-            write_diagnostic(outcome("Could not start session", str(exc), color=color))
-            status = 1
-        except Exception as exc:
-            write_diagnostic(outcome("oncolab failed", "Unexpected internal error. Use --debug for details.", color=color))
-            if args.debug:
-                debug_internal(exc)
-            status = 1
         finally:
             # Defer new signals before Python enters the outer __exit__.
             vm.closing = True

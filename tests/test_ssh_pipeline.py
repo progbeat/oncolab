@@ -225,12 +225,13 @@ class ParallelSSH(unittest.TestCase):
             gate_fd = gate.fileno()
             os.set_inheritable(gate_fd, True)
             command = (
-                "import os, socket, sys; from oncolab.ssh_pipeline import gated_command; "
-                "gate = socket.socket(fileno=int(sys.argv[1])); "
+                "import os, socket, sys; from contextlib import ExitStack; "
+                "from oncolab.ssh_pipeline import gated_command; "
+                "gate = socket.socket(fileno=int(sys.argv[1])); scope = ExitStack(); "
                 "print('EXIT', gated_command(gate, bytearray(), '/', dict(os.environ), "
                 "[sys.executable, '-c', "
                 "'import os,time; assert os.tcgetpgrp(0) == os.getpgrp(); "
-                "print(\"command ready\",flush=True); time.sleep(60)'])); "
+                "print(\"command ready\",flush=True); time.sleep(60)'], scope)); scope.close(); "
             )
             os.execv(sys.executable, [sys.executable, "-c", command, str(gate_fd)])
         gate.close()
@@ -258,6 +259,49 @@ class ParallelSSH(unittest.TestCase):
             except ProcessLookupError:
                 pass
             os.waitpid(pid, 0)
+
+    def test_native_pty_ctrl_c_cannot_cut_short_orderly_teardown(self):
+        owner, gate = socket.socketpair()
+        pid, fd = pty.fork()
+        if pid == 0:
+            owner.close()
+            gate_fd = gate.fileno()
+            os.set_inheritable(gate_fd, True)
+            command = """
+import socket, sys
+from contextlib import ExitStack
+from oncolab.ssh_pipeline import gated_command, packet, receive_cleanup
+gate = socket.socket(fileno=int(sys.argv[1]))
+buffer = bytearray()
+with ExitStack() as foreground:
+    status = gated_command(gate, buffer, '/', {'PATH': '/usr/bin:/bin'}, ['true'], foreground)
+    gate.sendall(packet('exit', status))
+    raise SystemExit(receive_cleanup(gate, buffer))
+"""
+            os.execv(sys.executable, [sys.executable, "-c", command, str(gate_fd)])
+        gate.close()
+        try:
+            owner.settimeout(6)
+            self.assertEqual(ssh_pipeline.receive(owner, bytearray())[0], "started")
+            owner.sendall(packet("go"))
+            self.assertEqual(ssh_pipeline.receive(owner, bytearray()), ["exit", 0])
+            os.write(fd, b"\x03")
+            # A second exchange proves that the same gate still owns cleanup.
+            owner.sendall(packet("end-diagnostics"))
+            self.assertEqual(ssh_pipeline.receive(owner, bytearray()), ["drained"])
+            owner.sendall(packet("status", 0))
+            _, status = os.waitpid(pid, 0)
+            pid = None
+            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        finally:
+            owner.close()
+            os.close(fd)
+            if pid is not None:
+                try:
+                    os.kill(pid, 9)
+                except ProcessLookupError:
+                    pass
+                os.waitpid(pid, 0)
 
     def test_setup_precedes_drive_config_and_command_waits(self):
         self.run_pipeline()

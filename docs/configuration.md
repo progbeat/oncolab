@@ -459,7 +459,9 @@ Changing only `HOME` does not change the UID.
   checks that it is no longer assigned.
 - Setup prepares a disposable VM. Do not rely on setup for durable external
   writes: Ctrl+C during setup may stop the VM without running teardown
-  hooks, and does not roll back any external writes already made.
+  hooks, and does not roll back any external writes already made. In a terminal,
+  Ctrl+C goes to the foreground command and does not cut short orderly
+  teardown after the command exits.
 
 ## Development
 

@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import socket
 import struct
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import select
 import signal as signals
 import subprocess as sp
@@ -286,7 +286,12 @@ def foreground_group(fd, group):
         signals.signal(signals.SIGTTOU, handler)
 
 
-def gated_command(peer, buffer, workdir, environment, command, *, color=False):
+def restore_foreground(fd, group):
+    with suppress(OSError):
+        foreground_group(fd, group)
+
+
+def gated_command(peer, buffer, workdir, environment, command, terminal_scope, *, color=False):
     read_fd, write_fd = os.pipe()
     child = None
     terminal = None
@@ -310,6 +315,9 @@ def gated_command(peer, buffer, workdir, environment, command, *, color=False):
             try:
                 old_group = os.tcgetpgrp(terminal)
                 foreground_group(terminal, child.pid)
+                # Do not hand Ctrl+C to the gate while the owner is waiting
+                # to finish teardown after the foreground command exits.
+                terminal_scope.callback(restore_foreground, terminal, old_group)
             except OSError:
                 old_group = None
         admission = os.fdopen(write_fd, "wb")
@@ -333,20 +341,13 @@ def gated_command(peer, buffer, workdir, environment, command, *, color=False):
             os.close(read_fd)
         if write_fd >= 0:
             os.close(write_fd)
-        try:
-            if child is not None and not finished:
-                stop_gate_command(child)
-                if old_group is not None:
-                    # Interactive shells can move jobs into other process
-                    # groups. Do not tear down mounts on an external abort
-                    # unless we can prove the whole terminal session is idle.
-                    raise CommandStateUnknown("Could not confirm that the interactive command stopped")
-        finally:
+        if child is not None and not finished:
+            stop_gate_command(child)
             if old_group is not None:
-                try:
-                    foreground_group(terminal, old_group)
-                except OSError:
-                    pass
+                # Interactive shells can move jobs into other process
+                # groups. Do not tear down mounts on an external abort
+                # unless we can prove the whole terminal session is idle.
+                raise CommandStateUnknown("Could not confirm that the interactive command stopped")
 
 
 @contextmanager
@@ -375,7 +376,7 @@ def setup_interrupt(peer):
 
 
 def command_gate(path, plan, color, command, render, takeover):
-    with socket.socket(socket.AF_UNIX) as peer:
+    with socket.socket(socket.AF_UNIX) as peer, ExitStack() as terminal_scope:
         deadline = time.monotonic() + 20
         while True:
             try:
@@ -425,7 +426,7 @@ def command_gate(path, plan, color, command, render, takeover):
                 return receive_cleanup(peer, buffer)
             environment = {k: v for k, v in (references | runtime_env | env | expanded).items() if v is not None}
             try:
-                status = gated_command(peer, buffer, workdir, environment, command, color=color and live)
+                status = gated_command(peer, buffer, workdir, environment, command, terminal_scope, color=color and live)
             except CommandStateUnknown:
                 peer.sendall(packet("unconfirmed", None))
             else:

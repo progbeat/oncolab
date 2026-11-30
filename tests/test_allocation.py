@@ -343,6 +343,21 @@ class Protocol(unittest.TestCase):
                 else:
                     backend.stop.assert_not_called()
 
+    def test_missing_release_grant_requires_positive_assignment(self):
+        backend = Mock()
+        with (patch.object(worker.sys, "argv", ["worker", "--stop", "own-vm"]),
+              patch.object(worker.sys, "stdin", io.StringIO("")),
+              patch.object(worker, "connect", return_value=(None, None)),
+              patch.object(worker, "Allocation", return_value=backend)):
+            backend.assignments.return_value = {"unrelated-vm"}
+            self.assertEqual(worker.main(), 1)
+            backend.stop.assert_not_called()
+            worker.sys.stdin.seek(0)
+            backend.assignments.return_value = {"own-vm"}
+            self.assertEqual(worker.main(), 0)
+            backend.stop.assert_called_once_with("own-vm", timeout=10)
+            self.assertEqual(backend.assignments.call_count, 2)
+
     def test_stop_retries_transient_preflight_failures(self):
         backend = Mock()
         transient = worker.Failure("temporarily unavailable", retry=True, delay=.5)
@@ -397,28 +412,43 @@ class Protocol(unittest.TestCase):
             self.assertEqual(store.stat().st_mode & 0o777, 0o600)
             self.assertEqual(json.loads(store.read_text())["only-test-session"]["endpoint"], "only-test-vm")
 
+    def test_signal_during_start_failure_reporting_preserves_status(self):
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signum=signum):
+                def report(message):
+                    if "Could not start session" in message:
+                        os.kill(os.getpid(), signum)
+
+                with (patch.object(cli, "allocate", side_effect=OSError("initialization failed")),
+                      patch.object(cli, "cancel_footer"),
+                      patch.object(cli, "write_diagnostic", side_effect=report)):
+                    self.assertEqual(cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None,
+                                                 (), {}, False, False, Path("/nonexistent")), 128 + signum)
+
     def test_sigint_at_successful_handoff_releases_vm(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = Path(tmp) / "sessions.json"
-            store.write_text(json.dumps({"oncolab-000000000000": {"endpoint": "fixture-vm", "_release_grant": "a" * 64}}))
-            installed = {}
+        for grant in ("a" * 64, None):
+            with self.subTest(grant_present=grant is not None):
+                with tempfile.TemporaryDirectory() as tmp:
+                    store = Path(tmp) / "sessions.json"
+                    store.write_text(json.dumps({"oncolab-000000000000": {"endpoint": "fixture-vm", "_release_grant": grant}}))
+                    installed = {}
 
-            def change_handler(number, handler):
-                if number in installed and number == signal.SIGINT:
-                    # The last signal delivered to the allocator's handler
-                    # arrives just before restoring the previous handler.
-                    installed[number]()
-                installed[number] = handler
-                return signal.default_int_handler
+                    def change_handler(number, handler):
+                        if number in installed and number == signal.SIGINT:
+                            # The last signal delivered to the allocator's handler
+                            # arrives just before restoring the previous handler.
+                            installed[number]()
+                        installed[number] = handler
+                        return signal.default_int_handler
 
-            with (patch.object(cli, "signal", side_effect=change_handler),
-                  patch.object(cli, "run_allocator", return_value=0),
-                  patch("oncolab.vm.stop_vm", return_value=0) as stop,
-                  patch.object(cli, "cancel_footer")):
-                self.assertEqual(cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None,
-                                             (), {}, False, False, store), 130)
-            stop.assert_awaited_once_with("fixture-vm", "a" * 64)
-            stop.assert_called_once()
+                    with (patch.object(cli, "signal", side_effect=change_handler),
+                          patch.object(cli, "run_allocator", return_value=0),
+                          patch("oncolab.vm.stop_vm", return_value=0) as stop,
+                          patch.object(cli, "cancel_footer")):
+                        self.assertEqual(cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None,
+                                                     (), {}, False, False, store), 130)
+                    stop.assert_awaited_once_with("fixture-vm", grant)
+                    stop.assert_called_once()
 
 
 class InstalledCLI(unittest.TestCase):
