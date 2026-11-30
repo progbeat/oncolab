@@ -8,9 +8,10 @@ import stat
 import subprocess as sp
 import sys
 import time
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
-from signal import SIG_IGN, SIGHUP, SIGINT, SIGKILL, SIGTERM, signal
+from signal import SIGHUP, SIGINT, SIGKILL, SIGTERM, signal
 from tempfile import TemporaryFile
 
 if __package__:
@@ -32,6 +33,28 @@ def remote_outcome(label, message):
 def report(label, message):
     diagnostic_bytes((remote_outcome(label, message) + "\n").encode())
 
+
+@contextmanager
+def spool_diagnostics(diagnostics):
+    """Let cleanup finish before trying to display its optional output."""
+    with ExitStack() as files:
+        try:
+            fd = sys.stderr.fileno()
+            spool = files.enter_context(TemporaryFile())
+            original = files.enter_context(os.fdopen(os.dup(fd), "wb"))
+            sys.stderr.flush()
+            os.dup2(spool.fileno(), fd)
+        except (AttributeError, OSError, ValueError):
+            # Optional diagnostic capture must never skip actual cleanup.
+            yield
+            return
+        try:
+            yield
+        finally:
+            os.dup2(original.fileno(), fd)
+            spool.seek(0)
+            while diagnostics.remaining > 0 and (chunk := spool.read(65536)):
+                diagnostics.write(chunk)
 
 # On Ubuntu 24.04 x86-64, rclone only needs the mount helper, not an apt upgrade.
 FUSE = r'''
@@ -156,7 +179,7 @@ class DriveMounts:
     def detach(self, target):
         target = Path(target)
         if target in self.attached:
-            if sp.call(["umount", "--", target]):
+            if sp.call(["umount", "--", target], start_new_session=True):
                 report("Cleanup incomplete", f"Could not unmount {target}.")
                 return False
             self.attached.remove(target)
@@ -540,7 +563,11 @@ class Lifecycle:
             try:
                 ok = True
                 if hook := step.get("teardown"):
-                    ok = sp.call(hook, env=self.environment, stdin=sp.DEVNULL, stdout=sys.stderr) == 0
+                    # Hooks are noninteractive. An independent process group
+                    # protects them from the foreground terminal, without
+                    # changing how they handle explicitly sent signals.
+                    ok = sp.call(hook, env=self.environment, stdin=sp.DEVNULL,
+                                 stdout=sys.stderr, start_new_session=True) == 0
                 if ok and (service := self.services.get(name)) is not None:
                     ok = stop_process(service)
                 if ok and (target := step.get("mount_target")) is not None:
@@ -994,10 +1021,6 @@ def main():
                         with sp.Popen(argv, env=environment) as cmd:
                             lifecycle.command = cmd
                             code = cmd.wait()
-                        if sys.stdin.isatty():
-                            # The single SSH channel shares its foreground group
-                            # with the hooks. Protect orderly teardown as in the gate.
-                            signal(SIGINT, SIG_IGN)
                         status = code if code >= 0 else 128 - code
             except OSError as exc:
                 if owner:
@@ -1027,16 +1050,17 @@ def main():
                 gate.send("failed")
             except (OSError, ValueError):
                 pass
-        try:
-            cleanup_ok = command_stopped and lifecycle.cleanup(drive)
-            if jobdir and command_stopped:
-                shutil.rmtree(jobdir, ignore_errors=True)
-        except OSError as exc:
-            report("Cleanup incomplete", f"Cleanup failed: {exc.strerror}.")
-            cleanup_ok = False
-        except Exception as exc:
-            internal_error("remote cleanup", exc, plan.get("debug"))
-            cleanup_ok = False
+        with spool_diagnostics(lifecycle.diagnostics) if gate is None else nullcontext():
+            try:
+                cleanup_ok = command_stopped and lifecycle.cleanup(drive)
+                if jobdir and command_stopped:
+                    shutil.rmtree(jobdir, ignore_errors=True)
+            except OSError as exc:
+                report("Cleanup incomplete", f"Cleanup failed: {exc.strerror}.")
+                cleanup_ok = False
+            except Exception as exc:
+                internal_error("remote cleanup", exc, plan.get("debug"))
+                cleanup_ok = False
     final_status = (status if status >= 0 else 128 - status) if cleanup_ok else 125
 
     if gate is not None:

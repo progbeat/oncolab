@@ -88,7 +88,12 @@ if retry_owner := os.environ.get("TEST_OWNER_REFUSE"):
         count = int(attempts.read_text()) if attempts.exists() else 0
         attempts.write_text(str(count + 1))
         if count < int(retry_owner):
-            if "LogVerbose=*:mux_client_request_session():*" in argv:
+            verbose = ' '.join(argv)
+            if os.environ.get("TEST_OWNER_MISSING_MASTER"):
+                if '*:muxclient():*' in verbose:
+                    log.write_text('debug1: mux.c:muxclient():2418 (bin=ssh, pid=123): '
+                                   'Control socket "/tmp/fixture-mux" does not exist\n')
+            elif '*:mux_client_request_session():*' in verbose:
                 log.write_text("mux_client_request_session: session request failed: Session open refused by peer")
             raise SystemExit(255)
         print("oncolab-setup-listening", flush=True)
@@ -234,21 +239,24 @@ raise SystemExit(namespace["main"]())
 
     def test_owner_refusal_retries_and_timings_keeps_only_the_final_result(self):
         for refusals, status, marker in (("2", 0, "✓"), ("3", 255, "✗")):
-            with self.subTest(refusals=refusals), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                oncolab, env = self.fake_commands(root)
-                env.update(TEST_OWNER_REFUSE=refusals, COLAB_CLI_RETRY_BACKOFF="0",
-                           ONCOLAB_PARALLEL_SETUP="1", TEST_RELEASE_MARKER=str(root / "released"))
-                result = subprocess.run([oncolab, "--timings", "--attempts", "3", "--", "true"],
-                                        env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
-                self.assertEqual(result.returncode, status, result.stderr)
-                self.assertEqual((root / "owner-attempts").read_text(), "3")
-                self.assertEqual((root / "payload-entered").exists(), status == 0)
-                self.assertTrue((root / "released").exists())
-                rows = [row for row in result.stderr.decode().splitlines() if "Connecting via SSH" in row]
-                self.assertEqual(len(rows), 1, result.stderr)
-                self.assertRegex(rows[0], rf"^{marker} Connecting via SSH…\s+\d+\.\ds$")
-                self.assertNotIn(b"colab sessions", result.stderr)
+            for missing_master in (False, True):
+                with self.subTest(refusals=refusals, missing_master=missing_master), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    oncolab, env = self.fake_commands(root)
+                    env.update(TEST_OWNER_REFUSE=refusals, COLAB_CLI_RETRY_BACKOFF="0",
+                               ONCOLAB_PARALLEL_SETUP="1", TEST_RELEASE_MARKER=str(root / "released"))
+                    if missing_master:
+                        env["TEST_OWNER_MISSING_MASTER"] = "1"
+                    result = subprocess.run([oncolab, "--timings", "--attempts", "3", "--", "true"],
+                                            env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual((root / "owner-attempts").read_text(), "3")
+                    self.assertEqual((root / "payload-entered").exists(), status == 0)
+                    self.assertTrue((root / "released").exists())
+                    rows = [row for row in result.stderr.decode().splitlines() if "Connecting via SSH" in row]
+                    self.assertEqual(len(rows), 1, result.stderr)
+                    self.assertRegex(rows[0], rf"^{marker} Connecting via SSH…\s+\d+\.\ds$")
+                    self.assertNotIn(b"colab sessions", result.stderr)
 
     def test_ctrl_c_during_unlimited_ssh_backoff_releases_vm(self):
         with tempfile.TemporaryDirectory() as tmp:

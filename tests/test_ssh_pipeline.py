@@ -313,9 +313,13 @@ with ExitStack() as foreground:
     def test_serial_native_pty_ctrl_c_keeps_orderly_teardown_running(self):
         with tempfile.TemporaryDirectory() as directory:
             hook = """
+import signal
+import subprocess
 import time
 from pathlib import Path
-print("teardown ready", flush=True)
+assert subprocess.call(["bash", "-c", 'trap "exit 42" INT; kill -INT $$; exit 0']) == 42
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+Path("started").touch()
 while not Path("continue").exists():
     time.sleep(.025)
 print("teardown finished", flush=True)
@@ -331,7 +335,9 @@ print("teardown finished", flush=True)
                     "/unused", "0", json.dumps(plan), "true"])
             output = bytearray()
             try:
-                sent = False
+                wait_file(Path(directory, "started"))
+                os.write(fd, b"\x03")
+                Path(directory, "continue").touch()
                 deadline = time.monotonic() + 8
                 while time.monotonic() < deadline:
                     if not select.select([fd], [], [], .1)[0]:
@@ -345,11 +351,6 @@ print("teardown finished", flush=True)
                     if not data:
                         break
                     output.extend(data)
-                    if not sent and b"teardown ready" in output:
-                        os.write(fd, b"\x03")
-                        Path(directory, "continue").touch()
-                        sent = True
-                self.assertTrue(sent, output)
                 self.assertIn(b"teardown finished", output)
                 _, status = os.waitpid(pid, 0)
                 pid = None
@@ -362,6 +363,26 @@ print("teardown finished", flush=True)
                     except ProcessLookupError:
                         pass
                     os.waitpid(pid, 0)
+
+    def test_serial_teardown_finishes_when_optional_stderr_is_not_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            hook = (
+                "import os; from pathlib import Path; "
+                "os.write(2, b'x' * (8 * 1024 * 1024)); Path('finished').touch()"
+            )
+            plan = {"mounts": {}, "workdir": directory, "entrypoint": [], "setup": {
+                "job": {"description": "fixture", "needs": [], "argv": ["true"],
+                        "teardown": [sys.executable, "-c", hook]},
+            }}
+            runner = subprocess.Popen([sys.executable, "-m", "oncolab.remote", "/unused",
+                                       "0", json.dumps(plan), "true"], stderr=subprocess.PIPE)
+            try:
+                wait_file(Path(directory, "finished"))
+                self.assertEqual(runner.wait(timeout=8), 0)
+            finally:
+                if runner.poll() is None:
+                    runner.kill()
+                runner.communicate(timeout=8)
 
     def test_setup_precedes_drive_config_and_command_waits(self):
         self.run_pipeline()

@@ -312,6 +312,13 @@ def session_open_refused(log):
                     for line in log.splitlines()))
 
 
+def control_socket_missing(log):
+    # The setup-owner invocation disables direct fallback with
+    # ProxyCommand=false, so this local diagnostic proves no exec was sent.
+    return any(re.search(rb'muxclient\(\):.*Control socket "[^"\n]+" does not exist\s*$', line)
+               for line in log.splitlines())
+
+
 def call_command_ssh(argv, log_path, transfer, owner, *, on_wait_cancel=None):
     for pause in (1, 2, None):
         log_path.unlink(missing_ok=True)
@@ -827,7 +834,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 owner = sp.Popen(
                     [*ssh, "-E", str(owner_log), "-T", "-o", "ProxyCommand=false",
                      "-o", "ControlMaster=no", "-o", "IgnoreUnknown=LogVerbose",
-                     "-o", "LogVerbose=*:mux_client_request_session():*", target, owner_code],
+                     "-o", "LogVerbose=*:mux_client_request_session():*,*:muxclient():*", target, owner_code],
                     stdin=sp.PIPE, stdout=sp.PIPE, stderr=owner_errors,
                 )
             except OSError:
@@ -877,12 +884,13 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 if not ready:
                     log = log_tail(owner_log)
                     try:
-                        status = owner.wait(timeout=1) or 255
+                        status = owner.wait(timeout=1)
                     except sp.TimeoutExpired:
-                        status = 255
-                    if session_open_refused(log):
+                        status = None
+                    if session_open_refused(log) or (status == 255 and control_socket_missing(log)):
                         refuse_dispatch()
-                        raise SSHBootstrapError(status, log)
+                        raise SSHBootstrapError(status or 255, log)
+                    status = status or 255
                     if finish_connect is not None:
                         finish_connect(False)
                     if not show_owner_errors(owner_errors, debug):
