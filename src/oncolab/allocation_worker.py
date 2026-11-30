@@ -131,17 +131,17 @@ class Allocation:
                                             timeout=(min(4, timeout), timeout), max_allowed_time=timeout,
                                             allow_redirects=False)
         except RefreshError as exc:
-            if exc.retryable:
-                failure = identity_unavailable()
-                failure.uncertain = method == "POST"
-                raise failure from None
-            raise Failure(LOGIN, uncertain=method == "POST") from None
+            # Automatic after-response refresh is disabled for POST. A
+            # credential failure here happened before the write was sent.
+            raise (identity_unavailable() if exc.retryable else Failure(LOGIN)) from None
+        except TransportError:
+            raise Failure("Could not reach Google Colab", retry=True, detail="network error") from None
         except ConnectTimeout:
             raise Failure("Colab connection timed out", retry=True, detail="connection timed out") from None
         except SSLError:
             raise Failure("Could not establish secure TLS with Colab; check the trusted certificates.",
                           uncertain=method == "POST") from None
-        except (Timeout, ConnectionError, TransportError, ChunkedEncodingError) as exc:
+        except (Timeout, ConnectionError, ChunkedEncodingError) as exc:
             if isinstance(exc, ProxyError) and "407" in str(exc):
                 raise Failure("Your network proxy requires authentication; check its configuration.") from None
             message = "Colab request timed out" if isinstance(exc, Timeout) else "Could not reach Google Colab"
@@ -248,10 +248,10 @@ class Allocation:
         emit(label="Checking Colab VM…", detail="checking whether allocation completed")
         if self.endpoint:
             return self.stop(self.endpoint)
-        # Allow late allocation to become visible, then reserve time
-        # for both release calls inside the supervisor's 11-second grace.
-        deadline = monotonic() + 5.5
-        while (remaining := deadline - monotonic()) > 0:
+        # Reconcile only part of the deadline, reserving the rest for
+        # stopping an exact VM and checking release.
+        deadline = monotonic() + 10
+        while (remaining := deadline - 5.5 - monotonic()) > 0:
             holdoff = self.reconcile_after - monotonic()
             if holdoff >= remaining:
                 break
@@ -264,11 +264,11 @@ class Allocation:
                 pass
             if self.endpoint:
                 break
-            sleep(max(0, min(.45, deadline - monotonic())))
+            sleep(max(0, min(.45, deadline - 5.5 - monotonic())))
         if not self.endpoint:
             emit(error="Colab did not confirm a VM ID; no identified VM could be stopped.", unconfirmed=True)
             return
-        self.stop(self.endpoint, timeout=4)
+        self.stop(self.endpoint, timeout=max(0, deadline - monotonic()))
 
     def assignments(self, *, timeout):
         rows = self.request("GET", "/assignments", timeout=timeout).get("assignments")
@@ -288,9 +288,9 @@ class Allocation:
             if (remaining := deadline - monotonic()) <= 0:
                 break
             try:
-                token = self.request("GET", path, timeout=min(3, remaining / 3)).get("token")
+                token = self.request("GET", path, timeout=min(3, remaining * .4)).get("token")
                 if isinstance(token, str) and token and (remaining := deadline - monotonic()) > 0:
-                    self.request("POST", path, token=token, timeout=min(3, remaining / 2))
+                    self.request("POST", path, token=token, timeout=min(3, remaining * .65))
             except Failure as exc:
                 if attempt or exc.uncertain or not exc.retry or exc.delay + 2 >= deadline - monotonic():
                     holdoff = exc.delay

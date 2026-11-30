@@ -119,6 +119,7 @@ class Protocol(unittest.TestCase):
                 CertificateError("certificate verify failed"),
                 ProxyError("Tunnel connection failed: 407 Proxy Authentication Required"),
                 RefreshError("temporary identity backend error"),
+                NetworkException("refresh transport failed"),
                 SimpleNamespace(status_code=429, headers={"Retry-After": "1"}),
                 SimpleNamespace(status_code=429, headers={"Retry-After": "1"}),
                 ConnectionError(MaxRetryError(NewConnectionError())),
@@ -147,9 +148,10 @@ class Protocol(unittest.TestCase):
                     backend.request("POST", "/assign")
                 self.assertFalse(refusal.exception.retry)
 
-            with self.assertRaisesRegex(worker.Failure, "sign-in service is temporarily unavailable") as refusal:
-                backend.request("GET", "/assign")
-            self.assertTrue(refusal.exception.retry)
+            for hint in ("sign-in service is temporarily unavailable", "Could not reach Google Colab"):
+                with self.assertRaisesRegex(worker.Failure, hint) as refusal:
+                    backend.request("POST", "/assign")
+                self.assertEqual((refusal.exception.retry, refusal.exception.uncertain), (True, False))
 
             for path in ("/assignments", "/unassign/own-vm"):
                 with self.assertRaises(worker.Failure) as refusal:
@@ -248,23 +250,31 @@ class Protocol(unittest.TestCase):
                          [("GET", "/assign")] * 3 + [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm"), ("GET", "/assignments")])
 
 
-    def test_known_vm_cleanup_leaves_time_for_both_release_requests(self):
-        backend = worker.Allocation(None, "NONE", "DEFAULT", False)
-        backend.endpoint = "own-vm"
-        attempts = []
+    def test_cleanup_leaves_time_for_both_release_requests(self):
+        for reconcile in (False, True):
+            with self.subTest(reconcile=reconcile):
+                backend = worker.Allocation(None, "NONE", "DEFAULT", False)
+                if reconcile:
+                    backend.uncertain = True
+                else:
+                    backend.endpoint = "own-vm"
+                attempts = []
 
-        def request(method, path, *, timeout, token=None):
-            attempts.append((method, path))
-            if path == "/assignments":
-                return {"assignments": []}
-            if timeout <= 1.5:
-                raise worker.Failure("release request timed out", retry=True, uncertain=method == "POST")
-            return {"token": "release"} if method == "GET" else {}
+                def request(method, path, *, timeout, token=None, params=None):
+                    attempts.append((method, path))
+                    if path == "/assign":
+                        return {"endpoint": "own-vm"}
+                    if path == "/assignments":
+                        return {"assignments": []}
+                    if timeout <= 1.5:
+                        raise worker.Failure("release request timed out", retry=True, uncertain=method == "POST")
+                    return {"token": "release"} if method == "GET" else {}
 
-        with patch.object(backend, "request", side_effect=request), patch.object(worker, "emit"):
-            backend.cleanup()
-        self.assertEqual(attempts, [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm"),
-                                   ("GET", "/assignments")])
+                with patch.object(backend, "request", side_effect=request), patch.object(worker, "emit"):
+                    backend.cleanup()
+                expected = [("GET", "/assign")] if reconcile else []
+                self.assertEqual(attempts, [*expected, ("GET", "/unassign/own-vm"),
+                                           ("POST", "/unassign/own-vm"), ("GET", "/assignments")])
 
     def test_release_retries_only_a_definitely_unsent_post(self):
         for uncertain in (False, True):
