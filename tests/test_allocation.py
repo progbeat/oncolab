@@ -93,6 +93,8 @@ class Protocol(unittest.TestCase):
         exceptions = SimpleNamespace(RefreshError=RefreshError, TransportError=NetworkException)
         class TruncatedResponse(Exception):
             pass
+        class CorruptResponse(Exception):
+            pass
         class CertificateError(ConnectionError):
             pass
         class ProxyError(ConnectionError):
@@ -100,7 +102,8 @@ class Protocol(unittest.TestCase):
         class ConnectTimeout(TimeoutError):
             pass
         requests = SimpleNamespace(ConnectTimeout=ConnectTimeout, Timeout=TimeoutError, ConnectionError=ConnectionError,
-                                   ChunkedEncodingError=TruncatedResponse, ProxyError=ProxyError,
+                                   ChunkedEncodingError=TruncatedResponse, ContentDecodingError=CorruptResponse,
+                                   ProxyError=ProxyError,
                                    SSLError=CertificateError)
         class NewConnectionError(Exception):
             pass
@@ -161,6 +164,32 @@ class Protocol(unittest.TestCase):
             with self.assertRaises(worker.Failure) as refusal:
                 backend.request("POST", "/assign")
             self.assertEqual((refusal.exception.retry, refusal.exception.uncertain), (True, False))
+
+            def ok(**payload):
+                return SimpleNamespace(status_code=200, text=json.dumps(payload))
+
+            for stop_failure, retry in (
+                (SimpleNamespace(status_code=429, headers={"Retry-After": "1"}), True),
+                (CorruptResponse(), False),
+            ):
+                with self.subTest(retry_stop=retry):
+                    session.request.reset_mock()
+                    session.request.side_effect = [
+                        ok(token="release"), stop_failure,
+                        *([ok(token="fresh"), ok()] if retry else []),
+                        ok(assignments=[]),
+                    ]
+                    with patch.object(worker, "sleep") as sleep:
+                        backend.stop("own-vm")
+                    routes = [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm")]
+                    self.assertEqual([c.args for c in session.request.call_args_list],
+                                     [(method, worker.API + route)
+                                      for method, route in routes * (2 if retry else 1)
+                                      + [("GET", "/assignments")]])
+                    if retry:
+                        sleep.assert_called_once_with(1)
+                    else:
+                        sleep.assert_not_called()
 
     def test_uncertain_post_reconciles_same_id_before_retry(self):
         backend = worker.Allocation(None, "A100", "GPU", True)

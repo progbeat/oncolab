@@ -118,7 +118,8 @@ class Allocation:
 
     def request(self, method, path, *, params=None, token=None, timeout=None):
         from google.auth.exceptions import RefreshError, TransportError
-        from requests.exceptions import ChunkedEncodingError, ConnectTimeout, ConnectionError, ProxyError, SSLError, Timeout
+        from requests.exceptions import (ChunkedEncodingError, ConnectTimeout, ConnectionError,
+                                         ContentDecodingError, ProxyError, SSLError, Timeout)
         from urllib3.exceptions import MaxRetryError, NewConnectionError
 
         timeout = self.request_timeout if timeout is None else timeout
@@ -141,7 +142,7 @@ class Allocation:
         except SSLError:
             raise Failure("Could not establish secure TLS with Colab; check the trusted certificates.",
                           uncertain=method == "POST") from None
-        except (Timeout, ConnectionError, ChunkedEncodingError) as exc:
+        except (Timeout, ConnectionError, ChunkedEncodingError, ContentDecodingError) as exc:
             if isinstance(exc, ProxyError) and "407" in str(exc):
                 raise Failure("Your network proxy requires authentication; check its configuration.") from None
             message = "Colab request timed out" if isinstance(exc, Timeout) else "Could not reach Google Colab"
@@ -172,8 +173,10 @@ class Allocation:
                 reason += "; wait before trying again"
             # Respect a long server holdoff without making a normal command
             # wait for hours, and never start another request before it ends.
-            release_read = method == "GET" and (path == "/assignments" or path.startswith("/unassign/"))
-            can_retry = code in retry_details or (code == 429 and release_read)
+            # An explicit throttling response refuses this stop; it is not
+            # an ambiguous write failure. Retry only inside the release deadline.
+            release_request = path == "/assignments" or path.startswith("/unassign/")
+            can_retry = code in retry_details or (code == 429 and release_request)
             raise Failure(f"HTTP {code}: {reason}", retry=can_retry,
                           delay=delay, retry_after_hint=show_holdoff and bool(delay),
                           uncertain=method == "POST" and code >= 500, detail=retry_details.get(code))
@@ -278,12 +281,12 @@ class Allocation:
         return {row["endpoint"] for row in rows}
 
     def stop(self, endpoint, *, timeout=10):
-        """Request release once, then confirm this exact endpoint is absent."""
+        """Request release, then confirm this exact endpoint is absent."""
         deadline = monotonic() + timeout
         path = "/unassign/" + endpoint
         holdoff = 0
-        # Read failures and connection timeouts before a POST was sent
-        # can be retried. After an ambiguous POST, only verify the result.
+        # Retry when the stop was not sent or explicitly throttled.
+        # After an ambiguous POST, only verify the result.
         for attempt in range(2):
             if (remaining := deadline - monotonic()) <= 0:
                 break
