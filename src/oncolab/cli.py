@@ -18,6 +18,7 @@ from enum import Enum, auto
 from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
+from select import POLLHUP, POLLIN, POLLOUT, poll
 from signal import SIGINT, SIGTERM, SIG_IGN, getsignal, signal
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event, Lock, Thread
@@ -292,9 +293,42 @@ def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=Fal
     return error, notified
 
 
+def relay_terminal_input(source, sink, stopped):
+    # The foreground launcher, not the detached SSH master, reads the
+    # controlling terminal. A suspended/background job cannot consume input.
+    with sink, suppress(OSError):
+        fd = sink.fileno()
+        os.set_blocking(fd, False)
+        readable, writable = poll(), poll()
+        readable.register(source, POLLIN)
+        readable.register(fd, POLLHUP)
+        writable.register(fd, POLLOUT)
+        pending = b""
+        while not stopped.is_set():
+            if pending:
+                if writable.poll(100) and not stopped.is_set():
+                    with suppress(BlockingIOError):
+                        pending = pending[os.write(fd, pending):]
+            else:
+                ready = readable.poll(100)
+                if any(descriptor == fd for descriptor, _ in ready):
+                    return
+                if ready and not stopped.is_set():
+                    pending = os.read(source, 65536)
+                    if not pending:
+                        return
+
+
 def call_with_upload(argv, transfer, *, cancel=None):
-    process = sp.Popen(argv, start_new_session=True) if cancel and "-T" in argv else sp.Popen(argv)
+    detached = cancel is not None and "-T" in argv
+    source = sys.stdin.fileno() if detached and sys.stdin.isatty() else None
+    stop_input = Event() if source is not None else None
+    options = {"start_new_session": True} if detached else {}
+    if stop_input is not None:
+        options.update(stdin=sp.PIPE, bufsize=0)
+    process = sp.Popen(argv, **options)
     stopping = False
+    input_relay = None
 
     def close_payload():
         nonlocal stopping
@@ -304,6 +338,9 @@ def call_with_upload(argv, transfer, *, cancel=None):
             process.wait()
 
     try:
+        if stop_input is not None:
+            input_relay = Thread(target=relay_terminal_input, args=(source, process.stdin, stop_input), daemon=True)
+            input_relay.start()
         if transfer is None:
             return process.wait()
         while not transfer.done():
@@ -320,7 +357,13 @@ def call_with_upload(argv, transfer, *, cancel=None):
                 process.wait(timeout=remaining)
         raise
     finally:
-        close_payload()
+        if stop_input is not None:
+            stop_input.set()
+        try:
+            close_payload()
+        finally:
+            if input_relay is not None and input_relay.ident is not None:
+                input_relay.join(.25)
 
 
 def show_remote_handoff(color):

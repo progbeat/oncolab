@@ -12,6 +12,7 @@ import signal as signals
 import subprocess as sp
 import sys
 import termios
+from threading import Event, Thread
 import time
 
 if __package__:
@@ -257,7 +258,7 @@ class CleanupAbandoned(Exception):
     """The interactive gate stopped waiting for the owner."""
 
 
-def pipeline_stderr(data, *, deadline=None):
+def pipeline_stderr(data, *, deadline=None, wait_on_block=False):
     try:
         pending = memoryview(data)
         fd = sys.stderr.fileno()
@@ -274,7 +275,9 @@ def pipeline_stderr(data, *, deadline=None):
                     written = os.write(fd, pending)
                 except BlockingIOError:
                     if deadline is None:
-                        raise
+                        if not wait_on_block:
+                            raise
+                        select.select([], [fd], [])
                     continue
                 if not written:
                     break
@@ -293,22 +296,61 @@ def cancellation_notice(message):
         pass
 
 
+def write_cleanup_diagnostic(data, done):
+    try:
+        pipeline_stderr(data, wait_on_block=True)
+    finally:
+        done.set()
+
+
 def receive_cleanup(peer, buffer, *, cancelling=False, interrupt_timeout=None, interrupted=False):
     deadline = None
-    interrupted = interrupted or cancelling
-    while True:
-        try:
-            if interrupted and deadline is None and interrupt_timeout is not None:
-                deadline = time.monotonic() + interrupt_timeout
-            remaining = None if deadline is None else deadline - time.monotonic()
-            data = None if remaining is not None and remaining <= 0 else receive(peer, buffer, remaining)
+    abandoned = False
+
+    def interrupt(*_):
+        nonlocal deadline, abandoned
+        if deadline is None:
+            deadline = time.monotonic() + interrupt_timeout
+        else:
+            abandoned = True
+
+    def timeout():
+        if interrupt_timeout is None:
+            return None
+        if abandoned:
+            raise CleanupAbandoned("[cancelled]")
+        if deadline is None:
+            return .1
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CleanupAbandoned("[Cleanup wait timed out]")
+        return min(.1, remaining)
+
+    # Record native Ctrl+C instead of unwinding the frame read or starting a
+    # second writer between two updates. Poll so the first interrupt can
+    # start the deadline even while the peer or terminal is blocked.
+    previous = None
+    if interrupt_timeout is not None:
+        if interrupted or cancelling:
+            interrupt()
+        previous = signals.signal(signals.SIGINT, interrupt)
+    try:
+        while True:
+            data = receive(peer, buffer, timeout())
             if data is None:
-                raise CleanupAbandoned("[Cleanup wait timed out]")
+                continue
             kind, *fields = data
             if kind == "status":
                 return fields[0]
             if kind == "diag":
-                pipeline_stderr(base64.b64decode(fields[0]), deadline=deadline)
+                stderr_bytes = base64.b64decode(fields[0])
+                if interrupt_timeout is None:
+                    pipeline_stderr(stderr_bytes)
+                else:
+                    written = Event()
+                    Thread(target=write_cleanup_diagnostic, args=(stderr_bytes, written), daemon=True).start()
+                    while not written.wait(timeout()):
+                        pass
             elif kind == "end-diagnostics":
                 peer.sendall(packet("drained"))
             elif kind == "cancel" and not fields:
@@ -316,13 +358,9 @@ def receive_cleanup(peer, buffer, *, cancelling=False, interrupt_timeout=None, i
                     peer.sendall(packet("exit", 130))
             elif not cancelling:
                 raise ValueError("Invalid cleanup result")
-        except KeyboardInterrupt:
-            if interrupt_timeout is None:
-                raise
-            if interrupted:
-                raise CleanupAbandoned("[cancelled]") from None
-            interrupted = True
-            continue
+    finally:
+        if previous is not None:
+            signals.signal(signals.SIGINT, previous)
 
 
 COMMAND_ENTRY = r"""

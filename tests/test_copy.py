@@ -1,11 +1,15 @@
 import asyncio
 import errno
+import fcntl
 import io
 import os
+import pty
+from select import select
 import shlex
 import stat
 import subprocess
 import tarfile
+import time
 import sys
 from concurrent.futures import Future
 import tempfile
@@ -40,6 +44,84 @@ class Copy(unittest.TestCase):
                 cli.call_with_upload(["ssh", "-T"], None, cancel=lambda _: events.append("cancel") or 120)
         self.assertEqual(events, [("wait", None), "cancel", ("wait", 120)])
         process.terminate.assert_not_called()
+
+    def test_detached_ssh_does_not_inherit_terminal_stdin_when_stdout_is_piped(self):
+        from oncolab import cli
+
+        argv = ["ssh", "-T"]
+        for terminal_input in (True, False):
+            with (self.subTest(terminal_input=terminal_input),
+                  patch.object(cli.sys, "stdin",
+                               Mock(isatty=Mock(return_value=terminal_input), fileno=Mock(return_value=7))),
+                  patch.object(cli, "Thread") as relay,
+                  patch.object(cli.sp, "Popen", return_value=Mock(wait=Mock(return_value=0))) as launch):
+                self.assertEqual(call_with_upload(argv, None, cancel=Mock()), 0)
+                expected = {"start_new_session": True}
+                if terminal_input:
+                    expected.update(stdin=subprocess.PIPE, bufsize=0)
+                    relay.return_value.start.assert_called_once()
+                    self.assertEqual(relay.call_args.kwargs["args"][:2], (7, launch.return_value.stdin))
+                else:
+                    relay.assert_not_called()
+                launch.assert_called_once_with(argv, **expected)
+
+    def test_relay_terminal_input_forwards_bytes_and_eof_on_a_high_fd(self):
+        from oncolab import cli
+
+        source, input_writer = os.pipe()
+        output_reader, sink = os.pipe()
+        try:
+            try:
+                output = fcntl.fcntl(sink, fcntl.F_DUPFD, 1024)
+            except OSError as exc:
+                self.skipTest(f"cannot allocate high file descriptor: {exc}")
+            os.close(sink)
+            sink = None
+            os.write(input_writer, b"command\n")
+            os.close(input_writer)
+            input_writer = None
+            with os.fdopen(output, "wb", buffering=0) as stream:
+                cli.relay_terminal_input(source, stream, cli.Event())
+            self.assertEqual(os.read(output_reader, 64), b"command\n")
+            self.assertEqual(os.read(output_reader, 64), b"")
+        finally:
+            if input_writer is not None:
+                os.close(input_writer)
+            if sink is not None:
+                os.close(sink)
+            os.close(source)
+            os.close(output_reader)
+
+    def test_terminal_relay_does_not_read_if_ssh_has_closed_its_input(self):
+        from oncolab import cli
+
+        source, input_writer = os.pipe()
+        output_reader, sink = os.pipe()
+        os.close(output_reader)
+        try:
+            os.write(input_writer, b"next command\n")
+            with os.fdopen(sink, "wb", buffering=0) as stream:
+                cli.relay_terminal_input(source, stream, cli.Event())
+            self.assertTrue(select([source], [], [], 0)[0])
+            self.assertEqual(os.read(source, 128), b"next command\n")
+        finally:
+            os.close(source)
+            os.close(input_writer)
+
+    def test_finished_ssh_does_not_consume_the_next_terminal_line(self):
+        from oncolab import cli
+
+        master, slave = pty.openpty()
+        try:
+            argv = [sys.executable, "-c", "import time; time.sleep(.02)", "-T"]
+            with os.fdopen(slave, "rb", buffering=0) as stdin, patch.object(cli.sys, "stdin", stdin):
+                self.assertEqual(call_with_upload(argv, None, cancel=lambda _: None), 0)
+                os.write(master, b"next command\n")
+                time.sleep(.15)
+                self.assertTrue(select([stdin], [], [], .3)[0])
+                self.assertEqual(os.read(stdin.fileno(), 128), b"next command\n")
+        finally:
+            os.close(master)
 
     def test_destinations_and_overlaps(self):
         with tempfile.TemporaryDirectory() as tmp:

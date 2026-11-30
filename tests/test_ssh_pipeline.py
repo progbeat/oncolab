@@ -162,6 +162,14 @@ class ParallelSSH(unittest.TestCase):
 
     def test_pty_gate_waits_after_first_cleanup_interrupt_only(self):
         for payload_status, interrupts, result in ((0, 1, 0), (0, 2, 130), (130, 1, 130)):
+            responses = iter([None] * interrupts + [["status", payload_status]])
+
+            def receive_frame(*_):
+                frame = next(responses)
+                if frame is None:
+                    signal.raise_signal(signal.SIGINT)
+                return frame
+
             with (self.subTest(payload_status=payload_status, interrupts=interrupts),
                   patch.object(ssh_pipeline.sys, "stdin", Mock(isatty=Mock(return_value=True))),
                   patch.object(ssh_pipeline.sys, "argv",
@@ -170,8 +178,7 @@ class ParallelSSH(unittest.TestCase):
                   patch.object(ssh_pipeline, "gated_command", return_value=payload_status),
                   patch.object(ssh_pipeline, "pipeline_stderr"),
                   patch.object(ssh_pipeline, "announce_gate_cleanup") as notice,
-                  patch.object(ssh_pipeline, "receive",
-                               side_effect=[KeyboardInterrupt] * interrupts + [["status", payload_status]]) as receive):
+                  patch.object(ssh_pipeline, "receive", side_effect=receive_frame) as receive):
                 render = Mock(return_value=([], ["run", "/", {}, {}, {}]))
                 self.assertEqual(ssh_pipeline.command_gate_main(render), result)
                 self.assertEqual(receive.call_count, 2 if payload_status == 0 else 1)
@@ -190,11 +197,47 @@ class ParallelSSH(unittest.TestCase):
         relay.assert_not_called()
         notice.assert_called_once()
 
-    def test_pty_cleanup_interrupt_while_forwarding_diagnostic_abandons_wait(self):
-        with (patch.object(ssh_pipeline, "receive", return_value=["diag", ""]),
-              patch.object(ssh_pipeline, "pipeline_stderr", side_effect=KeyboardInterrupt),
+    def test_first_cleanup_interrupt_waits_for_the_same_diagnostic_write(self):
+        peer, written = Mock(), Mock(wait=Mock(side_effect=[False, True]))
+
+        def start_write():
+            signal.raise_signal(signal.SIGINT)
+            return written
+
+        with (patch.object(ssh_pipeline, "Event", side_effect=start_write),
+              patch.object(ssh_pipeline, "Thread") as writer,
+              patch.object(ssh_pipeline, "receive",
+                           side_effect=[["diag", "aGk="], ["end-diagnostics"], ["status", 0]])):
+            self.assertEqual(ssh_pipeline.receive_cleanup(peer, bytearray(), interrupt_timeout=2), 0)
+        writer.assert_called_once_with(target=ssh_pipeline.write_cleanup_diagnostic, args=(b"hi", written), daemon=True)
+        self.assertEqual(written.wait.call_count, 2)
+        peer.sendall.assert_called_once_with(packet("drained"))
+
+    def test_second_cleanup_interrupt_while_writing_diagnostic_abandons_wait(self):
+        def interrupt():
+            signal.raise_signal(signal.SIGINT)
+            return False
+
+        peer = Mock()
+        with (patch.object(ssh_pipeline, "Event", return_value=Mock(wait=Mock(side_effect=lambda _: interrupt()))),
+              patch.object(ssh_pipeline, "Thread"),
+              patch.object(ssh_pipeline, "receive", return_value=["diag", ""]),
               self.assertRaisesRegex(ssh_pipeline.CleanupAbandoned, "cancelled")):
-            ssh_pipeline.receive_cleanup(Mock(), bytearray(), interrupt_timeout=2, interrupted=True)
+            ssh_pipeline.receive_cleanup(peer, bytearray(), interrupt_timeout=2, interrupted=True)
+        peer.sendall.assert_not_called()
+
+    def test_cleanup_diagnostic_writer_retries_nonblocking_backpressure(self):
+        source, sink = os.pipe()
+        try:
+            with (patch.object(ssh_pipeline.sys, "stderr", Mock(fileno=Mock(return_value=sink))),
+                  patch.object(ssh_pipeline.os, "write", side_effect=[BlockingIOError, 2]) as write):
+                done = ssh_pipeline.Event()
+                ssh_pipeline.write_cleanup_diagnostic(b"hi", done)
+            self.assertTrue(done.is_set())
+            self.assertEqual([bytes(c.args[1]) for c in write.call_args_list], [b"hi", b"hi"])
+        finally:
+            os.close(source)
+            os.close(sink)
 
     def test_interrupted_cleanup_diagnostics_respect_a_full_pty_deadline(self):
         master, slave = pty.openpty()
