@@ -78,8 +78,8 @@ with mounting; the command starts after setup succeeds.
 Writable volumes use a local rclone cache. On orderly teardown, oncolab
 syncs and unmounts the VM's filesystem, then drains the host's pending writes
 before releasing the VM. A command-side `fsync` is not a confirmation of
-host writeback. After Ctrl+C, the wait for teardown allows time for each local
-volume. A second Ctrl+C can stop waiting without confirming writeback. If
+host writeback. Once the user command may have started, the Ctrl+C wait
+allows teardown time for each local volume. A second Ctrl+C can stop waiting without confirming writeback. If
 oncolab cannot confirm the flush, it reports a failure and
 retains its cache and recovery information. If the SSH connection is still
 usable, oncolab keeps the original transport and local exports available for
@@ -462,9 +462,14 @@ Changing only `HOME` does not change the UID.
   `oncolab` does not force-stop the VM. A release request does not prove the
   VM has gone away. oncolab briefly checks active assignments using the
   original Colab sign-in. If release cannot be confirmed, use
-  `colab sessions` with the VM ID from the diagnostic. On Ctrl+C, oncolab
-  gives the remote runner time to finish cleanup before closing SSH. If an
-  outstanding write cannot be confirmed, its local cache is retained.
+  `colab sessions` with the VM ID from the diagnostic.
+- **Ctrl+C during setup.** Setup prepares the disposable VM. Do not rely on
+  setup to make durable changes outside it. If oncolab knows the user command
+  could not have started, Ctrl+C requests that Colab stop the VM without
+  waiting for teardown. Setup teardown hooks and pending writes are not
+  guaranteed, and changes already made are not rolled back. Once the command
+  may have started, oncolab gives teardown time to finish. If an outstanding
+  volume write cannot be confirmed, its local cache is retained.
 - If the allocation request may have reached Colab but did not return a clear
   result, retries look for that allocation instead of sending another create
   request. With `--attempts 0`, Ctrl+C stops that wait.

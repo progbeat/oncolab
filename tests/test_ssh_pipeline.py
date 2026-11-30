@@ -362,6 +362,7 @@ class ParallelSSH(unittest.TestCase):
                     self.assertEqual(client.communicate(timeout=10), (b"", b"[cancelled]\n"))
                     owner.wait(timeout=10)
                     self.assertEqual((client.returncode, owner.returncode), (130, 130))
+                    self.assertFalse((root / "owner-cleaned").exists())
                     self.assertTrue((root / "unassigned").exists())
                     self.assertFalse((root / "mount-started").exists())
                     return

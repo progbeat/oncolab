@@ -93,7 +93,7 @@ def allocation_hint(name, store):
 
 
 def release(name, store, *, debug=False):
-    # Only the launcher can stop an undispatched VM. The poll is separate:
+    # The launcher stops a VM when the user command cannot have started. The poll is separate:
     # neither a successful stop request nor translated stdout proves release.
     previous = signal(SIGINT, lambda *_: None)
     try:
@@ -662,7 +662,8 @@ class Phase(Enum):
 
 
 class Dispatch:
-    def __init__(self, volumes=None):
+    def __init__(self, volumes=None, cancel_signal=lambda: SIGINT):
+        self.cancel_signal = cancel_signal
         self.phase = Phase.LOCAL
         self.volumes = volumes
         self.result = None
@@ -896,7 +897,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             if cancel_attempted:
                 return None
             cancel_attempted = True
-            command = shlex.join(["python3", "-I", "-c", ssh_pipeline.CANCEL_OWNER, control])
+            command = shlex.join(["python3", "-I", "-c", ssh_pipeline.CANCEL_OWNER, control, str(dispatch.cancel_signal())])
             try:
                 sent = sp.run([*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no",
                                target, command], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
@@ -1018,20 +1019,26 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             argv = [*ssh, *mux_status_logging, "-E", str(ssh_log), "-o", "ProxyCommand=false",
                     "-o", "ControlMaster=no", tty, target, payload]
             before_command = dispatch.phase
+
+            def command_refused():
+                dispatch.mark(before_command)
+                if live_payload:
+                    erase_remote_handoff()
+
             dispatch.mark(Phase.COMMAND)
             status, ssh_error, refused = call_command_ssh(
-                argv, ssh_log, transfer, owner, on_wait_cancel=erase_remote_handoff if live_payload else None,
+                argv, ssh_log, transfer, owner, on_wait_cancel=command_refused,
                 cancel=cancel_owner if owner is not None else None,
             )
             checked_130 = status == 130
             if refused:
-                dispatch.mark(before_command)
-                if live_payload:
-                    erase_remote_handoff()
+                command_refused()
             if status == 255:
                 if error := ssh_transport_error(ssh_error):
                     show_ssh_error(error, debug, recovery=allocation_hint(name, store))
             if owner is not None:
+                if volumes:
+                    volumes.close_mount_admission()
                 try:
                     # A rejected payload can't join the gate. Let the owner
                     # time out and clean up before closing its transport.
@@ -1041,14 +1048,6 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     owner_status = owner.wait(timeout=grace)
                 except sp.TimeoutExpired:
                     owner_status = None
-                    if volumes:
-                        # Setup could have armed a conditional mount during a
-                        # short wait. Freeze admission before the final check.
-                        volumes.close_mount_admission()
-                        remaining = cleanup_timeout() - grace
-                        if remaining > 0 and volumes.has_unflushed_writes:
-                            with suppress(sp.TimeoutExpired):
-                                owner_status = owner.wait(timeout=remaining)
                 if owner_status != status:
                     checked_130 = False
                     write_diagnostic(outcome("SSH setup outcome unconfirmed",
@@ -1083,8 +1082,9 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 status = status or 125
             return status
         except KeyboardInterrupt:
-            if owner is not None and owner.poll() is None:
-                # Also cover an interruption before the payload channel opens.
+            if dispatch.phase is Phase.SETUP and dispatch.cancel_signal() == SIGINT:
+                close_master()  # The launcher will stop the VM without teardown.
+            elif owner is not None and owner.poll() is None:
                 cancel_owner()
             raise
         finally:
@@ -1402,7 +1402,7 @@ def execute(args, command, config, ini, known_hosts, copies, task_groups, termin
             cancellation_status, *, volumes=None):
     name = None
     vm = None
-    dispatch = Dispatch(volumes)
+    dispatch = Dispatch(volumes, lambda: cancellation_status() - 128)
     cancelled = False
     try:
         name, status = allocate(args, terminal, color, store, preparation_labels(config, bool(copies)))
@@ -1430,7 +1430,7 @@ def execute(args, command, config, ini, known_hosts, copies, task_groups, termin
     name = name or stored_session_name(store)
     if name:
         endpoint, grant = vm if vm else vm_record(name, store)
-        if not dispatch.remote:
+        if not dispatch.remote or (cancelled and status == 130 and dispatch.phase is Phase.SETUP):
             release(name, store, debug=args.debug)
         if not confirm_release(endpoint, grant):
             with suppress(KeyboardInterrupt):

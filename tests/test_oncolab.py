@@ -281,6 +281,25 @@ class Teardown(unittest.TestCase):
         self.assertEqual(options["cwd"], "/")
         self.assertEqual(argv[0][1:3], ["-P", "-c"])
 
+    def test_setup_interrupt_releases_without_teardown(self):
+        plan = {"mounts": {}, "entrypoint": []}
+        for during_check in (False, True):
+            with (self.subTest(during_check=during_check),
+                  patch("sys.argv", ["remote.py", "/unused", "0", json.dumps(plan), "true"]),
+                  patch.dict(os.environ), patch.object(remote, "enter_workdir"),
+                  patch.object(remote, "progress", create=True) as setup,
+                  patch.object(remote.Lifecycle, "check_services") as check,
+                  patch.object(remote.sp, "Popen") as launch,
+                  patch.object(remote.Lifecycle, "cleanup") as teardown,
+                  patch.object(remote, "unassign") as release):
+                setup.return_value = 0
+                target = check if during_check else setup
+                target.side_effect = lambda *args, **kwargs: signal.raise_signal(signal.SIGINT) or 0
+                self.assertEqual(remote.main(), 130)
+                launch.assert_not_called()
+                teardown.assert_not_called()
+                release.assert_called_once_with()
+
     def test_early_workdir_failure_scrubs_claimed_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -900,7 +919,7 @@ target = "/mnt/work"
                       patch.object(cli, "plan", return_value=(config, None, None)),
                       patch.object(cli, "allocate", side_effect=allocate),
                       patch.object(cli, "run_session", side_effect=session) as run,
-                      patch.object(cli, "Dispatch", side_effect=lambda _ignored, cls=cli.Dispatch: cls(volumes)),
+                      patch.object(cli, "Dispatch", side_effect=lambda _volumes, cancel, cls=cli.Dispatch: cls(volumes, cancel)),
                       patch.object(cli, "release") as stop,
                       patch.object(cli, "confirm_release", return_value=False) as confirm,
                       patch.object(cli, "write_diagnostic") as diagnose):
@@ -910,17 +929,34 @@ target = "/mnt/work"
                 confirm.assert_called_once_with("original-vm", "grant")
                 self.assertIn("original-vm", diagnose.call_args.args[0])
 
+    def test_local_interrupt_stops_vm_if_only_setup_was_dispatched(self):
+        for phase, status in ((cli.Phase.SETUP, 130), (cli.Phase.SETUP, 143), (cli.Phase.COMMAND, 130)):
+            def interrupt(*args, **kwargs):
+                args[-1].mark(phase)
+                raise KeyboardInterrupt
+
+            with (self.subTest(phase=phase, status=status),
+                  patch.object(cli, "allocate", return_value=("vm", 0)),
+                  patch.object(cli, "vm_record", return_value=("vm-id", "grant")),
+                  patch.object(cli, "retry_ssh", side_effect=interrupt),
+                  patch.object(cli, "release") as release,
+                  patch.object(cli, "confirm_release", return_value=True),
+                  patch.object(cli, "cancel_footer")):
+                self.assertEqual(cli.execute(Mock(), ["true"], {}, None, None, [], {},
+                                             False, False, None, lambda: status), status)
+                self.assertEqual(release.call_count, int(phase is cli.Phase.SETUP and status == 130))
+
     @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})
     def test_waits_for_setup_owner_before_closing_transport(self):
-        for payload_started, writable, interrupted, late_mount in (
-            (False, 0, True, False), (True, 0, True, False), (True, 2, True, False),
-            (True, 2, False, False), (True, 2, False, True),
+        for stage, writable, interrupted in (
+            ("setup", 0, True), ("refused", 0, True), ("command", 0, True),
+            ("command", 2, True), ("command", 2, False),
         ):
             config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
             owner, client = Mock(poll=Mock(return_value=None)), Mock(poll=Mock(return_value=255))
             volumes = cli.LocalVolumes({}, False) if writable else None
             if volumes:
-                volumes.exports = {str(i): SimpleNamespace(volume={"read_only": False}, flushed=late_mount)
+                volumes.exports = {str(i): SimpleNamespace(volume={"read_only": False}, flushed=False)
                                    for i in range(writable)}
                 volumes.tokens = volumes.exports
             order = []
@@ -937,9 +973,6 @@ target = "/mnt/work"
                     return 143
                 if finish > clock + timeout:
                     clock += timeout
-                    if late_mount:
-                        for export in volumes.exports.values():
-                            export.flushed = False
                     raise subprocess.TimeoutExpired("owner", timeout)
                 clock = max(clock, finish)
                 if volumes:
@@ -949,9 +982,11 @@ target = "/mnt/work"
                 return 143
 
             owner.wait.side_effect = wait_owner
-            client.wait.side_effect = [KeyboardInterrupt, 255] if interrupted else [255]
-            with (self.subTest(payload_started=payload_started, writable=writable, interrupted=interrupted,
-                               late_mount=late_mount),
+            client.wait.side_effect = [KeyboardInterrupt, 255] if interrupted and stage == "command" else [255]
+            refusal = b"mux_client_request_session: session request failed: Session open refused by peer"
+            with (self.subTest(stage=stage, writable=writable, interrupted=interrupted),
+                  patch.object(cli, "log_tail", return_value=refusal if stage == "refused" else b""),
+                  patch.object(cli, "sleep", side_effect=KeyboardInterrupt),
                   patch.object(cli.LocalVolumes, "setup", return_value={}),
                   patch.object(cli.LocalVolumes, "keep_transport", return_value=False),
                   patch.object(cli, "write_diagnostic"),
@@ -959,7 +994,7 @@ target = "/mnt/work"
                   patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
                   patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
                   patch.object(cli, "wait_setup_listener", return_value=True,
-                               side_effect=None if payload_started else KeyboardInterrupt),
+                               side_effect=KeyboardInterrupt if stage == "setup" else None),
                   patch.object(cli.sp, "Popen", side_effect=[owner, client]),
                   patch.object(cli.sp, "run", side_effect=ssh)):
                 def run():
@@ -971,7 +1006,8 @@ target = "/mnt/work"
                         run()
                 else:
                     self.assertEqual(run(), 255)
-            expected = ["cancel", "flushed", "close"] if interrupted else ["flushed", "close"]
+            expected = (["close"] if stage != "command" else ["cancel", "flushed", "close"]
+                        if interrupted else ["flushed", "close"])
             self.assertEqual(order[:len(expected)], expected)
 
     @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})

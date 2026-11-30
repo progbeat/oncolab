@@ -944,7 +944,7 @@ def main():
     gate = None
     owner_reports = None
     saved_stderr = None
-    sent_result = False
+    command_dispatched = False
     command_stopped = True
     live = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
     handoff = plan.get("terminal_handoff")
@@ -1035,11 +1035,11 @@ def main():
             lifecycle.check_services()
             argv = [*plan["entrypoint"], *command]
             try:
-                if owner:
+                if owner and not lifecycle.interrupted:
+                    command_dispatched = True
                     gate.send("run", os.getcwd(), runtime_env, command_env, profile_command_env)
-                    sent_result = True
                     status = gate.receive_status(lambda: lifecycle.interrupted)
-                else:
+                elif not owner and not lifecycle.interrupted:
                     takeover()
                     try:
                         expanded = expand_profile_env(profile_command_env, lifecycle.inherited_environment | {"PATH": ssh_path},
@@ -1051,10 +1051,12 @@ def main():
                         environment = {name: value for name, value in
                                        (lifecycle.environment | expanded | command_env).items()
                                        if value is not None}
-                        with sp.Popen(argv, env=environment) as cmd:
-                            lifecycle.command = cmd
-                            code = cmd.wait()
-                        status = code if code >= 0 else 128 - code
+                        if not lifecycle.interrupted:
+                            command_dispatched = True
+                            with sp.Popen(argv, env=environment) as cmd:
+                                lifecycle.command = cmd
+                                code = cmd.wait()
+                            status = code if code >= 0 else 128 - code
             except OSError as exc:
                 if owner:
                     raise
@@ -1074,7 +1076,10 @@ def main():
         status = status or 1
     finally:
         lifecycle.command = None
-        if gate is not None and gate.peer is not None and not sent_result:
+        setup_cancelled = lifecycle.interrupted == SIGINT and not command_dispatched
+        if setup_cancelled:
+            status = 130
+        if gate is not None and gate.peer is not None and not command_dispatched:
             try:
                 if lifecycle.setup_output is not None:
                     send_setup_output(gate, lifecycle)
@@ -1082,8 +1087,8 @@ def main():
             except (OSError, ValueError):
                 pass
         try:
-            released = command_stopped and lifecycle.cleanup(drive)
-            if jobdir and command_stopped:
+            released = setup_cancelled or (command_stopped and lifecycle.cleanup(drive))
+            if jobdir and command_stopped and not setup_cancelled:
                 shutil.rmtree(jobdir, ignore_errors=True)
         except OSError as exc:
             report("VM left running", f"Cleanup failed: {exc.strerror}.")

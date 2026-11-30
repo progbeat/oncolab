@@ -33,7 +33,7 @@ pid, start = identity.read_text().split()
 pid = int(pid)
 fd = os.pidfd_open(pid)
 if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19] == start:
-    signal.pidfd_send_signal(fd, signal.SIGTERM)
+    signal.pidfd_send_signal(fd, int(sys.argv[2]))
 else:
     raise SystemExit(1)
 """
