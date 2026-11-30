@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import http.client
 import json
 import os
 from pathlib import Path
@@ -251,33 +252,76 @@ async def observe_setup(run, peer, buffer, live):
             raise ValueError("Invalid setup event")
 
 
-def pipeline_stderr(data):
+class CleanupAbandoned(Exception):
+    """The interactive gate stopped waiting for the owner."""
+
+
+def pipeline_stderr(data, *, deadline=None):
     try:
         pending = memoryview(data)
         fd = sys.stderr.fileno()
-        while pending:
-            written = os.write(fd, pending)
-            if not written:
-                break
-            pending = pending[written:]
+        blocking = deadline is not None and os.get_blocking(fd)
+        if blocking:
+            os.set_blocking(fd, False)
+        try:
+            while pending:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+                        raise CleanupAbandoned("[Cleanup wait timed out]")
+                try:
+                    written = os.write(fd, pending)
+                except BlockingIOError:
+                    if deadline is None:
+                        raise
+                    continue
+                if not written:
+                    break
+                pending = pending[written:]
+        finally:
+            if blocking:
+                os.set_blocking(fd, True)
     except (OSError, ValueError):
         pass
 
 
-def receive_cleanup(peer, buffer, *, cancelling=False):
+def cancellation_notice(message):
+    try:
+        pipeline_stderr((message + "\n").encode(), deadline=time.monotonic() + .05)
+    except CleanupAbandoned:
+        pass
+
+
+def receive_cleanup(peer, buffer, *, cancelling=False, interrupt_timeout=None, interrupted=False):
+    deadline = None
+    interrupted = interrupted or cancelling
     while True:
-        kind, *fields = receive(peer, buffer)
-        if kind == "status":
-            return fields[0]
-        if kind == "diag":
-            pipeline_stderr(base64.b64decode(fields[0]))
-        elif kind == "end-diagnostics":
-            peer.sendall(packet("drained"))
-        elif kind == "cancel" and not fields:
-            if cancelling:  # The gate was interrupted before it could send an exit status.
-                peer.sendall(packet("exit", 130))
-        elif not cancelling:
-            raise ValueError("Invalid cleanup result")
+        try:
+            if interrupted and deadline is None and interrupt_timeout is not None:
+                deadline = time.monotonic() + interrupt_timeout
+            remaining = None if deadline is None else deadline - time.monotonic()
+            data = None if remaining is not None and remaining <= 0 else receive(peer, buffer, remaining)
+            if data is None:
+                raise CleanupAbandoned("[Cleanup wait timed out]")
+            kind, *fields = data
+            if kind == "status":
+                return fields[0]
+            if kind == "diag":
+                pipeline_stderr(base64.b64decode(fields[0]), deadline=deadline)
+            elif kind == "end-diagnostics":
+                peer.sendall(packet("drained"))
+            elif kind == "cancel" and not fields:
+                if cancelling:  # The gate was interrupted before it could send an exit status.
+                    peer.sendall(packet("exit", 130))
+            elif not cancelling:
+                raise ValueError("Invalid cleanup result")
+        except KeyboardInterrupt:
+            if interrupt_timeout is None:
+                raise
+            if interrupted:
+                raise CleanupAbandoned("[cancelled]") from None
+            interrupted = True
+            continue
 
 
 COMMAND_ENTRY = r"""
@@ -399,17 +443,21 @@ def gated_command(peer, buffer, workdir, environment, command, *, color=False):
 
 def command_gate(path, plan, color, command, render, takeover):
     with socket.socket(socket.AF_UNIX) as peer:
-        deadline = time.monotonic() + 20
-        while True:
-            try:
-                peer.connect(path)
-                break
-            except (FileNotFoundError, ConnectionRefusedError):
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(.025)
+        connected = False
+        status = None
         buffer = bytearray()
+        interrupt_timeout = plan.get("cleanup_timeout") if sys.stdin.isatty() else None
         try:
+            deadline = time.monotonic() + 20
+            while True:
+                try:
+                    peer.connect(path)
+                    break
+                except (FileNotFoundError, ConnectionRefusedError):
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.025)
+            connected = True
             peer.setblocking(False)
             live = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
             if not live:
@@ -420,9 +468,9 @@ def command_gate(path, plan, color, command, render, takeover):
                                     setup=True, timings=plan.get("timings", False),
                                     summary_path=plan.get("summary_path"))
             peer.setblocking(True)
+            kind, *args = result
             for data in output:
                 pipeline_stderr(base64.b64decode(data))
-            kind, *args = result
             if kind == "run":
                 workdir, runtime_env, env, profile_env = args
                 # References to PATH see this SSH session's original value.
@@ -442,16 +490,47 @@ def command_gate(path, plan, color, command, render, takeover):
                         peer.sendall(packet("unconfirmed", None))
                     else:
                         peer.sendall(packet("exit", status))
-            elif kind != "failed":
+            elif kind == "failed":
+                return receive_cleanup(peer, buffer)
+            else:
                 raise ValueError("Invalid setup result")
         except KeyboardInterrupt:
-            signal_owner(path, signals.SIGINT)
-            takeover()
-            pipeline_stderr(b"[cancelled]\n")
-            peer.setblocking(True)
-            return receive_cleanup(peer, buffer, cancelling=True)
+            if status == 130:
+                raise CleanupAbandoned("[cancelled]") from None
+            # Keep a single stop owner. A native signal tells the owner to
+            # skip setup-only teardown; the launcher must not also stop it.
+            try:
+                try:
+                    signal_owner(path, signals.SIGINT)
+                except OSError:
+                    if connected:
+                        raise
+                takeover()
+                cancellation_notice("[cancelled]")
+                if not connected:
+                    return 130  # The signalled owner is responsible for release.
+                peer.setblocking(True)
+                return receive_cleanup(peer, buffer, cancelling=True, interrupt_timeout=interrupt_timeout)
+            except KeyboardInterrupt:
+                raise CleanupAbandoned("[cancelled]") from None
         # Keep the channel alive until the setup owner has completed cleanup.
-        return receive_cleanup(peer, buffer)
+        return receive_cleanup(peer, buffer, interrupt_timeout=interrupt_timeout, interrupted=status == 130)
+
+
+def notify_abandoned_cleanup(notice):
+    if notice is None:
+        return
+    port, token = notice
+    client = http.client.HTTPConnection("127.0.0.1", port, timeout=.5)
+    try:
+        # This acknowledges an already delivered native interrupt; it does
+        # not signal the owner or open an additional SSH exec channel.
+        client.request("POST", f"/abandon/{token}")
+        client.getresponse().close()
+    except (OSError, http.client.HTTPException):
+        pass
+    finally:
+        client.close()
 
 
 def command_gate_main(render):
@@ -467,6 +546,13 @@ def command_gate_main(render):
 
     try:
         return command_gate(path, plan, color == "1", command, render, takeover)
+    except CleanupAbandoned as exc:
+        try:
+            notify_abandoned_cleanup(plan.get("cleanup_notice"))
+            cancellation_notice(str(exc))
+        except KeyboardInterrupt:
+            pass
+        return 130
     except KeyboardInterrupt:
         takeover()
         pipeline_stderr(b"[cancelled]\n")

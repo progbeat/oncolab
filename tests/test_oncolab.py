@@ -300,6 +300,26 @@ class Teardown(unittest.TestCase):
                 teardown.assert_not_called()
                 release.assert_called_once_with()
 
+    def test_setup_failure_teardown_interrupt_keeps_one_release_owner(self):
+        for during_diagnostics in (False, True):
+            with self.subTest(during_diagnostics=during_diagnostics), tempfile.TemporaryDirectory() as tmp:
+                plan = {"mounts": {}, "entrypoint": [], "pipeline_role": "setup",
+                        "pipeline_dirs": {}, "pipeline_control": str(Path(tmp) / "gate" / "control.sock")}
+                with (patch("sys.argv", ["remote.py", "/unused", "0", json.dumps(plan), "true"]),
+                      patch("sys.stdout", Mock(isatty=Mock(return_value=False))),
+                      patch.dict(os.environ), patch.object(remote, "enter_workdir"),
+                      patch.object(remote, "progress", return_value=(1, {}, {}, {})),
+                      patch.object(remote, "SetupGate") as gate,
+                      patch.object(remote, "send_setup_output"),
+                      patch.object(remote, "unassign") as release,
+                      patch.object(remote.Lifecycle, "cleanup", return_value=False) as cleanup):
+                    gate.return_value.command_admitted = False
+                    target = gate.return_value.finish_diagnostics if during_diagnostics else cleanup
+                    target.side_effect = lambda *_: signal.raise_signal(signal.SIGINT)
+                    self.assertEqual(remote.main(), 130)
+                    gate.return_value.send.assert_any_call("failed")
+                    release.assert_called_once_with()
+
     def test_early_workdir_failure_scrubs_claimed_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -954,6 +974,8 @@ target = "/mnt/work"
             ("command", 2, False, 0, False), ("command", 2, True, 255, False),
             ("command", 2, True, 255, True), ("command", 2, True, "interrupt", False),
             ("command", 2, True, "interrupt closing payload", False),
+            ("command", 0, True, 255, False), ("pty-cancel", 2, False, 0, False),
+            ("early-130", 2, False, 0, False),
         ):
             config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
             owner, client = Mock(poll=Mock(return_value=None)), Mock(poll=Mock(return_value=255))
@@ -962,10 +984,13 @@ target = "/mnt/work"
                 volumes.exports = {str(i): SimpleNamespace(volume={"read_only": False}, flushed=False)
                                    for i in range(writable)}
                 volumes.tokens = volumes.exports
+                if stage == "pty-cancel":
+                    volumes.abandoned_cleanup.set()
             order = []
             waits = []
             clock = 100
-            finish = clock + writable * 80
+            finish = clock + max(8, writable * 80)
+            payload_status = 130 if stage in {"pty-cancel", "early-130"} else 255
 
             if cancel_status:
                 client.poll.side_effect = lambda: 255 if client.terminate.called else None
@@ -1008,7 +1033,8 @@ target = "/mnt/work"
                 return 143
 
             owner.wait.side_effect = wait_owner
-            client.wait.side_effect = [KeyboardInterrupt, 255] if interrupted and stage == "command" else [255]
+            client.wait.side_effect = ([KeyboardInterrupt, payload_status]
+                                       if interrupted and stage == "command" else [payload_status])
             if cancel_status == "interrupt closing payload":
                 client.wait.side_effect = [KeyboardInterrupt, KeyboardInterrupt]
             refusal = b"mux_client_request_session: session request failed: Session open refused by peer"
@@ -1034,15 +1060,20 @@ target = "/mnt/work"
                     with self.assertRaises(KeyboardInterrupt):
                         run()
                 else:
-                    self.assertEqual(run(), 255)
-            expected = (["close"] if stage != "command" else ["cancel", "flushed", "close"]
-                        if interrupted else ["flushed", "close"])
-            if cancel_status:
-                expected.insert(1, "payload closed")
-            if isinstance(cancel_status, str):
-                expected.remove("flushed")
-                self.assertEqual(waits, [5])
-            self.assertEqual(order[:len(expected)], expected)
+                    self.assertEqual(run(), payload_status)
+                if stage == "pty-cancel":
+                    # No long wait after a remote abort or completed result.
+                    self.assertEqual(waits, [2, 5])
+                    self.assertEqual(order, ["close"])
+                    continue
+                expected = (["close"] if stage in {"setup", "refused"} else ["cancel", "flushed", "close"]
+                            if interrupted else ["flushed", "close"])
+                if cancel_status:
+                    expected.insert(1, "payload closed")
+                if isinstance(cancel_status, str):
+                    expected.remove("flushed")
+                    self.assertEqual(waits, [5])
+                self.assertEqual(order[:len(expected)], expected)
 
     @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})
     def test_sigterm_closing_ssh_preserves_checked_status(self):

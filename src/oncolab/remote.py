@@ -401,6 +401,7 @@ class Lifecycle:
         self.setup = None
         self.command = None
         self.interrupted = 0
+        self.setup_cleanup = False
         self.environment = None
         self.profile_environment = None
         self.nodes = {}
@@ -451,6 +452,9 @@ class Lifecycle:
                 pass
 
     def interrupt(self, number, _):
+        if number == SIGINT and self.setup_cleanup:
+            self.interrupted = number
+            raise KeyboardInterrupt
         if not self.interrupted:
             self.interrupted = number
             if self.setup is not None:
@@ -1082,15 +1086,25 @@ def main():
             except (OSError, ValueError):
                 pass
         try:
+            lifecycle.setup_cleanup = gate is not None and not command_may_run
+            if lifecycle.setup_cleanup and lifecycle.interrupted == SIGINT:
+                setup_cancelled = True
+                status = 130
             released = setup_cancelled or (command_stopped and lifecycle.cleanup(drive))
             if jobdir and command_stopped and not setup_cancelled:
                 shutil.rmtree(jobdir, ignore_errors=True)
+        except KeyboardInterrupt:
+            if not lifecycle.setup_cleanup:
+                raise
+            status, released = 130, True
         except OSError as exc:
             report("VM left running", f"Cleanup failed: {exc.strerror}.")
             released = False
         except Exception as exc:
             internal_error("remote cleanup; leaving the VM running", exc, plan.get("debug"))
             released = False
+        finally:
+            lifecycle.setup_cleanup = False
     if not released and (hint := plan.get("recovery_hint")):
         report("Check VM state", f"{hint}.")
     def release_vm():
@@ -1110,6 +1124,7 @@ def main():
                 os.close(saved_stderr)
                 owner_reports.seek(0)
             if gate.peer is not None:
+                lifecycle.setup_cleanup = not command_may_run
                 while owner_reports is not None and (data := owner_reports.read(65536)):
                     gate.send("diag", base64.b64encode(data).decode())
                 # Teardown writes to the user's stderr. Respect its
@@ -1118,8 +1133,15 @@ def main():
             elif owner_reports is not None:
                 shutil.copyfileobj(owner_reports, sys.stderr.buffer)
                 sys.stderr.buffer.flush()
+        except KeyboardInterrupt:
+            if not lifecycle.setup_cleanup:
+                raise
         except (OSError, ValueError):
             pass
+        finally:
+            lifecycle.setup_cleanup = False
+        if not command_may_run and lifecycle.interrupted == SIGINT:
+            status, released = 130, True
         # Queue VM release only after forwarding teardown diagnostics, but
         # before acknowledging success. Never skip release on a broken sink.
         try:

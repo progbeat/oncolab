@@ -79,9 +79,11 @@ Writable volumes use a local rclone cache. On orderly teardown, oncolab
 syncs and unmounts the VM's filesystem, then drains the host's pending writes
 before releasing the VM. A command-side `fsync` is not a confirmation of
 host writeback. Once the user command may have started, the Ctrl+C wait
-allows teardown time for each local volume. A second Ctrl+C can stop waiting without confirming writeback. If
-oncolab cannot confirm the flush, it reports a failure and
-retains its cache and recovery information. If the SSH connection is still
+allows teardown time for each local volume. A second Ctrl+C skips the
+remaining writeback wait, including in an interactive SSH terminal. In a
+terminal, a command exit status of 130 counts as the first interruption. If
+oncolab cannot confirm the flush, it reports a failure and retains its cache
+and recovery information. If the SSH connection is still
 usable, oncolab keeps the original transport and local exports available for
 up to ten minutes and prints a reconnect command. Use that command to stop
 processes still using the mount, then run `sync -f /path/to/mount` followed by

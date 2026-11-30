@@ -161,6 +161,141 @@ class Protocol(unittest.TestCase):
                          ["GET", "POST", "GET", "POST"])
 
     @patch.dict(sys.modules, TRANSPORT_MODULES)
+    def test_ambiguous_create_response_polls_same_id_without_reposting(self):
+        for status, body, retry_after in (
+            (500, "", "9"),
+            (200, "{", "60"),
+            (200, "{}", "4"),
+            (200, '{"endpoint":"not/a/vm"}', ""),
+        ):
+            with self.subTest(status=status, body=body):
+                session = Mock()
+                token = SimpleNamespace(status_code=200, text='{"token":"assignment"}')
+                pending = SimpleNamespace(status_code=200, text='{"token":"another token"}')
+                assigned = SimpleNamespace(status_code=200, text='{"endpoint":"own-vm"}')
+                response = SimpleNamespace(status_code=status, text=body, headers={"Retry-After": retry_after})
+                session.request.side_effect = [token, response, pending, assigned]
+                backend = worker.Allocation(session, "NONE", "DEFAULT", False)
+                with patch.object(worker, "emit"), patch.object(worker, "sleep") as sleep:
+                    self.assertEqual(backend.run(3), {"endpoint": "own-vm"})
+                calls = session.request.call_args_list
+                self.assertEqual([c.args for c in calls],
+                                 [(method, worker.API + "/assign") for method in ("GET", "POST", "GET", "GET")])
+                self.assertEqual({c.kwargs["params"]["nbh"] for c in calls}, {backend.params["nbh"]})
+                self.assertEqual([c.args[0] for c in sleep.call_args_list], [int(retry_after or 1), 2])
+
+    @patch.dict(sys.modules, TRANSPORT_MODULES)
+    def test_assign_lookup_500_is_retryable_before_and_after_post(self):
+        session = Mock()
+        unavailable = SimpleNamespace(status_code=500, headers={})
+        token = SimpleNamespace(status_code=200, text='{"token":"assignment"}')
+        assigned = SimpleNamespace(status_code=200, text='{"endpoint":"own-vm"}')
+        session.request.side_effect = [unavailable, token, unavailable, unavailable, assigned]
+        backend = worker.Allocation(session, "NONE", "DEFAULT", False)
+        with patch.object(worker, "emit"), patch.object(worker, "sleep"):
+            self.assertEqual(backend.run(4), {"endpoint": "own-vm"})
+        calls = session.request.call_args_list
+        self.assertEqual([c.args[0] for c in calls], ["GET", "GET", "POST", "GET", "GET"])
+        self.assertEqual({c.kwargs["params"]["nbh"] for c in calls}, {backend.params["nbh"]})
+
+    @patch.dict(sys.modules, TRANSPORT_MODULES)
+    def test_write_session_only_retries_definitely_unsent_create(self):
+        class MaxRetryError(Exception):
+            def __init__(self, reason):
+                self.reason = reason
+
+        class NewConnectionError(Exception):
+            pass
+
+        connect_error = ConnectionError(MaxRetryError(NewConnectionError()))
+        broken_connection = ConnectionError(MaxRetryError(ConnectionResetError()))
+        for mode, error, proxied, may_resend in (
+            ("auth timeout", TimeoutError(), False, True),
+            ("wire timeout", TimeoutError(), False, False),
+            ("direct connect", connect_error, False, True),
+            ("proxied connect", connect_error, True, False),
+            ("broken connection", broken_connection, False, False),
+        ):
+            with self.subTest(mode=mode):
+                wire_tokens = []
+                assigned = SimpleNamespace(status_code=200, text='{"endpoint":"own-vm"}')
+
+                class AuthorizedSession:
+                    def __init__(self, credentials, max_refresh_attempts):
+                        self.fail_first = True
+
+                    def request(self, method, url, *, headers, **kwargs):
+                        fail, self.fail_first = self.fail_first, False
+                        if fail and mode == "auth timeout":
+                            raise error
+                        request = SimpleNamespace(method=method, url=url + "?authuser=0", headers=headers)
+                        proxies = {"https": "http://fixture-proxy"} if proxied else {}
+                        return self.send(request, proxies=proxies, fail=fail)
+
+                    def send(self, request, *, proxies, fail):
+                        if fail and mode == "direct connect":
+                            raise error
+                        wire_tokens.append(request.headers["X-Goog-Colab-Token"])
+                        if fail:
+                            raise error
+                        return assigned
+
+                reader = Mock(credentials=object())
+                first = SimpleNamespace(status_code=200, text='{"token":"first"}')
+                fresh = SimpleNamespace(status_code=200, text='{"token":"fresh"}')
+                reader.request.side_effect = [first, fresh if may_resend else assigned]
+                auth = SimpleNamespace(_run_remote_flow=Mock(), get_credentials=lambda: reader)
+                modules = {
+                    "colab_cli": SimpleNamespace(auth=auth),
+                    "google.auth.transport.requests": SimpleNamespace(AuthorizedSession=AuthorizedSession),
+                    "requests.utils": SimpleNamespace(select_proxy=lambda url, proxies: proxies.get("https")),
+                    "urllib3.exceptions": SimpleNamespace(MaxRetryError=MaxRetryError, NewConnectionError=NewConnectionError),
+                }
+                with patch.dict(sys.modules, modules):
+                    backend = worker.Allocation(None, "NONE", "DEFAULT", False, authenticate=worker.connect)
+                    with patch.object(worker, "emit"), patch.object(worker, "sleep"):
+                        self.assertEqual(backend.run(2), {"endpoint": "own-vm"})
+                self.assertEqual(wire_tokens, ["fresh"] if may_resend else ["first"])
+
+    @patch.dict(sys.modules, TRANSPORT_MODULES)
+    def test_oauth_failure_before_create_post_uses_a_fresh_token(self):
+        for error in (RefreshError(), NetworkException()):
+            with self.subTest(error=type(error).__name__):
+                read, write = Mock(), Mock()
+                read.request.side_effect = [
+                    SimpleNamespace(status_code=200, text='{"token":"first"}'),
+                    SimpleNamespace(status_code=200, text='{"token":"fresh"}'),
+                ]
+                write.request.side_effect = [
+                    error, SimpleNamespace(status_code=200, text='{"endpoint":"own-vm"}'),
+                ]
+                backend = worker.Allocation(read, "NONE", "DEFAULT", False, write_session=write)
+                with patch.object(worker, "emit"), patch.object(worker, "sleep"):
+                    self.assertEqual(backend.run(2), {"endpoint": "own-vm"})
+                self.assertEqual([c.kwargs["headers"]["X-Goog-Colab-Token"] for c in write.request.call_args_list],
+                                 ["first", "fresh"])
+
+    @patch.dict(sys.modules, TRANSPORT_MODULES)
+    def test_fatal_oauth_transport_errors_do_not_retry_create_post(self):
+        for cause, hint in (
+            (CertificateError(), "trusted certificates"),
+            (ProxyError("Tunnel connection failed: 407 Proxy Authentication Required"), "proxy requires authentication"),
+        ):
+            with self.subTest(cause=type(cause).__name__):
+                wrapped = NetworkException()
+                wrapped.__cause__ = cause
+                read, write = Mock(), Mock()
+                read.request.return_value = SimpleNamespace(status_code=200, text='{"token":"first"}')
+                write.request.side_effect = wrapped
+                backend = worker.Allocation(read, "NONE", "DEFAULT", False, write_session=write)
+                with (patch.object(worker, "emit"), patch.object(worker, "sleep") as sleep,
+                      self.assertRaisesRegex(worker.Failure, hint)):
+                    backend.run(2)
+                write.request.assert_called_once()
+                sleep.assert_not_called()
+                self.assertFalse(backend.uncertain)
+
+    @patch.dict(sys.modules, TRANSPORT_MODULES)
     def test_cleanup_checks_assignments_after_unassign_read_timeout(self):
         session = Mock()
         session.request.side_effect = [

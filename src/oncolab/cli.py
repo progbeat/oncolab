@@ -739,6 +739,9 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             staging[directory] = {**markers, "copy-short": "short"}
             config["setup"][task]["stdin_result"] = f"{directory}/copy-result"
             groups[key] = ((), source)
+    def cleanup_timeout():
+        return CANCEL_CLEANUP_SECONDS + (volumes.teardown_budget if volumes else 0)
+
     # The bootstrap channel must never read the command's stdin.
     tty = "-t" if sys.stdin.isatty() and sys.stdout.isatty() else "-T"
     live_payload = terminal and tty == "-t"
@@ -757,9 +760,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         remote = protocol + "\n" + remote
         gate_code = embedded_gate(protocol, render_source)
         command_plan = {key: config[key] for key in ("terminal_handoff", "progress_labels", "recovery_hint", "timings", "summary_path") if key in config}
-        command_plan.update(pipeline_role="command")
-        payload = shlex.join([*python, gate_code, control, str(int(color)), json.dumps(command_plan),
-                              *config["entrypoint"], *command])
+        command_plan.update(pipeline_role="command", cleanup_timeout=cleanup_timeout())
         config.pop("terminal_handoff", None)
         config.update(pipeline_role="setup", pipeline_control=control, pipeline_terminal=live_payload,
                       pipeline_dirs={path: {name: value for name, value in entries.items()
@@ -896,9 +897,6 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         owner_log = Path(tmp) / "owner-ssh.log"
         cancel_attempted = False
 
-        def cleanup_timeout():
-            return CANCEL_CLEANUP_SECONDS + (volumes.teardown_budget if volumes else 0)
-
         def wait_for_cancelled_owner():
             timeout = cleanup_timeout()
             deadline = monotonic() + timeout
@@ -921,14 +919,13 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             except (OSError, sp.TimeoutExpired):
                 sent = None
             if sent is None or sent.returncode:
+                # Let a lost payload channel trigger teardown. Start the
+                # grace wait only if closing the channel wasn't interrupted.
+                if close_payload is not None:
+                    close_payload()
                 if volumes:
-                    # Let a lost payload channel trigger teardown. Enter
-                    # the grace wait only if closing it was not interrupted.
-                    if close_payload is not None:
-                        close_payload()
                     volumes.close_mount_admission()
-                    if volumes.has_unflushed_writes:
-                        wait_for_cancelled_owner()
+                wait_for_cancelled_owner()
                 return None
             # A payload channel can disappear independently. Wait for the
             # owner while the shared transport and remaining forwards live.
@@ -1019,7 +1016,12 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 summary_reader = Thread(target=read_setup_summary,
                                         args=(local_summary, summary_stop, labels, color), daemon=True)
                 summary_reader.start()
-            if not parallel:
+            if parallel:
+                if volumes and volumes.forwarded_flush_port:
+                    command_plan["cleanup_notice"] = [volumes.forwarded_flush_port, volumes.cleanup_notice_token]
+                payload = shlex.join([*python, gate_code, control, str(int(color)), json.dumps(command_plan),
+                                      *config["entrypoint"], *command])
+            else:
                 payload = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config), *command])
             # Staging copies can also cause remote side effects before exec.
             if not dispatch.remote and (sources or groups):
@@ -1064,9 +1066,18 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     # time out and clean up before closing its transport.
                     # A vanished command channel can leave the owner flushing
                     # volumes over the still-working shared transport.
-                    grace = cleanup_timeout() if volumes and volumes.has_unflushed_writes else (25 if refused else 2)
+                    grace = 25 if refused else 2
+                    # A deliberate gate abort is not a vanished channel.
+                    # Don't restart its cleanup grace.
+                    if volumes and volumes.has_unflushed_writes:
+                        if status != 130 or not volumes.abandoned_cleanup.is_set():
+                            grace = cleanup_timeout()
                     owner_status = owner.wait(timeout=grace)
                 except sp.TimeoutExpired:
+                    owner_status = None
+                except KeyboardInterrupt:
+                    if status != 130:
+                        raise
                     owner_status = None
                 if owner_status != status:
                     checked_130 = False

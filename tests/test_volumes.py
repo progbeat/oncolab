@@ -7,7 +7,7 @@ from pathlib import Path
 from threading import Event, Lock
 from unittest.mock import Mock, call, patch
 
-from oncolab import cli, remote, volume_hook
+from oncolab import cli, remote, ssh_pipeline, volume_hook
 from oncolab.cli import CopyChannels, prepare_copies
 from oncolab.config import ConfigError, plan
 from oncolab.volumes import Export, LocalVolumes, reverse_port, state_filter
@@ -153,6 +153,18 @@ class VolumeLifecycleTests(unittest.TestCase):
                 export.drain.assert_not_called()
         finally:
             local.stack.close()
+
+    def test_cleanup_abandonment_reuses_authenticated_flush_listener(self):
+        local = LocalVolumes({}, False)
+        with local.stack:
+            try:
+                local.start_flush_listener()
+            except PermissionError:
+                self.skipTest("sandbox prevents loopback listener")
+            ssh_pipeline.notify_abandoned_cleanup([local.flush_port, "wrong"])
+            self.assertFalse(local.abandoned_cleanup.is_set())
+            ssh_pipeline.notify_abandoned_cleanup([local.flush_port, local.cleanup_notice_token])
+            self.assertTrue(local.abandoned_cleanup.is_set())
 
     def test_nfs_port_comes_from_the_local_rc_response(self):
         export = Export.__new__(Export)

@@ -19,7 +19,7 @@ from importlib.resources import files
 from math import isfinite
 from pathlib import Path
 from tempfile import mkdtemp
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 
 from .allocation import write_diagnostic
 from .config import directory_span
@@ -283,6 +283,8 @@ class LocalVolumes:
         self.temporary = None
         self.kept_transport = None
         self.forwarded_flush_port = None
+        self.cleanup_notice_token = secrets.token_urlsafe(24)
+        self.abandoned_cleanup = Event()
         self.forwarded_exports = {}
         self.recovery_command = None
         self.stack = ExitStack()
@@ -338,6 +340,15 @@ class LocalVolumes:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 path = self.path.removeprefix("/")
+                if path.startswith("abandon/"):
+                    if not secrets.compare_digest(path.removeprefix("abandon/").encode(),
+                                                  volumes.cleanup_notice_token.encode()):
+                        self.send_error(404)
+                        return
+                    volumes.abandoned_cleanup.set()
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 arm, token = path.startswith("arm/"), path.removeprefix("arm/")
                 export = volumes.tokens.get(token)
                 if export is None:

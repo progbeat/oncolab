@@ -149,6 +149,111 @@ class ParallelSSH(unittest.TestCase):
         interrupt.assert_called_once_with("/unused", signal.SIGINT)
         peer.sendall.assert_not_called()
 
+    def test_second_gate_interrupt_during_signal_relay_abandons_wait(self):
+        render = Mock(return_value=([], ["run", "/", {}, {}, {}]))
+        with (patch.object(sys, "argv", ["gate", "/socket", "0", '{"cleanup_timeout":120}', "cmd"]),
+              patch.object(ssh_pipeline.socket, "socket"),
+              patch.object(ssh_pipeline, "gated_command", side_effect=KeyboardInterrupt),
+              patch.object(ssh_pipeline, "signal_owner", side_effect=KeyboardInterrupt),
+              patch.object(ssh_pipeline, "pipeline_stderr"),
+              patch.object(ssh_pipeline, "notify_abandoned_cleanup") as notice):
+            self.assertEqual(ssh_pipeline.command_gate_main(render), 130)
+        self.assertEqual(notice.call_count, 1)
+
+    def test_pty_gate_waits_after_first_cleanup_interrupt_only(self):
+        for payload_status, interrupts, result in ((0, 1, 0), (0, 2, 130), (130, 1, 130)):
+            with (self.subTest(payload_status=payload_status, interrupts=interrupts),
+                  patch.object(ssh_pipeline.sys, "stdin", Mock(isatty=Mock(return_value=True))),
+                  patch.object(ssh_pipeline.sys, "argv",
+                               ["gate", "/socket", "0", '{"cleanup_timeout":120}', "cmd"]),
+                  patch.object(ssh_pipeline.socket, "socket"),
+                  patch.object(ssh_pipeline, "gated_command", return_value=payload_status),
+                  patch.object(ssh_pipeline, "pipeline_stderr"),
+                  patch.object(ssh_pipeline, "notify_abandoned_cleanup") as notice,
+                  patch.object(ssh_pipeline, "receive",
+                               side_effect=[KeyboardInterrupt] * interrupts + [["status", payload_status]]) as receive):
+                render = Mock(return_value=([], ["run", "/", {}, {}, {}]))
+                self.assertEqual(ssh_pipeline.command_gate_main(render), result)
+                self.assertEqual(receive.call_count, 2 if payload_status == 0 else 1)
+                self.assertEqual(notice.call_count, int(result == 130))
+
+    def test_second_interrupt_around_payload_exit_abandons_wait(self):
+        with (patch.object(sys, "argv", ["gate", "/socket", "0", '{"cleanup_timeout":120}', "cmd"]),
+              patch.object(ssh_pipeline.socket, "socket") as factory,
+              patch.object(ssh_pipeline, "gated_command", return_value=130),
+              patch.object(ssh_pipeline, "signal_owner") as relay,
+              patch.object(ssh_pipeline, "pipeline_stderr"),
+              patch.object(ssh_pipeline, "notify_abandoned_cleanup") as notice):
+            factory.return_value.__enter__.return_value.sendall.side_effect = KeyboardInterrupt
+            render = Mock(return_value=([], ["run", "/", {}, {}, {}]))
+            self.assertEqual(ssh_pipeline.command_gate_main(render), 130)
+        relay.assert_not_called()
+        notice.assert_called_once()
+
+    def test_pty_cleanup_interrupt_while_forwarding_diagnostic_abandons_wait(self):
+        with (patch.object(ssh_pipeline, "receive", return_value=["diag", ""]),
+              patch.object(ssh_pipeline, "pipeline_stderr", side_effect=KeyboardInterrupt),
+              self.assertRaisesRegex(ssh_pipeline.CleanupAbandoned, "cancelled")):
+            ssh_pipeline.receive_cleanup(Mock(), bytearray(), interrupt_timeout=2, interrupted=True)
+
+    def test_interrupted_cleanup_diagnostics_respect_a_full_pty_deadline(self):
+        master, slave = pty.openpty()
+        try:
+            os.set_blocking(slave, False)
+            with self.assertRaises(BlockingIOError):
+                while True:
+                    os.write(slave, b"x" * 4096)
+            os.set_blocking(slave, True)
+            with (patch.object(ssh_pipeline.sys, "stderr", Mock(fileno=Mock(return_value=slave))),
+                  self.assertRaisesRegex(ssh_pipeline.CleanupAbandoned, "Cleanup wait timed out")):
+                ssh_pipeline.pipeline_stderr(b"pending teardown", deadline=time.monotonic() + .05)
+            self.assertTrue(os.get_blocking(slave))
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_pty_cleanup_wait_does_not_extend_grace_after_diagnostics(self):
+        with (patch.object(ssh_pipeline.time, "monotonic", side_effect=[100, 100, 102]),
+              patch.object(ssh_pipeline, "receive", return_value=["diag", ""]),
+              patch.object(ssh_pipeline, "pipeline_stderr"),
+              self.assertRaisesRegex(ssh_pipeline.CleanupAbandoned, "Cleanup wait timed out")):
+            ssh_pipeline.receive_cleanup(Mock(), bytearray(), interrupt_timeout=2, interrupted=True)
+
+    def test_gate_relays_setup_only_interrupt_to_the_release_owner(self):
+        for render, before_connect in (
+            (Mock(side_effect=KeyboardInterrupt), False),
+            (Mock(return_value=([], ["failed"])), False),
+            (Mock(), True),
+        ):
+            with (self.subTest(render=render.side_effect, before_connect=before_connect),
+                  patch.object(sys, "argv", ["gate", "/socket", "0", '{"cleanup_timeout":120}', "cmd"]),
+                  patch.object(ssh_pipeline.sys, "stdin", Mock(isatty=Mock(return_value=True))),
+                  patch.object(ssh_pipeline.socket, "socket") as socket_factory,
+                  patch.object(ssh_pipeline, "pipeline_stderr"),
+                  patch.object(ssh_pipeline, "signal_owner") as relay,
+                  patch.object(ssh_pipeline, "receive",
+                               side_effect=([KeyboardInterrupt] if render.side_effect is None and not before_connect
+                                            else []) + [["status", 130]])):
+                if before_connect:
+                    socket_factory.return_value.__enter__.return_value.connect.side_effect = KeyboardInterrupt
+                self.assertEqual(ssh_pipeline.command_gate_main(render), 130)
+            relay.assert_called_once_with("/socket", signal.SIGINT)
+
+    def test_gate_connect_interrupt_stays_130_if_owner_already_gone(self):
+        with (patch.object(sys, "argv", ["gate", "/socket", "0", "{}", "cmd"]),
+              patch.object(ssh_pipeline.socket, "socket") as socket_factory,
+              patch.object(ssh_pipeline, "signal_owner", side_effect=FileNotFoundError),
+              patch.object(ssh_pipeline, "pipeline_stderr")):
+            socket_factory.return_value.__enter__.return_value.connect.side_effect = KeyboardInterrupt
+            self.assertEqual(ssh_pipeline.command_gate_main(None), 130)
+
+    def test_completed_exit_status_does_not_mark_abandoned_cleanup(self):
+        with (patch.object(sys, "argv", ["gate", "/socket", "0", "{}", "cmd"]),
+              patch.object(ssh_pipeline, "command_gate", return_value=254),
+              patch.object(ssh_pipeline, "notify_abandoned_cleanup") as notice):
+            self.assertEqual(ssh_pipeline.command_gate_main(None), 254)
+        notice.assert_not_called()
+
     def test_interrupted_gate_acknowledges_owner_without_starting_payload(self):
         owner_peer, command_peer = socket.socketpair()
         with owner_peer, command_peer, ThreadPoolExecutor(1) as pool:
