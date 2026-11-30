@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import inspect
 import io
@@ -56,6 +57,8 @@ async def run(argv, env=None, *args, **kwargs):
 
 accept = remote.SetupGate.accept
 async def tracked_accept(self):
+    if (root / "hold-accept").exists():
+        await remote.asyncio.Event().wait()
     await accept(self)
     (root / "control-attached").touch()
 
@@ -117,23 +120,62 @@ class ParallelSSH(unittest.TestCase):
                 self.assertFalse(gate.command_admitted)
                 child.close.assert_called_once()
 
-    def test_owner_records_peer_cancel_before_command_admission(self):
-        gate = Mock(command_admitted=False)
-        cancelled = Mock()
-        with patch.object(ssh_pipeline, "receive", return_value=["cancelled", None]):
-            self.assertEqual(ssh_pipeline.SetupGate.receive_status(gate, lambda: False, cancelled), 130)
-        cancelled.assert_called_once_with()
-        self.assertFalse(gate.command_admitted)
+    @unittest.skipUnless(sys.platform == "linux", "setup owner identity uses Linux pidfds")
+    def test_signal_owner_rejects_a_reused_pid(self):
+        pid = os.getpid()
+        start = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(signal, "pidfd_send_signal") as send):
+            path = Path(tmp) / "control.sock"
+            identity = path.with_name("owner")
+            identity.write_text(f"{pid} {int(start) + 1}")
+            with self.assertRaises(ProcessLookupError):
+                ssh_pipeline.signal_owner(path, signal.SIGINT)
+            send.assert_not_called()
+            identity.write_text(f"{pid} {start}")
+            ssh_pipeline.signal_owner(path, signal.SIGINT)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[1], signal.SIGINT)
 
     def test_gate_relays_interrupt_between_setup_and_payload(self):
         render = Mock(return_value=([], ["run", "/", {}, {}, {}]))
         with (patch.object(ssh_pipeline.socket, "socket") as socket_factory,
               patch.object(ssh_pipeline, "expand_profile_env", side_effect=KeyboardInterrupt),
               patch.object(ssh_pipeline, "pipeline_stderr"),
+              patch.object(ssh_pipeline, "signal_owner") as interrupt,
               patch.object(ssh_pipeline, "receive_cleanup", return_value=130)):
             peer = socket_factory.return_value.__enter__.return_value
             self.assertEqual(ssh_pipeline.command_gate("/unused", {}, False, ["true"], render, Mock()), 130)
-        peer.sendall.assert_called_once_with(ssh_pipeline.SETUP_CANCEL)
+        interrupt.assert_called_once_with("/unused", signal.SIGINT)
+        peer.sendall.assert_not_called()
+
+    def test_interrupted_gate_acknowledges_owner_without_starting_payload(self):
+        owner_peer, command_peer = socket.socketpair()
+        with owner_peer, command_peer, ThreadPoolExecutor(1) as pool:
+            command_peer.settimeout(6)
+            gate = ssh_pipeline.SetupGate.__new__(ssh_pipeline.SetupGate)
+            gate.peer, gate.command_admitted = owner_peer, False
+
+            def finish():
+                code = gate.receive_status(lambda: signal.SIGINT)
+                gate.send("end-diagnostics")
+                self.assertEqual(ssh_pipeline.receive(owner_peer, bytearray(), 2), ["drained"])
+                gate.send("status", code)
+
+            owner = pool.submit(finish)
+            self.assertEqual(ssh_pipeline.receive_cleanup(command_peer, bytearray(), cancelling=True), 130)
+            owner.result(timeout=2)
+            self.assertFalse(gate.command_admitted)
+
+    def test_diagnostics_wait_survives_a_crossed_cancel_acknowledgement(self):
+        owner_peer, command_peer = socket.socketpair()
+        with owner_peer, command_peer:
+            owner_peer.settimeout(2)
+            gate = ssh_pipeline.SetupGate.__new__(ssh_pipeline.SetupGate)
+            gate.peer = owner_peer
+            command_peer.sendall(packet("exit", 130) + packet("drained"))
+            gate.finish_diagnostics(signal.SIGINT)
+            self.assertEqual(ssh_pipeline.receive(command_peer, bytearray(), 2), ["end-diagnostics"])
 
     def test_gate_loss_after_pty_admission_does_not_confirm_cleanup(self):
         gate = Mock()
@@ -254,8 +296,11 @@ class ParallelSSH(unittest.TestCase):
     def test_command_disconnect_cancels_setup_and_releases_vm(self):
         self.run_pipeline(disconnect=True)
 
+    @unittest.skipUnless(sys.platform == "linux", "setup owner identity uses Linux pidfds")
     def test_sigint_during_setup_cancels_both_channels_with_status_130(self):
-        self.run_pipeline(cancel_client=True)
+        for hold_accept in (False, True):
+            with self.subTest(hold_accept=hold_accept):
+                self.run_pipeline(cancel_client=True, hold_accept=hold_accept)
 
     def test_failed_setup_skips_command_and_unassigns(self):
         self.run_pipeline(setup_fails=True)
@@ -280,11 +325,13 @@ class ParallelSSH(unittest.TestCase):
 
     def run_pipeline(self, *, disconnect=False, setup_fails=False, cancel_owner=False, cancel_client=False,
                      release_fails=False, native_env=False, slow_stderr=False, payload_status=255,
-                     preflight_fails=False, timings=False, pruned_mount=False):
+                     preflight_fails=False, timings=False, pruned_mount=False, hold_accept=False):
         with tempfile.TemporaryDirectory(prefix="ocp-", dir="/tmp") as directory:
             root = Path(directory)
             if release_fails:
                 (root / "fail-release").touch()
+            if hold_accept:
+                (root / "hold-accept").touch()
             with socket.socket(socket.AF_UNIX) as probe:
                 try:
                     probe.bind(str(root / "probe"))
@@ -352,6 +399,13 @@ class ParallelSSH(unittest.TestCase):
                     )
                 gate = embedded_gate(inspect.getsource(ssh_pipeline),
                                      tuple(inspect.getsource(fn) for fn in (format_duration, display_label, SetupTimeline, completed_steps, setup_summary_socket, progress)))
+                if cancel_client:
+                    gate = gate.replace("raise SystemExit(command_gate_main(progress))", """
+def tracked_progress(*args, **kwargs):
+    Path(sys.argv[1]).parents[1].joinpath("gate-observing").touch()
+    return progress(*args, **kwargs)
+raise SystemExit(command_gate_main(tracked_progress))
+""")
                 command = ["/bin/sh", "-c", 'test "$PYTHONHOME" = /nonexistent && cat; exit 255'] if native_env else [
                     sys.executable, "-c", spawn]
                 if cancel_owner:
@@ -389,7 +443,7 @@ class ParallelSSH(unittest.TestCase):
                     early_error = client.stderr.readline()
                     self.assertIn(b"[Setup failed] Independent setup (exit 7).", early_error)
                 if cancel_client:
-                    wait_file(root / "control-attached")
+                    wait_file(root / "gate-observing")
                     client.send_signal(signal.SIGINT)
                     self.assertEqual(client.communicate(timeout=10), (b"", b"[cancelled]\n"))
                     owner.wait(timeout=10)

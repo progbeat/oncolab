@@ -4,7 +4,6 @@ import fcntl
 import json
 import os
 import shutil
-import socket
 import stat
 import subprocess as sp
 import sys
@@ -18,8 +17,8 @@ if __package__:
     from .diagnostics import outcome, safe_subprocess_details
     from .env import expand_profile_env
     from .progress import progress
-    from .ssh_pipeline import (SETUP_CANCEL, SETUP_LISTENING, CommandStateUnknown, SetupGate,
-                               receive, stdin_packets, staging_directories)
+    from .ssh_pipeline import (SETUP_LISTENING, CommandStateUnknown, SetupGate,
+                               stdin_packets, staging_directories)
 
 
 _ONCOLAB_COLOR = False
@@ -897,16 +896,8 @@ async def pipeline_setup(run, lifecycle, plan, drive, gate):
             descriptor = gate.peer.fileno()
 
             def disconnected():
-                # Only a cancellation can arrive before setup hands off.
-                peek = gate.peer.recv(len(SETUP_CANCEL), socket.MSG_PEEK)
-                if peek and SETUP_CANCEL.startswith(peek) and peek != SETUP_CANCEL:
-                    return
                 loop.remove_reader(descriptor)
-                if peek == SETUP_CANCEL:
-                    gate.peer.recv(len(SETUP_CANCEL))
-                    lifecycle.interrupt(SIGINT, None)
-                else:
-                    lifecycle.interrupt(SIGTERM, None)
+                lifecycle.interrupt(SIGTERM, None)
 
             loop.add_reader(descriptor, disconnected)
 
@@ -1038,8 +1029,7 @@ def main():
                 if owner and not lifecycle.interrupted:
                     command_dispatched = True
                     gate.send("run", os.getcwd(), runtime_env, command_env, profile_command_env)
-                    status = gate.receive_status(lambda: lifecycle.interrupted,
-                                                 lambda: lifecycle.interrupt(SIGINT, None))
+                    status = gate.receive_status(lambda: lifecycle.interrupted)
                 elif not owner and not lifecycle.interrupted:
                     takeover()
                     try:
@@ -1081,11 +1071,14 @@ def main():
         setup_cancelled = lifecycle.interrupted == SIGINT and not command_may_run
         if setup_cancelled:
             status = 130
-        if gate is not None and gate.peer is not None and not command_dispatched:
+        if gate is not None and not command_dispatched:
             try:
-                if lifecycle.setup_output is not None:
-                    send_setup_output(gate, lifecycle)
-                gate.send("failed")
+                if setup_cancelled and gate.peer is None:
+                    gate.accept_pending()
+                if gate.peer is not None:
+                    if lifecycle.setup_output is not None:
+                        send_setup_output(gate, lifecycle)
+                    gate.send("failed")
             except (OSError, ValueError):
                 pass
         try:
@@ -1121,9 +1114,7 @@ def main():
                     gate.send("diag", base64.b64encode(data).decode())
                 # Teardown writes to the user's stderr. Respect its
                 # backpressure and do not release the VM while it is writing.
-                gate.send("end-diagnostics")
-                if receive(gate.peer, bytearray()) != ["drained"]:
-                    raise ValueError("Invalid teardown acknowledgement")
+                gate.finish_diagnostics(lifecycle.interrupted)
             elif owner_reports is not None:
                 shutil.copyfileobj(owner_reports, sys.stderr.buffer)
                 sys.stderr.buffer.flush()

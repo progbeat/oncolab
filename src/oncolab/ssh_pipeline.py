@@ -17,26 +17,24 @@ if __package__:
 
 
 SETUP_LISTENING = b"oncolab-setup-listening\n"
-SETUP_CANCEL = b'["cancelled",null]\n'
 CONTROL_LIMIT = 16 * 1024 * 1024
 
 
-# Use a pidfd and the published start time; a stale PID is not the setup owner.
-CANCEL_OWNER = r"""
-import os, signal, sys, time
-from pathlib import Path
-identity = Path(sys.argv[1]).with_name("owner")
-deadline = time.monotonic() + 2
-while not identity.exists() and time.monotonic() < deadline:
-    time.sleep(.05)
-pid, start = identity.read_text().split()
-pid = int(pid)
-fd = os.pidfd_open(pid)
-if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19] == start:
-    signal.pidfd_send_signal(fd, int(sys.argv[2]))
-else:
-    raise SystemExit(1)
-"""
+def signal_owner(path, signum):
+    # Pin the process while checking its identity from the private setup directory.
+    identity = Path(path).with_name("owner")
+    deadline = time.monotonic() + 2
+    while not identity.exists() and time.monotonic() < deadline:
+        time.sleep(.05)
+    pid, start = identity.read_text().split()
+    pid = int(pid)
+    fd = os.pidfd_open(pid)
+    try:
+        if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19] != start:
+            raise ProcessLookupError("Setup owner is no longer running")
+        signals.pidfd_send_signal(fd, signum)
+    finally:
+        os.close(fd)
 
 
 def packet(*fields):
@@ -66,7 +64,18 @@ class SetupGate:
 
     async def accept(self):
         loop = asyncio.get_running_loop()
-        self.peer, _ = await asyncio.wait_for(loop.sock_accept(self.listener), 20)
+        ready = asyncio.Event()
+        fd = self.listener.fileno()
+        loop.add_reader(fd, ready.set)
+        try:
+            await asyncio.wait_for(ready.wait(), 20)
+            self.accept_pending()
+        finally:
+            loop.remove_reader(fd)
+
+    def accept_pending(self):
+        # Keep the queued connection available if SIGINT interrupts the wait.
+        self.peer, _ = self.listener.accept()
         self.peer.setblocking(True)
         for item in self.pending:
             self.peer.sendall(item)
@@ -84,7 +93,17 @@ class SetupGate:
         if self.peer is not None:
             self.peer.close()
 
-    def receive_status(self, interrupted, on_cancel=lambda: None):
+    def finish_diagnostics(self, interrupted):
+        self.send("end-diagnostics")
+        buffer = bytearray()
+        ack = receive(self.peer, buffer)
+        if interrupted and ack == ["exit", 130]:
+            # A cancellation acknowledgement can cross the payload's own exit.
+            ack = receive(self.peer, buffer)
+        if ack != ["drained"]:
+            raise ValueError("Invalid teardown acknowledgement")
+
+    def receive_status(self, interrupted):
         buffer = bytearray()
         child = None
         exited = False
@@ -101,9 +120,6 @@ class SetupGate:
                 if data is None:
                     continue
                 kind, value = data
-                if kind == "cancelled":
-                    on_cancel()
-                    return 130
                 if kind == "started" and child is None:
                     pid, interactive = value
                     if type(interactive) is not bool:
@@ -258,7 +274,8 @@ def receive_cleanup(peer, buffer, *, cancelling=False):
         elif kind == "end-diagnostics":
             peer.sendall(packet("drained"))
         elif kind == "cancel" and not fields:
-            continue  # Cancellation and the payload's exit crossed in flight.
+            if cancelling:  # The gate was interrupted before it could send an exit status.
+                peer.sendall(packet("exit", 130))
         elif not cancelling:
             raise ValueError("Invalid cleanup result")
 
@@ -428,10 +445,10 @@ def command_gate(path, plan, color, command, render, takeover):
             elif kind != "failed":
                 raise ValueError("Invalid setup result")
         except KeyboardInterrupt:
+            signal_owner(path, signals.SIGINT)
             takeover()
             pipeline_stderr(b"[cancelled]\n")
             peer.setblocking(True)
-            peer.sendall(SETUP_CANCEL)
             return receive_cleanup(peer, buffer, cancelling=True)
         # Keep the channel alive until the setup owner has completed cleanup.
         return receive_cleanup(peer, buffer)

@@ -897,7 +897,9 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             if cancel_attempted:
                 return None
             cancel_attempted = True
-            command = shlex.join(["python3", "-I", "-c", ssh_pipeline.CANCEL_OWNER, control, str(dispatch.cancel_signal())])
+            script = ("import os, signal as signals, sys, time\nfrom pathlib import Path\n"
+                      + inspect.getsource(ssh_pipeline.signal_owner) + "\nsignal_owner(sys.argv[1], int(sys.argv[2]))")
+            command = shlex.join(["python3", "-I", "-c", script, control, str(dispatch.cancel_signal())])
             try:
                 sent = sp.run([*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no",
                                target, command], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
