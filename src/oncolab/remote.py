@@ -10,8 +10,10 @@ import sys
 import time
 from functools import partial
 from pathlib import Path
+from queue import SimpleQueue
 from signal import SIGHUP, SIGINT, SIGKILL, SIGTERM, signal
 from tempfile import TemporaryFile
+from threading import Thread
 
 if __package__:
     from .diagnostics import outcome, safe_subprocess_details
@@ -403,7 +405,8 @@ class SetupPreflightError(RuntimeError):
 
 
 class Lifecycle:
-    def __init__(self):
+    def __init__(self, stop_setup=None):
+        self.stop_setup = stop_setup
         self.setup = None
         self.command = None
         self.interrupted = 0
@@ -460,18 +463,25 @@ class Lifecycle:
     def interrupt(self, number, _):
         if number == SIGINT and self.setup_cleanup:
             self.interrupted = number
+            self.request_setup_stop()
             raise KeyboardInterrupt
         if not self.interrupted:
             self.interrupted = number
+            self.request_setup_stop()
             if self.setup is not None:
                 self.setup.get_loop().call_soon_threadsafe(self.setup.cancel)
             elif self.command is not None and number != SIGINT:
                 self.command.send_signal(number)
 
+    def request_setup_stop(self):
+        if self.interrupted == SIGINT and self.stop_setup is not None:
+            self.stop_setup()
+
     async def wait_for_setup(self, task):
         self.setup = task
         try:
             if self.interrupted:
+                self.request_setup_stop()
                 task.cancel()
             return await task
         finally:
@@ -981,7 +991,31 @@ def main():
     drive = None
     jobdir = Path(plan["jobdir"]) if "jobdir" in plan else None
     setup_env, command_env, profile_command_env = {}, {}, {}
-    lifecycle = Lifecycle()
+    stop_request, stop_result = SimpleQueue(), SimpleQueue()
+
+    def release_worker():
+        # One worker owns the only unassign request. Setup may be blocked
+        # writing diagnostics, so it cannot own the scheduling of this request.
+        stop_request.get()
+        queued = False
+        try:
+            unassign()
+            queued = True
+        except OSError:
+            pass
+        finally:
+            stop_result.put(queued)
+
+    Thread(target=release_worker, daemon=True).start()
+    # SimpleQueue.put is reentrant when the signal handler interrupts Python.
+    def command_may_have_started():
+        return gate.command_admitted if gate is not None else command_dispatched
+
+    def stop_during_setup():
+        if not command_may_have_started():
+            stop_request.put(None)
+
+    lifecycle = Lifecycle(stop_during_setup)
     status = 1
     previous = {n: signal(n, lifecycle.interrupt) for n in (SIGINT, SIGHUP, SIGTERM)}
     try:
@@ -1059,7 +1093,7 @@ def main():
                 if owner and not lifecycle.interrupted:
                     command_dispatched = True
                     gate.send("run", os.getcwd(), runtime_env, command_env, profile_command_env)
-                    status = gate.receive_status(lambda: lifecycle.interrupted)
+                    status = gate.receive_status(lambda: lifecycle.interrupted, on_cancel=lifecycle.request_setup_stop)
                 elif not owner and not lifecycle.interrupted:
                     takeover()
                     try:
@@ -1072,9 +1106,21 @@ def main():
                         environment = {name: value for name, value in
                                        (lifecycle.environment | expanded | command_env).items()
                                        if value is not None}
-                        if not lifecycle.interrupted:
-                            command_dispatched = True
-                            with sp.Popen(argv, env=environment) as cmd:
+                        # Mark possible dispatch before the final signal
+                        # check; an earlier signal can already have queued stop.
+                        command_dispatched = True
+                        if lifecycle.interrupted:
+                            command_dispatched = False
+                            lifecycle.request_setup_stop()
+                        else:
+                            try:
+                                cmd = sp.Popen(argv, env=environment)
+                            except OSError:
+                                # Popen's exec error proves there is no payload.
+                                command_dispatched = False
+                                lifecycle.request_setup_stop()
+                                raise
+                            with cmd:
                                 lifecycle.command = cmd
                                 code = cmd.wait()
                             status = code if code >= 0 else 128 - code
@@ -1097,9 +1143,10 @@ def main():
         status = status or 1
     finally:
         lifecycle.command = None
-        command_may_run = gate.command_admitted if gate is not None else command_dispatched
+        command_may_run = command_may_have_started()
         setup_cancelled = lifecycle.interrupted == SIGINT and not command_may_run
         if setup_cancelled:
+            lifecycle.request_setup_stop()
             status = 130
         if gate is not None and not command_dispatched:
             try:
@@ -1112,7 +1159,7 @@ def main():
             except (OSError, ValueError):
                 pass
         try:
-            lifecycle.setup_cleanup = gate is not None and not command_may_run
+            lifecycle.setup_cleanup = not command_may_run
             if lifecycle.setup_cleanup and lifecycle.interrupted == SIGINT:
                 setup_cancelled = True
                 status = 130
@@ -1135,11 +1182,9 @@ def main():
         report("Check VM state", f"{hint}.")
     def release_vm():
         if released:
-            try:
-                unassign()
-            except OSError:
-                return 125, False
-            return (status if status >= 0 else 128 - status), True
+            stop_request.put(None)
+            if stop_result.get():
+                return (status if status >= 0 else 128 - status), True
         return 125, False
 
     if gate is not None:

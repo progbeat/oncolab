@@ -350,20 +350,19 @@ def call_with_upload(argv, transfer, *, cancel=None, terminal_ready=None):
     if stopped is not None:
         options.update(stdin=sp.PIPE, bufsize=0)
     process = sp.Popen(argv if detached else foreground_ssh(argv), **options)
-    stopping = False
     input_relay = None
 
     def close_payload():
-        nonlocal stopping
-        if not stopping and process.poll() is None:
-            stopping = True
-            process.terminate()
+        if process.poll() is None:
             try:
+                process.terminate()
                 process.wait(timeout=2)
-            except sp.TimeoutExpired:
+            except (sp.TimeoutExpired, KeyboardInterrupt) as exc:
                 # A foreground mux client can still ignore TERM before admission.
                 process.kill()
                 process.wait()
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
 
     try:
         if stopped is not None:

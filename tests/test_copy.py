@@ -48,14 +48,16 @@ class Copy(unittest.TestCase):
     def test_ssh_that_ignores_term_does_not_hold_cancellation(self):
         from oncolab import cli
 
-        process = Mock()
-        process.poll.return_value = None
-        process.wait.side_effect = [KeyboardInterrupt, subprocess.TimeoutExpired("ssh", 2), -9]
-        with (patch.object(cli.sp, "Popen", return_value=process),
-              self.assertRaises(KeyboardInterrupt)):
-            cli.call_with_upload(["ssh", "-t"], None, cancel=lambda close: close())
-        self.assertEqual(process.wait.call_args_list[1].kwargs, {"timeout": 2})
-        process.kill.assert_called_once_with()
+        for wait_interruption in (subprocess.TimeoutExpired("ssh", 2), KeyboardInterrupt()):
+            with self.subTest(interruption=type(wait_interruption)):
+                process = Mock()
+                process.poll.return_value = None
+                process.wait.side_effect = [KeyboardInterrupt, wait_interruption, -9]
+                process.kill.side_effect = lambda: setattr(process.poll, "return_value", -9)
+                with (patch.object(cli.sp, "Popen", return_value=process), self.assertRaises(KeyboardInterrupt)):
+                    cli.call_with_upload(["ssh", "-t"], None, cancel=lambda close: close())
+                self.assertEqual(process.wait.call_args_list[1].kwargs, {"timeout": 2})
+                process.kill.assert_called_once_with()
 
     def test_detached_ssh_does_not_inherit_terminal_stdin_when_stdout_is_piped(self):
         from oncolab import cli

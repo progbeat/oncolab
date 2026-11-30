@@ -36,7 +36,13 @@ class FakeDrive(remote.DriveMounts):
         (root / "mount-started").touch()
 
     async def attach(self, mount):
-        pass
+        if (root / "block-mount").exists():
+            (root / "mount-pending").touch()
+            try:
+                await remote.asyncio.Event().wait()
+            finally:
+                while not (root / "allow-mount-finish").exists():
+                    await remote.asyncio.sleep(.02)
 
     def close(self, *args, **kwargs):
         (root / "owner-cleaned").touch()
@@ -68,8 +74,16 @@ remote.command_result = run
 def unassign():
     if (root / "fail-release").exists():
         raise OSError("unassign unavailable")
-    (root / "unassigned").touch()
+    with (root / "unassigned").open("ab") as requests:
+        requests.write(b"stop\\n")
 
+send_setup_diag = remote.send_setup_diag
+def diagnosed(gate, data):
+    if (root / "block-diagnostics").exists():
+        (root / "sending-diagnostics").touch()
+        send_setup_diag(gate, b"x" * (2 * 1024 * 1024))
+    send_setup_diag(gate, data)
+remote.send_setup_diag = diagnosed
 remote.unassign = unassign
 raise SystemExit(remote.main())
 '''
@@ -101,7 +115,7 @@ class ParallelSSH(unittest.TestCase):
     def test_owner_sends_only_one_cancel_when_start_is_in_flight(self):
         for interrupt_on_receive in (False, True):
             gate = Mock(command_admitted=False)
-            child = Mock()
+            child, stop = Mock(), Mock()
             interrupted = not interrupt_on_receive
 
             def received(*args):
@@ -114,8 +128,10 @@ class ParallelSSH(unittest.TestCase):
             with (self.subTest(interrupt_on_receive=interrupt_on_receive),
                   patch.object(ssh_pipeline, "receive", side_effect=received) as receive,
                   patch.object(ssh_pipeline, "CommandHandle", return_value=child)):
-                self.assertEqual(ssh_pipeline.SetupGate.receive_status(gate, lambda: signal.SIGINT if interrupted else 0),
+                self.assertEqual(ssh_pipeline.SetupGate.receive_status(gate, lambda: signal.SIGINT if interrupted else 0,
+                                                                       on_cancel=stop),
                                  130)
+                stop.assert_called_once_with()
                 gate.send.assert_called_once_with("cancel")
                 self.assertFalse(gate.command_admitted)
                 child.close.assert_called_once()
@@ -313,6 +329,38 @@ class ParallelSSH(unittest.TestCase):
                 self.assertEqual(ssh_pipeline.command_gate_main(render), 130)
             relay.assert_called_once_with("/socket", signal.SIGINT)
 
+    def test_launch_env_error_keeps_setup_only_cancel_semantics(self):
+        render = Mock(return_value=([], ["run", "/", {}, {}, {"VALUE": "${ONCOLAB_TEST_UNSET}"}]))
+        events = iter((signal.SIGINT, 130))
+
+        def read(*_):
+            status = next(events)
+            if status == signal.SIGINT:
+                signal.raise_signal(status)
+                return ["status", 1]
+            return ["status", status]
+
+        with (patch.object(ssh_pipeline.sys, "stdin", Mock(isatty=Mock(return_value=True))),
+              patch.dict(os.environ, clear=True), patch.object(ssh_pipeline.socket, "socket") as factory,
+              patch.object(ssh_pipeline, "pipeline_stderr"), patch.object(ssh_pipeline, "signal_owner") as relay,
+              patch.object(ssh_pipeline, "receive", side_effect=read)):
+            self.assertEqual(ssh_pipeline.command_gate("/unused", {"cleanup_timeout": 120}, False,
+                                                       ["true"], render, Mock()), 130)
+        factory.return_value.__enter__.return_value.sendall.assert_called_once_with(packet("exit", 1))
+        relay.assert_called_once_with("/unused", signal.SIGINT)
+
+    def test_gate_interrupt_before_admission_does_not_wait_for_stopped_vm(self):
+        render = Mock(return_value=([], ["run", "/", {}, {}, {}]))
+        with (patch.object(ssh_pipeline.socket, "socket"),
+              patch.object(ssh_pipeline, "pipeline_stderr"),
+              patch.object(ssh_pipeline, "gated_command", side_effect=KeyboardInterrupt),
+              patch.object(ssh_pipeline, "signal_owner") as relay,
+              patch.object(ssh_pipeline, "receive_cleanup", side_effect=ConnectionError("VM stopped")) as wait):
+            self.assertEqual(ssh_pipeline.command_gate("/unused", {"cleanup_timeout": 120}, False,
+                                                       ["true"], render, Mock()), 130)
+        relay.assert_called_once_with("/unused", signal.SIGINT)
+        wait.assert_not_called()
+
     def test_gate_connect_interrupt_stays_130_if_owner_already_gone(self):
         with (patch.object(sys, "argv", ["gate", "/socket", "0", "{}", "cmd"]),
               patch.object(ssh_pipeline.socket, "socket") as socket_factory,
@@ -507,6 +555,12 @@ except KeyboardInterrupt:
     def test_failed_setup_skips_command_and_unassigns(self):
         self.run_pipeline(setup_fails=True)
 
+    def test_setup_interrupt_requests_stop_before_pending_mount_finishes(self):
+        self.run_pipeline(cancel_mount=True)
+
+    def test_setup_interrupt_requests_stop_with_backpressured_diagnostics(self):
+        self.run_pipeline(setup_fails=True, cancel_diagnostics=True)
+
     def test_sigterm_to_setup_owner_stops_running_piped_command(self):
         self.run_pipeline(cancel_owner=True)
 
@@ -527,11 +581,16 @@ except KeyboardInterrupt:
 
     def run_pipeline(self, *, disconnect=False, setup_fails=False, cancel_owner=False, cancel_client=False,
                      release_fails=False, native_env=False, slow_stderr=False, payload_status=255,
-                     preflight_fails=False, timings=False, pruned_mount=False, hold_accept=False, relay_terminal=False):
+                     preflight_fails=False, timings=False, pruned_mount=False, hold_accept=False, relay_terminal=False,
+                     cancel_mount=False, cancel_diagnostics=False):
         with tempfile.TemporaryDirectory(prefix="ocp-", dir="/tmp") as directory:
             root = Path(directory)
             if release_fails:
                 (root / "fail-release").touch()
+            if cancel_mount:
+                (root / "block-mount").touch()
+            if cancel_diagnostics:
+                (root / "block-diagnostics").touch()
             if hold_accept:
                 (root / "hold-accept").touch()
             with socket.socket(socket.AF_UNIX) as probe:
@@ -642,6 +701,19 @@ raise SystemExit(command_gate_main(tracked_progress))
                 self.assertFalse((root / "mount-started").exists())
                 self.assertIsNone(client.poll())
                 early_error = b""
+                if cancel_diagnostics:
+                    wait_file(root / "sending-diagnostics")
+                    self.assertTrue(select.select([client.stderr], [], [], 3)[0])
+                    # Keep stderr backpressured while asserting that the stop
+                    # worker is independent of the blocked setup owner.
+                    owner.send_signal(signal.SIGINT)
+                    release = root / "unassigned"
+                    wait_file(release)
+                    deadline = time.monotonic() + 1
+                    while not release.stat().st_size and time.monotonic() < deadline:
+                        time.sleep(.02)
+                    self.assertEqual(release.read_bytes(), b"stop\n")
+                    return
                 if setup_fails:
                     # In a pipe, don't hold an already failed task's error
                     # until independent work (here the Drive config) finishes.
@@ -672,6 +744,22 @@ raise SystemExit(command_gate_main(tracked_progress))
                     wait_file(root / "independent-finished")
                 owner.stdin.write(b'"cHJpdmF0ZSBjb25maWd1cmF0aW9u"\n')
                 owner.stdin.flush()
+                if cancel_mount:
+                    wait_file(root / "mount-pending")
+                    owner.send_signal(signal.SIGINT)
+                    try:
+                        deadline = time.monotonic() + 2
+                        while not (root / "unassigned").exists() and time.monotonic() < deadline:
+                            time.sleep(.02)
+                        self.assertTrue((root / "unassigned").exists(), "VM stop waited for mount cancellation")
+                    finally:
+                        (root / "allow-mount-finish").touch()
+                    self.assertEqual(client.communicate(timeout=8), (b"", b""))
+                    owner.wait(timeout=8)
+                    self.assertEqual((owner.returncode, client.returncode), (130, 130))
+                    self.assertEqual((root / "unassigned").read_bytes(), b"stop\n")
+                    self.assertFalse((root / "owner-cleaned").exists())
+                    return
                 if cancel_owner:
                     wait_file(root / "command-active")
                     owner.terminate()

@@ -107,7 +107,7 @@ class SetupGate:
         if ack != ["drained"]:
             raise ValueError("Invalid teardown acknowledgement")
 
-    def receive_status(self, interrupted):
+    def receive_status(self, interrupted, *, on_cancel=None):
         buffer = bytearray()
         child = None
         exited = False
@@ -116,6 +116,8 @@ class SetupGate:
         try:
             while True:
                 if interrupted() and cancel_at is None:
+                    if on_cancel is not None:
+                        on_cancel()
                     cancel_at = time.monotonic()
                     self.send("cancel")
                 if cancel_at is not None and time.monotonic() - cancel_at >= 4:
@@ -129,10 +131,15 @@ class SetupGate:
                     if type(interactive) is not bool:
                         raise ValueError("Invalid command terminal state")
                     child = CommandHandle(pid)
-                    if cancel_at is None and not interrupted():
+                    if cancel_at is None:
+                        # Only "go" can start the command. Close the early
+                        # stop window before the last interrupt check.
                         self.command_admitted = True
-                        interactive_admitted = interactive
-                        self.send("go")
+                        if interrupted():
+                            self.command_admitted = False
+                        else:
+                            interactive_admitted = interactive
+                            self.send("go")
                 elif kind == "exit" and type(value) is int and 0 <= value <= 255:
                     exited = True
                     return (128 + interrupted()) if interrupted() else value
@@ -436,7 +443,7 @@ def foreground_group(fd, group, attrs=None):
         signals.signal(signals.SIGTTOU, handler)
 
 
-def gated_command(peer, buffer, workdir, environment, command, *, color=False, on_finished=None):
+def gated_command(peer, buffer, workdir, environment, command, *, color=False, on_admitted=None, on_finished=None):
     read_fd, write_fd = os.pipe()
     child = None
     terminal = None
@@ -455,6 +462,8 @@ def gated_command(peer, buffer, workdir, environment, command, *, color=False, o
             return 130
         if reply != ["go"]:
             raise ValueError("SSH setup owner did not admit the command")
+        if on_admitted is not None:
+            on_admitted()
         if sys.stdin.isatty():
             terminal = sys.stdin.fileno()
             try:
@@ -508,10 +517,15 @@ def command_gate(path, plan, color, command, render, takeover):
         connected = False
         status = None
         waiting_for_cleanup = False
+        setup_only = True
         buffer = bytearray()
         interrupt_timeout = plan.get("cleanup_timeout") if sys.stdin.isatty() else None
         cleanup_notice = plan.get("cleanup_notice")
         interrupts = CleanupInterrupts(interrupt_timeout)
+        def admitted():
+            nonlocal setup_only
+            setup_only = False
+
         try:
             deadline = time.monotonic() + 20
             while True:
@@ -546,12 +560,13 @@ def command_gate(path, plan, color, command, render, takeover):
                     takeover()
                     pipeline_stderr(f"[Command could not start] {exc}\n".encode())
                     peer.sendall(packet("exit", 1))
+                    return receive_cleanup(peer, buffer)
                 else:
                     environment = {k: v for k, v in (references | runtime_env | env | expanded).items()
                                    if v is not None}
                     try:
                         status = gated_command(peer, buffer, workdir, environment, command, color=color and live,
-                                               on_finished=interrupts.start)
+                                               on_admitted=admitted, on_finished=interrupts.start)
                     except CommandStateUnknown:
                         peer.sendall(packet("unconfirmed", None))
                     else:
@@ -578,8 +593,10 @@ def command_gate(path, plan, color, command, render, takeover):
                         raise
                 takeover()
                 cancellation_notice("[cancelled]")
-                if not connected:
-                    return 130  # The signalled owner is responsible for release.
+                if setup_only:
+                    # The signalled owner is responsible for release and may
+                    # stop the VM before it can return a second status.
+                    return 130
                 peer.setblocking(True)
                 return receive_cleanup(peer, buffer, cancelling=True,
                                        cleanup_notice=cleanup_notice, interrupts=interrupts)

@@ -162,27 +162,32 @@ class Protocol(unittest.TestCase):
 
     @patch.dict(sys.modules, TRANSPORT_MODULES)
     def test_ambiguous_create_response_polls_same_id_without_reposting(self):
-        for status, body, retry_after in (
-            (500, "", "9"),
-            (200, "{", "60"),
-            (200, "{}", "4"),
-            (200, '{"endpoint":"not/a/vm"}', ""),
+        for response, delay in (
+            (ReadTimeout(), 1),
+            (SimpleNamespace(status_code=500, text="", headers={"Retry-After": "9"}), 9),
+            (SimpleNamespace(status_code=200, text="{", headers={"Retry-After": "60"}), 60),
+            (SimpleNamespace(status_code=200, text="{}", headers={"Retry-After": "4"}), 4),
+            (SimpleNamespace(status_code=200, text='{"endpoint":"not/a/vm"}', headers={}), 1),
         ):
-            with self.subTest(status=status, body=body):
+            with self.subTest(response=response):
                 session = Mock()
                 token = SimpleNamespace(status_code=200, text='{"token":"assignment"}')
                 pending = SimpleNamespace(status_code=200, text='{"token":"another token"}')
                 assigned = SimpleNamespace(status_code=200, text='{"endpoint":"own-vm"}')
-                response = SimpleNamespace(status_code=status, text=body, headers={"Retry-After": retry_after})
                 session.request.side_effect = [token, response, pending, assigned]
-                backend = worker.Allocation(session, "NONE", "DEFAULT", False)
-                with patch.object(worker, "emit"), patch.object(worker, "sleep") as sleep:
+                backend = worker.Allocation(session, "A100", "GPU", True)
+                with patch.object(worker, "emit") as emit, patch.object(worker, "sleep") as sleep:
                     self.assertEqual(backend.run(3), {"endpoint": "own-vm"})
                 calls = session.request.call_args_list
                 self.assertEqual([c.args for c in calls],
                                  [(method, worker.API + "/assign") for method in ("GET", "POST", "GET", "GET")])
                 self.assertEqual({c.kwargs["params"]["nbh"] for c in calls}, {backend.params["nbh"]})
-                self.assertEqual([c.args[0] for c in sleep.call_args_list], [int(retry_after or 1), 2])
+                self.assertTrue(all(c.kwargs["params"]["shape"] == "hm" for c in calls))
+                self.assertEqual([c.args[0] for c in sleep.call_args_list], [delay, 2])
+                if isinstance(response, ReadTimeout):
+                    details = [c.kwargs["detail"] for c in emit.call_args_list
+                               if c.kwargs["label"] == "Waiting to retry…"]
+                    self.assertEqual(details, ["time out", "checking the previous allocation"])
 
     @patch.dict(sys.modules, TRANSPORT_MODULES)
     def test_assign_lookup_500_is_retryable_before_and_after_post(self):
@@ -333,19 +338,6 @@ class Protocol(unittest.TestCase):
                 self.assertEqual(clock, 100 + delay if can_retry else 100)
                 self.assertEqual([c.args for c in session.request.call_args_list],
                                  [("GET", worker.API + "/assignments")] * (2 if can_retry else 1))
-
-    def test_uncertain_post_polls_same_id_without_replaying_the_post(self):
-        backend = worker.Allocation(None, "A100", "GPU", True)
-        with (patch.object(backend, "request", side_effect=[
-            {"token": "assignment"}, worker.Failure("timeout", retry=True, uncertain=True),
-            {"token": "not visible yet"}, {"endpoint": "existing"},
-        ]) as request, patch.object(worker, "emit") as emit, patch.object(worker, "sleep")):
-            self.assertEqual(backend.run(4), {"endpoint": "existing"})
-        self.assertEqual([c.args[0] for c in request.call_args_list], ["GET", "POST", "GET", "GET"])
-        self.assertEqual(len({c.kwargs["params"]["nbh"] for c in request.call_args_list}), 1)
-        self.assertEqual(backend.params["shape"], "hm")
-        reasons = [c.kwargs["detail"] for c in emit.call_args_list if c.kwargs["label"] == "Waiting to retry…"]
-        self.assertEqual(reasons, ["timeout", "checking the previous allocation"])
 
     def test_creating_and_waiting_show_the_same_requested_target_and_attempt(self):
         for accelerator, variant, high_mem, target in (

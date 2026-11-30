@@ -301,25 +301,69 @@ class Teardown(unittest.TestCase):
                 teardown.assert_not_called()
                 release.assert_called_once_with()
 
+    def test_serial_teardown_is_interruptible_before_any_command_starts(self):
+        plan = {"mounts": {}, "entrypoint": []}
+
+        def interrupted_teardown(*_):
+            signal.raise_signal(signal.SIGINT)
+            self.fail("serial teardown continued after Ctrl+C")
+
+        for failed_exec in (False, True):
+            with (self.subTest(failed_exec=failed_exec),
+                  patch("sys.argv", ["remote.py", "/unused", "0", json.dumps(plan), "true"]),
+                  patch.dict(os.environ), patch.object(remote, "enter_workdir"),
+                  patch.object(remote, "progress", return_value=int(not failed_exec)),
+                  patch.object(remote.sp, "Popen", side_effect=FileNotFoundError(2, "not found")) as spawn,
+                  patch.object(remote, "unassign") as release,
+                  patch.object(remote.Lifecycle, "cleanup", side_effect=interrupted_teardown)):
+                self.assertEqual(remote.main(), 130)
+                self.assertEqual(spawn.call_count, int(failed_exec))
+                release.assert_called_once_with()
+
     def test_setup_failure_teardown_interrupt_keeps_one_release_owner(self):
-        for during_diagnostics in (False, True):
-            with self.subTest(during_diagnostics=during_diagnostics), tempfile.TemporaryDirectory() as tmp:
+        for phase in ("setup output", "command offer", "teardown", "diagnostics"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
                 plan = {"mounts": {}, "entrypoint": [], "pipeline_role": "setup",
                         "pipeline_dirs": {}, "pipeline_control": str(Path(tmp) / "gate" / "control.sock")}
                 with (patch("sys.argv", ["remote.py", "/unused", "0", json.dumps(plan), "true"]),
                       patch("sys.stdout", Mock(isatty=Mock(return_value=False))),
                       patch.dict(os.environ), patch.object(remote, "enter_workdir"),
-                      patch.object(remote, "progress", return_value=(1, {}, {}, {})),
+                      patch.object(remote, "progress", return_value=(int(phase != "command offer"), {}, {}, {})),
                       patch.object(remote, "SetupGate") as gate,
-                      patch.object(remote, "send_setup_output"),
+                      patch.object(remote, "send_setup_output") as output,
                       patch.object(remote, "unassign") as release,
                       patch.object(remote.Lifecycle, "cleanup", return_value=False) as cleanup):
                     gate.return_value.command_admitted = False
-                    target = gate.return_value.finish_diagnostics if during_diagnostics else cleanup
-                    target.side_effect = lambda *_: signal.raise_signal(signal.SIGINT)
+                    stop = Event()
+                    stop_before_output = []
+                    release.side_effect = stop.set
+                    def interrupt(*_):
+                        signal.raise_signal(signal.SIGINT)
+
+                    if phase == "setup output":
+                        def send_output(*_):
+                            interrupt()
+                            stop_before_output.append(stop.wait(1))
+                        output.side_effect = send_output
+                    elif phase == "command offer":
+                        def send(kind, *_):
+                            if kind == "run":
+                                interrupt()
+                                stop_before_output.append(stop.wait(1))
+                        gate.return_value.send.side_effect = send
+                        gate.return_value.receive_status.side_effect = lambda interrupted, **_: 128 + interrupted()
+                    elif phase == "teardown":
+                        cleanup.side_effect = interrupt
+                        # Do not wait for the peer's acknowledgement to stop.
+                        gate.return_value.finish_diagnostics.side_effect = lambda *_: self.assertTrue(stop.wait(1))
+                    else:
+                        gate.return_value.finish_diagnostics.side_effect = interrupt
                     self.assertEqual(remote.main(), 130)
-                    gate.return_value.send.assert_any_call("failed")
+                    if phase != "command offer":
+                        gate.return_value.send.assert_any_call("failed")
                     release.assert_called_once_with()
+                    if phase in ("setup output", "command offer"):
+                        self.assertTrue(stop_before_output[0])
 
     def test_early_workdir_failure_scrubs_claimed_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1068,7 +1112,8 @@ target = "/mnt/work"
             client.wait.side_effect = ([KeyboardInterrupt, payload_status]
                                        if interrupted and stage == "command" else [payload_status])
             if cancel_status == "interrupt closing payload":
-                client.wait.side_effect = [KeyboardInterrupt, KeyboardInterrupt]
+                client.wait.side_effect = [KeyboardInterrupt, KeyboardInterrupt, -signal.SIGKILL]
+                client.kill.side_effect = lambda: order.append("payload killed")
             refusal = b"mux_client_request_session: session request failed: Session open refused by peer"
             with (self.subTest(stage=stage, writable=writable, interrupted=interrupted,
                                cancel_status=cancel_status, late_mount=late_mount),
@@ -1103,6 +1148,9 @@ target = "/mnt/work"
                             if interrupted else ["flushed", "close"])
                 if cancel_status:
                     expected.insert(1, "payload closed")
+                if cancel_status == "interrupt closing payload":
+                    expected.insert(2, "payload killed")
+                    client.kill.assert_called_once()
                 if isinstance(cancel_status, str):
                     expected.remove("flushed")
                     self.assertEqual(waits, [5])
