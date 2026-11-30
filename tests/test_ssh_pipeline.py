@@ -20,7 +20,7 @@ from oncolab import ssh_pipeline
 from oncolab.cli import call_command_ssh, embedded_gate
 from oncolab.duration import format_duration
 from oncolab.progress import SetupTimeline, completed_steps, display_label, progress, setup_summary_socket
-from oncolab.ssh_pipeline import COMMAND_GATE_READY, SETUP_LISTENING, packet
+from oncolab.ssh_pipeline import COMMAND_GATE_READY, SETUP_LISTENING, cancelled_setup_frame, packet
 
 
 DRIVE_FIXTURE = '''
@@ -41,6 +41,7 @@ class FakeDrive(remote.DriveMounts):
             try:
                 await remote.asyncio.Event().wait()
             finally:
+                (root / "mount-cancelling").touch()
                 while not (root / "allow-mount-finish").exists():
                     await remote.asyncio.sleep(.02)
 
@@ -355,11 +356,14 @@ class ParallelSSH(unittest.TestCase):
               patch.object(ssh_pipeline, "pipeline_stderr"),
               patch.object(ssh_pipeline, "gated_command", side_effect=KeyboardInterrupt),
               patch.object(ssh_pipeline, "signal_owner") as relay,
+              patch.object(ssh_pipeline, "announce_gate_cleanup") as notice,
               patch.object(ssh_pipeline, "receive_cleanup", side_effect=ConnectionError("VM stopped")) as wait):
-            self.assertEqual(ssh_pipeline.command_gate("/unused", {"cleanup_timeout": 120}, False,
+            self.assertEqual(ssh_pipeline.command_gate("/unused", {"cleanup_timeout": 120, "cleanup_notice": (42, "token")}, False,
                                                        ["true"], render, Mock()), 130)
         relay.assert_called_once_with("/unused", signal.SIGINT)
         wait.assert_not_called()
+        # The gate can still be behind the owner's admission state.
+        notice.assert_not_called()
 
     def test_gate_connect_interrupt_stays_130_if_owner_already_gone(self):
         with (patch.object(sys, "argv", ["gate", "/socket", "0", "{}", "cmd"]),
@@ -556,7 +560,9 @@ except KeyboardInterrupt:
         self.run_pipeline(setup_fails=True)
 
     def test_setup_interrupt_requests_stop_before_pending_mount_finishes(self):
-        self.run_pipeline(cancel_mount=True)
+        for disconnect_during_mount in (False, True):
+            with self.subTest(disconnect=disconnect_during_mount):
+                self.run_pipeline(cancel_mount=True, disconnect_during_mount=disconnect_during_mount)
 
     def test_setup_interrupt_requests_stop_with_backpressured_diagnostics(self):
         self.run_pipeline(setup_fails=True, cancel_diagnostics=True)
@@ -579,10 +585,13 @@ except KeyboardInterrupt:
     def test_workdir_error_does_not_publish_the_setup_gate(self):
         self.run_pipeline(preflight_fails=True)
 
+    def test_owner_releases_if_transport_drops_after_listener_before_staging(self):
+        self.run_pipeline(reject_staging=True)
+
     def run_pipeline(self, *, disconnect=False, setup_fails=False, cancel_owner=False, cancel_client=False,
                      release_fails=False, native_env=False, slow_stderr=False, payload_status=255,
                      preflight_fails=False, timings=False, pruned_mount=False, hold_accept=False, relay_terminal=False,
-                     cancel_mount=False, cancel_diagnostics=False):
+                     cancel_mount=False, cancel_diagnostics=False, disconnect_during_mount=False, reject_staging=False):
         with tempfile.TemporaryDirectory(prefix="ocp-", dir="/tmp") as directory:
             root = Path(directory)
             if release_fails:
@@ -608,7 +617,7 @@ except KeyboardInterrupt:
             config = {
                 "pipeline_role": "setup", "pipeline_control": control, "debug": True,
                 "pipeline_dirs": {drive: {}}, "entrypoint": [], "workdir": directory,
-                "pipeline_relay_terminal": relay_terminal,
+                "pipeline_relay_terminal": relay_terminal, "pipeline_release_nonce": "fixture",
                 "mounts": {"mounts.work": {"target": "/mock/drive"}},
                 "setup": {"independent": {"description": "Independent setup", "needs": [],
                                            "argv": [sys.executable, "-c", mark]}},
@@ -638,10 +647,15 @@ except KeyboardInterrupt:
                     out, err = owner.communicate(timeout=5)
                     self.assertNotIn(SETUP_LISTENING, out)
                     self.assertIn(b"[Remote preparation failed]", err)
-                    self.assertTrue((root / "unassigned").exists())
+                    self.assertFalse((root / "unassigned").exists())
                     return
                 self.assertTrue(select.select([owner.stdout], [], [], 10)[0])
                 self.assertEqual(owner.stdout.readline(), SETUP_LISTENING)
+                if reject_staging:
+                    out, err = owner.communicate(b"", timeout=5)
+                    self.assertTrue((root / "unassigned").exists())
+                    self.assertFalse((root / "independent").exists())
+                    return
                 spawn = (
                     'import os, pathlib, sys; '
                     'assert pathlib.Path("mount-started").exists(); '
@@ -746,6 +760,13 @@ raise SystemExit(command_gate_main(tracked_progress))
                 owner.stdin.flush()
                 if cancel_mount:
                     wait_file(root / "mount-pending")
+                    if disconnect_during_mount:
+                        # Model a refused signal exec, followed by payload
+                        # closure and another native signal on the freed slot.
+                        wait_file(root / "control-attached")
+                        client.kill()
+                        wait_file(root / "mount-cancelling")
+                        self.assertFalse((root / "unassigned").exists())
                     owner.send_signal(signal.SIGINT)
                     try:
                         deadline = time.monotonic() + 2
@@ -754,11 +775,14 @@ raise SystemExit(command_gate_main(tracked_progress))
                         self.assertTrue((root / "unassigned").exists(), "VM stop waited for mount cancellation")
                     finally:
                         (root / "allow-mount-finish").touch()
-                    self.assertEqual(client.communicate(timeout=8), (b"", b""))
+                    out, err = client.communicate(timeout=8)
                     owner.wait(timeout=8)
-                    self.assertEqual((owner.returncode, client.returncode), (130, 130))
+                    self.assertIn(cancelled_setup_frame("fixture"), owner.stdout.read().splitlines())
                     self.assertEqual((root / "unassigned").read_bytes(), b"stop\n")
-                    self.assertFalse((root / "owner-cleaned").exists())
+                    if not disconnect_during_mount:
+                        self.assertEqual((out, err), (b"", b""))
+                        self.assertEqual((owner.returncode, client.returncode), (130, 130))
+                        self.assertFalse((root / "owner-cleaned").exists())
                     return
                 if cancel_owner:
                     wait_file(root / "command-active")

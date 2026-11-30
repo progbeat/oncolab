@@ -339,6 +339,19 @@ class Protocol(unittest.TestCase):
                 self.assertEqual([c.args for c in session.request.call_args_list],
                                  [("GET", worker.API + "/assignments")] * (2 if can_retry else 1))
 
+    def test_release_probe_distinguishes_assigned_from_unverified(self):
+        for response, expected in (
+            ({"assignments": [{"endpoint": "own-vm"}]}, False),
+            (worker.Failure("unavailable", retry=True), None),
+        ):
+            with self.subTest(response=response):
+                backend = worker.Allocation(None, "NONE", "DEFAULT", False)
+                replies = [response]
+                with (patch.object(backend, "request", side_effect=replies),
+                      patch.object(worker, "monotonic", side_effect=(0, 0, .6, 1)),
+                      patch.object(worker, "sleep")):
+                    self.assertIs(backend.wait_for_release("own-vm", 1, distinguish_active=True), expected)
+
     def test_creating_and_waiting_show_the_same_requested_target_and_attempt(self):
         for accelerator, variant, high_mem, target in (
             ("NONE", "DEFAULT", False, "CPU"),

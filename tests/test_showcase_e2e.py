@@ -45,12 +45,9 @@ if command[:4] == ["uv", "run", "--no-project", "python3"]:
     command = command[3:]
 assert command[0] == "python3"
 if command[-1].startswith("stdin:"):
-    import subprocess
-    size = int(command[-1].removeprefix("stdin:"))
-    plan = sys.stdin.buffer.read(size).replace(b"/dev/shm/oncolab-", os.fsencode(ram))
-    command[-1] = f"stdin:{len(plan)}"
-    raise SystemExit(subprocess.run([sys.executable, *command[1:]],
-                                    input=plan + sys.stdin.buffer.read()).returncode)
+    # Keep stdin streaming so the launcher can wait for the listening marker.
+    command[2] = command[2].replace("plan = json.loads(raw_plan)",
+        f'plan = json.loads(raw_plan.replace(b"/dev/shm/oncolab-", {os.fsencode(ram)!r}))')
 if "command_gate_main(progress)" in command[2]:
     os.environ["TEST_COMMAND_VALUE"] = "ssh-only"
 os.execv(sys.executable, [sys.executable, *command[1:]])

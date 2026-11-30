@@ -295,13 +295,15 @@ class Allocation:
                     delay -= 3600
                 sleep(delay)
 
-    def wait_for_release(self, endpoint, seconds):
+    def wait_for_release(self, endpoint, seconds, *, distinguish_active=False):
+        observed = None
         deadline = monotonic() + seconds
         while (remaining := deadline - monotonic()) > 0:
             delay = .5
             try:
                 data = self.request("GET", "/assignments", timeout=min(2, remaining))
             except Failure as exc:
+                observed = None
                 if not exc.retry:
                     raise
                 delay = max(delay, exc.delay)
@@ -314,10 +316,11 @@ class Allocation:
                     raise Failure("Google Colab returned an invalid assignment list")
                 if all(item["endpoint"] != endpoint for item in assignments):
                     return True
+                observed = False
             if delay >= deadline - monotonic():
                 break
             sleep(delay)
-        return False
+        return observed if distinguish_active else False
 
     def cleanup(self):
         if not self.endpoint and not self.uncertain:
@@ -401,7 +404,10 @@ def main():
             session, _ = connect()
             if release_grant(session) != grant:
                 return 1
-            return 0 if Allocation(session, "NONE", "DEFAULT", False).wait_for_release(sys.argv[2], 6) else 1
+            state = Allocation(session, "NONE", "DEFAULT", False).wait_for_release(
+                sys.argv[2], 6, distinguish_active=True,
+            )
+            return {True: 0, False: 3, None: 1}[state]
         except (Failure, OSError):
             return 1
     store, name, accelerator, variant, high_mem, attempts, debug, timeout, backoff = sys.argv[1:]

@@ -24,6 +24,10 @@ COMMAND_GATE_READY = b"1"
 CONTROL_LIMIT = 16 * 1024 * 1024
 
 
+def cancelled_setup_frame(nonce):
+    return b"oncolab-setup-cancelled:" + nonce.encode("ascii")
+
+
 def signal_owner(path, signum):
     # Pin the process while checking its identity from the private setup directory.
     identity = Path(path).with_name("owner")
@@ -594,8 +598,8 @@ def command_gate(path, plan, color, command, render, takeover):
                 takeover()
                 cancellation_notice("[cancelled]")
                 if setup_only:
-                    # The signalled owner is responsible for release and may
-                    # stop the VM before it can return a second status.
+                    # Only the owner can confirm that admission did not
+                    # happen. It may stop the VM before replying here.
                     return 130
                 peer.setblocking(True)
                 return receive_cleanup(peer, buffer, cancelling=True,

@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from threading import Event
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from oncolab import cli, remote
 from oncolab.config import ConfigError, plan
@@ -1020,29 +1020,100 @@ target = "/mnt/work"
                 confirm.assert_called_once_with("original-vm", "grant")
                 self.assertIn("original-vm", diagnose.call_args.args[0])
 
+    def test_local_stop_does_not_release_owner_staging_frame(self):
+        read_fd, write_fd = os.pipe()
+        dispatch = cli.Dispatch()
+        dispatch.local_stop_requested = True
+        ready = Event()
+        ready.set()
+        with os.fdopen(read_fd, "rb") as incoming:
+            cli.feed_staging(os.fdopen(write_fd, "wb"), b"plan", b"handoff", ready, dispatch)
+            self.assertEqual(incoming.read(), b"plan")
+
     def test_local_interrupt_stops_vm_if_only_setup_was_dispatched(self):
-        for phase, status in ((cli.Phase.SETUP, 130), (cli.Phase.SETUP, 143), (cli.Phase.COMMAND, 130)):
+        for phase, status, owner in ((cli.Phase.SETUP, 130, False), (cli.Phase.SETUP, 130, True),
+                                     (cli.Phase.SETUP, 143, False), (cli.Phase.COMMAND, 130, False)):
             def interrupt(*args, **kwargs):
                 args[-1].mark(phase)
+                args[-1].owner_stop = owner
                 raise KeyboardInterrupt
 
-            with (self.subTest(phase=phase, status=status),
+            with (self.subTest(phase=phase, status=status, owner=owner),
                   patch.object(cli, "allocate", return_value=("vm", 0)),
                   patch.object(cli, "vm_record", return_value=("vm-id", "grant")),
                   patch.object(cli, "retry_ssh", side_effect=interrupt),
+                  patch.object(cli, "release_status", return_value=True),
                   patch.object(cli, "release") as release,
                   patch.object(cli, "confirm_release", return_value=True),
                   patch.object(cli, "cancel_footer")):
                 self.assertEqual(cli.execute(Mock(), ["true"], {}, None, None, [], {},
                                              False, False, None, lambda: status), status)
-                self.assertEqual(release.call_count, int(phase is cli.Phase.SETUP and status == 130))
+                self.assertEqual(release.call_count, int(phase is cli.Phase.SETUP and status == 130 and not owner))
+
+    def test_only_matching_private_owner_notice_confirms_setup_cancel(self):
+        for nonce in ("expected", "wrong"):
+            with self.subTest(nonce=nonce), tempfile.TemporaryFile() as output:
+                output.write(b"1\n" + cli.ssh_pipeline.cancelled_setup_frame(nonce) + b"\n")
+                output.seek(0)
+                owner = SimpleNamespace(stdout=output)
+                self.assertEqual(cli.owner_reports_cancelled_setup(owner, "expected"), nonce == "expected")
+
+    def test_known_setup_cancel_checks_vm_before_taking_over_failed_stop(self):
+        for origin in ("owner", "owner transport lost", "gate advisory", "owner with success"):
+            for observed in (True, False, None):
+                def session(*args, **kwargs):
+                    dispatch = args[-1]
+                    dispatch.owner_stop = True
+                    dispatch.mark(cli.Phase.COMMAND)
+                    volumes.gate_handles_cleanup.set()
+                    dispatch.setup_stop_confirmed = origin.startswith("owner")
+                    return status
+
+                volumes = SimpleNamespace(gate_handles_cleanup=Event())
+                status = {"owner with success": 0, "owner transport lost": 255}.get(origin, 130)
+                fallback = origin in {"owner", "owner transport lost"}
+                with (self.subTest(origin=origin, observed=observed),
+                      patch.object(cli, "retry_ssh", side_effect=session),
+                      patch.object(cli, "allocate", return_value=("vm", 0)),
+                      patch.object(cli, "vm_record", return_value=("vm-id", "grant")),
+                      patch.object(cli, "release_status", return_value=observed) as inspect_vm,
+                      patch.object(cli, "release") as stop, patch.object(cli, "confirm_release", return_value=True),
+                      patch.object(cli, "write_diagnostic"), patch.object(cli, "cancel_footer") as footer):
+                    self.assertEqual(cli.execute(Mock(), ["true"], {}, None, None, [], {}, False, False,
+                                                 None, lambda: 130, volumes=volumes), 130 if fallback else status)
+                    self.assertEqual(inspect_vm.call_count, int(fallback))
+                    self.assertEqual(stop.call_count, int(fallback and observed is False))
+                    self.assertEqual(footer.call_count, int(origin == "owner transport lost"))
+
+    def test_local_stop_does_not_wait_for_volume_forwarding(self):
+        stopped = Event()
+        observed = []
+
+        def forward(*_, **__):
+            os.kill(os.getpid(), signal.SIGINT)
+            observed.append(stopped.wait(1))
+            return {}
+
+        config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
+        volumes = cli.LocalVolumes({}, False)
+        with (patch.object(volumes, "setup", side_effect=forward),
+              patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+              patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+              patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)),
+              patch.object(cli, "allocate", return_value=("vm", 0)),
+              patch.object(cli, "release", side_effect=lambda *_, **__: stopped.set()),
+              patch.object(cli, "confirm_release", return_value=True),
+              patch.object(cli, "cancel_footer")):
+            self.assertEqual(cli.execute(Mock(), ["true"], config, None, None, [], {}, False,
+                                         False, None, lambda: 130, volumes=volumes), 130)
+        self.assertEqual(observed, [True])
 
     @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})
     def test_waits_for_setup_owner_before_closing_transport(self):
         for stage, writable, interrupted, cancel_status, late_mount in (
-            ("setup", 0, True, 0, False), ("refused", 0, True, 0, False),
-            ("command", 0, True, 0, False), ("command", 2, True, 0, False),
-            ("command", 2, False, 0, False), ("command", 2, True, 255, False),
+            ("setup", 0, True, 0, False), ("setup-term", 0, True, 0, False), ("startup-wait", 0, True, 255, False), ("owner-refused", 0, True, 0, False), ("refused", 0, True, 0, False), ("refused-copy", 0, True, 255, False), ("refused-copy-error", 0, True, 255, False), ("refused-in-wait", 0, True, 255, False),
+            ("checked-interrupt", 0, True, 0, False), ("checked-interrupt-aux-fails", 0, True, 255, False), ("command", 0, True, 0, False), ("command", 2, True, 0, False),
+            ("setup-proof-interrupt", 2, True, 0, False), ("setup-proof-255", 2, False, 0, False), ("command", 2, False, 0, False), ("command", 2, True, 255, False),
             ("command", 2, True, 255, True), ("command", 2, True, "interrupt", False),
             ("command", 2, True, "interrupt closing payload", False),
             ("command", 0, True, 255, False), ("pty-cancel", 2, False, 0, False),
@@ -1061,12 +1132,35 @@ target = "/mnt/work"
                 if stage in {"pty-cancel", "abandoned-255"}:
                     volumes.abandoned_cleanup.set()
             order = []
+            staging_closed = Event()
+            if stage == "setup":
+                owner.stdin = MagicMock()
+                owner.stdin.__exit__.side_effect = lambda *_: staging_closed.set()
+
+            def release(*_, **__):
+                if stage == "setup":
+                    self.assertFalse(staging_closed.wait(.2))
+                order.append("release")
+
             waits = []
             clock = 100
             finish = clock + max(8, writable * 80)
-            payload_status = 130 if stage in {"pty-cancel", "early-130", "ready-130"} else 255
+            refused_copy = stage in {"refused-copy", "refused-copy-error", "refused-in-wait"}
+            checked_interrupt = stage in {"checked-interrupt", "checked-interrupt-aux-fails"}
+            payload_status = 130 if checked_interrupt or stage in {"pty-cancel", "early-130", "ready-130"} else 255
+            if checked_interrupt:
+                owner.poll.return_value = 130
+                if stage == "checked-interrupt":
+                    client.poll.side_effect = [None, 130]
+                else:
+                    client.poll.return_value = 130
+            if stage == "owner-refused":
+                owner.poll.return_value = 255
+            dispatch = cli.Dispatch(volumes)
+            if stage == "setup-term":
+                dispatch.cancel_signal = lambda: signal.SIGTERM
 
-            if cancel_status:
+            if cancel_status and not refused_copy and not checked_interrupt:
                 client.poll.side_effect = lambda: 255 if client.terminate.called else None
                 client.terminate.side_effect = lambda: order.append("payload closed")
             if late_mount:
@@ -1091,11 +1185,20 @@ target = "/mnt/work"
                     raise KeyboardInterrupt
                 return subprocess.CompletedProcess([], 255 if cancel_status == "interrupt closing payload" else cancel_status)
 
+            def upload(*_, channels, **__):
+                if channels.cancelled.wait(1):
+                    order.append("copy closed")
+                if stage == "refused-copy-error":
+                    raise OSError("cannot start archive upload")
+                return None, False
+
             def wait_owner(timeout=None):
                 nonlocal clock
                 if timeout is None:
                     return 143
                 waits.append(timeout)
+                if stage == "startup-wait" and len(waits) == 1:
+                    raise KeyboardInterrupt
                 if stage == "late-abandon" and len(waits) == 1:
                     volumes.abandoned_cleanup.set()
                 if finish > clock + timeout:
@@ -1106,32 +1209,54 @@ target = "/mnt/work"
                     for export in volumes.exports.values():
                         export.flushed = True
                 order.append("flushed")
-                return 143
+                return 130 if checked_interrupt else 143
 
             owner.wait.side_effect = wait_owner
             client.wait.side_effect = ([KeyboardInterrupt, payload_status]
-                                       if interrupted and stage == "command" else [payload_status])
+                                       if interrupted and (stage in {"command", "refused-in-wait", "refused-copy-error", "setup-proof-interrupt"} or checked_interrupt) else [payload_status])
             if cancel_status == "interrupt closing payload":
                 client.wait.side_effect = [KeyboardInterrupt, KeyboardInterrupt, -signal.SIGKILL]
                 client.kill.side_effect = lambda: order.append("payload killed")
+            processes = iter((owner, client))
+
             refusal = b"mux_client_request_session: session request failed: Session open refused by peer"
+            def ssh_log(path):
+                if stage == "setup-proof-255" and path.name == "payload-ssh.log":
+                    return b"Control master terminated unexpectedly"
+                return refusal if (stage, path.name) in {
+                    ("refused", "payload-ssh.log"), ("refused-copy", "payload-ssh.log"),
+                    ("refused-copy-error", "payload-ssh.log"),
+                    ("refused-in-wait", "payload-ssh.log"), ("owner-refused", "owner-ssh.log"),
+                } else b""
             with (self.subTest(stage=stage, writable=writable, interrupted=interrupted,
                                cancel_status=cancel_status, late_mount=late_mount),
-                  patch.object(cli, "log_tail", return_value=refusal if stage == "refused" else b""),
+                  patch.object(cli, "log_tail", side_effect=ssh_log),
                   patch.object(cli, "sleep", side_effect=KeyboardInterrupt),
                   patch.object(cli.LocalVolumes, "setup", return_value={}),
                   patch.object(cli.LocalVolumes, "keep_transport", return_value=False),
-                  patch.object(cli, "write_diagnostic"),
+                  patch.object(cli, "write_diagnostic") as diagnostic,
+                  patch.object(cli, "show_ssh_error") as transport_diagnostic,
                   patch.object(cli, "monotonic", side_effect=lambda: clock),
+                  patch.object(cli, "owner_reports_cancelled_setup", return_value=stage in {"setup-proof-interrupt", "setup-proof-255"}),
                   patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
                   patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
-                  patch.object(cli, "wait_setup_listener", return_value=True,
-                               side_effect=KeyboardInterrupt if stage == "setup" else None),
-                  patch.object(cli.sp, "Popen", side_effect=[owner, client]),
+                  patch.object(cli, "wait_setup_listener", return_value=stage != "startup-wait",
+                               side_effect=KeyboardInterrupt if stage in {"setup", "setup-term", "owner-refused"} else None),
+                  patch.object(cli.secrets, "token_hex", side_effect=lambda n: "f" * (2 * n)),
+                  patch.object(cli, "release", side_effect=release),
+                  patch.object(cli, "upload", side_effect=upload),
+                  patch.object(cli, "upload_tasks", side_effect=upload),
+                  patch.object(cli.sp, "Popen", side_effect=processes),
                   patch.object(cli.sp, "run", side_effect=ssh)):
                 def run():
+                    entries = [(Path("/fixture"), "/content/fixture")]
+                    groups = {}
+                    if stage == "refused-copy-error":
+                        config["setup"]["work"] = {"description": "Work"}
+                        groups["work"] = [(*entries[0], False)]
                     return cli.run_session("vm", config, None, None, ["true"], False, False, False,
-                                           cli.Dispatch(volumes), volumes=volumes)
+                                           dispatch, copies=entries if refused_copy and not groups else (),
+                                           task_copies=groups, volumes=volumes)
 
                 with volumes if volumes else nullcontext():
                     if interrupted:
@@ -1144,10 +1269,30 @@ target = "/mnt/work"
                     self.assertEqual(waits, [1, 2, 5] if stage == "late-abandon" else [2, 5])
                     self.assertEqual(order, ["close"])
                     continue
-                expected = (["close"] if stage in {"setup", "refused"} else ["cancel", "flushed", "close"]
+                if stage in {"setup-proof-interrupt", "setup-proof-255"}:
+                    self.assertTrue(dispatch.setup_stop_confirmed)
+                    self.assertEqual(order, ["cancel", "close"] if interrupted else ["close"])
+                    self.assertEqual(waits, [5] if interrupted else [2, 5])
+                    diagnostic.assert_not_called()
+                    transport_diagnostic.assert_not_called()
+                    continue
+                if stage in {"setup", "setup-term", "startup-wait", "owner-refused"}:
+                    self.assertEqual(order[:2], ["release", "close"])
+                    continue
+                if stage == "refused" or refused_copy:
+                    self.assertEqual(order[:2], ["release", "close"])
+                    self.assertNotIn("cancel", order)
+                    continue
+                if checked_interrupt:
+                    self.assertEqual(dispatch.result, 130)
+                    self.assertEqual(order[:3], ["cancel", "flushed", "close"])
+                    continue
+                expected = (["cancel", "close"] if stage == "refused" else ["cancel", "flushed", "close"]
                             if interrupted else ["flushed", "close"])
-                if cancel_status:
+                if cancel_status and stage != "refused-copy":
                     expected.insert(1, "payload closed")
+                if cancel_status == 255:
+                    expected.insert(2, "cancel")
                 if cancel_status == "interrupt closing payload":
                     expected.insert(2, "payload killed")
                     client.kill.assert_called_once()

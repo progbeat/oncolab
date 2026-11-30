@@ -110,15 +110,21 @@ def release(name, store, *, debug=False):
         signal(SIGINT, previous)
 
 
-def confirm_release(endpoint, grant):
+def release_status(endpoint, grant):
+    """True for absent, False for observed active, None if not verified."""
     if not endpoint or not isinstance(grant, str):
-        return False
+        return None
     try:
         worker = str(files("oncolab").joinpath("allocation_worker.py"))
-        return sp.run([*colab_python(), "-I", worker, "--confirm-release", endpoint], input=grant.encode(),
-                      stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=9).returncode == 0
+        code = sp.run([*colab_python(), "-I", worker, "--confirm-release", endpoint], input=grant.encode(),
+                      stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=9).returncode
+        return {0: True, 3: False}.get(code)
     except (AllocationError, OSError, ValueError, sp.TimeoutExpired, KeyboardInterrupt):
-        return False
+        return None
+
+
+def confirm_release(endpoint, grant):
+    return release_status(endpoint, grant) is True
 
 
 def allocate(args, terminal, color, store, labels):
@@ -342,6 +348,10 @@ def foreground_ssh(argv):
     return argv
 
 
+class SSHResultDuringCancel(KeyboardInterrupt):
+    """The payload SSH client finished while the launcher was cancelling."""
+
+
 def call_with_upload(argv, transfer, *, cancel=None, terminal_ready=None):
     detached = cancel is not None and "-T" in argv
     source = sys.stdin.fileno() if detached and terminal_ready is not None and sys.stdin.isatty() else None
@@ -382,9 +392,14 @@ def call_with_upload(argv, transfer, *, cancel=None, terminal_ready=None):
     except KeyboardInterrupt:
         if stopped is not None:
             stopped.set()
-        if cancel is not None and (remaining := cancel(close_payload)) is not None:
-            with suppress(sp.TimeoutExpired):
-                process.wait(timeout=remaining)
+        if cancel is not None:
+            remaining = cancel(close_payload)
+            result = process.poll()
+            if result is None and remaining is not None:
+                with suppress(sp.TimeoutExpired):
+                    result = process.wait(timeout=remaining)
+            if result is not None:
+                raise SSHResultDuringCancel(result) from None
         raise
     finally:
         if stopped is not None:
@@ -440,6 +455,10 @@ def show_owner_errors(stream, debug):
     return shown
 
 
+# Capture mux admission without increasing LogLevel for the SSH session.
+MUX_STATUS_LOGGING = ["-o", "IgnoreUnknown=LogVerbose", "-o", "LogVerbose=*:mux_client_request_session():*"]
+
+
 def session_open_refused(log):
     # OpenSSH reports this MUX_S_FAILURE before sending the remote command.
     # A broken pipe or missing reply does not establish that boundary.
@@ -453,9 +472,15 @@ def call_command_ssh(argv, log_path, transfer, owner, *, on_wait_cancel=None, ca
     # The setup owner acknowledges the remote gate over its private stdout.
     # Until then, the relay cannot consume input a refused attempt might lose.
     ready = owner.stdout if owner is not None and cancel is not None else None
+
+    def cancel_payload(close):
+        if on_wait_cancel and session_open_refused(log_tail(log_path)):
+            on_wait_cancel()
+        return cancel(close)
+
     for pause in (1, 2, None):
         log_path.unlink(missing_ok=True)
-        status = (call_with_upload(argv, transfer, cancel=cancel, terminal_ready=ready)
+        status = (call_with_upload(argv, transfer, cancel=cancel_payload if cancel is not None else None, terminal_ready=ready)
                   if transfer or cancel else sp.call(foreground_ssh(argv)))
         log = log_tail(log_path) if status == 255 else b""
         refused = session_open_refused(log)
@@ -636,10 +661,14 @@ def log_tail(path):
         return b""
 
 
-def feed_staging(stream, data):
+def feed_staging(stream, plan, data, ready, dispatch):
     with stream:
         try:
-            stream.write(data)
+            stream.write(plan)
+            stream.flush()
+            ready.wait()
+            if dispatch.owner_stop:
+                stream.write(data)
         except BrokenPipeError:
             pass
 
@@ -678,6 +707,24 @@ def read_setup_summary(path, stop, labels, color):
         except (OSError, OverflowError, ValueError):
             pass
         stop.wait(.12)
+
+
+def owner_reports_cancelled_setup(process, nonce, messages=None):
+    messages = bytearray() if messages is None else messages
+    try:
+        fd = process.stdout.fileno()
+        ready = poll()
+        ready.register(fd, POLLIN)
+        if ready.poll(0):
+            blocking = os.get_blocking(fd)
+            os.set_blocking(fd, False)
+            try:
+                messages.extend(os.read(fd, 16_384))
+            finally:
+                os.set_blocking(fd, blocking)
+    except (OSError, TypeError, ValueError):
+        pass
+    return ssh_pipeline.cancelled_setup_frame(nonce) in messages.splitlines()
 
 
 async def wait_setup_listener(process):
@@ -760,9 +807,14 @@ class Dispatch:
         self.phase = Phase.LOCAL
         self.volumes = volumes
         self.result = None
+        self.owner_stop = False
+        self.local_stop_requested = False
+        self.setup_stop_confirmed = False
 
     def mark(self, phase):
         self.phase = phase
+        if phase is Phase.LOCAL:
+            self.owner_stop = False
         if self.volumes:
             self.volumes.dispatched = self.remote
 
@@ -777,6 +829,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
     proxy, identity, public = ssh_options(name, store)
     target = "root@colab-runtime"
     drive_stage = "/dev/shm/oncolab-" + secrets.token_hex(12)
+    release_nonce = secrets.token_hex(16)
     render_source = tuple(inspect.getsource(item) for item in
                           (format_duration, display_label, SetupTimeline, completed_steps, setup_summary_socket, progress))
     remote = "\n".join((f"_ONCOLAB_DEBUG = {debug!r}", *render_source, inspect.getsource(diagnostics),
@@ -850,6 +903,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         config.pop("terminal_handoff", None)
         config.update(pipeline_role="setup", pipeline_control=control, pipeline_terminal=live_payload,
                       pipeline_relay_terminal=tty == "-T" and sys.stdin.isatty(),
+                      pipeline_release_nonce=release_nonce,
                       pipeline_dirs={path: {name: value for name, value in entries.items()
                                            if name not in ("env.json", "rclone.conf")}
                                      for path, entries in staging.items()})
@@ -930,8 +984,9 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         master_closed = False
         bootstrap_ready = False
         owner = None
+        staging_ready = Event()
 
-        channels = CopyChannels() if volumes and volumes.tokens and (sources or groups) else None
+        channels = CopyChannels() if sources or groups else None
         channel_options = {"channels": channels} if channels else {}
 
         def close_master(*, recover=False, released=False):
@@ -967,7 +1022,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         def stop_transfers():
             if volumes:
                 volumes.close_mount_admission()
-            if channels and dispatch.remote and volumes.has_unflushed_writes:
+            if channels and volumes and dispatch.remote and volumes.has_unflushed_writes:
                 channels.cancel()
             else:
                 close_master()
@@ -982,14 +1037,29 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             return await bootstrap_ssh([*ssh, *connect_options, target, stage], staged_input)
 
         owner_log = Path(tmp) / "owner-ssh.log"
+
         cancel_attempted = False
+        transfer = task_upload = None
+        owner_messages = bytearray()
+        payload_problem = b""
+        owner_outcome_unconfirmed = False
+
+        def owner_confirmed_setup_stop():
+            if not dispatch.setup_stop_confirmed:
+                dispatch.setup_stop_confirmed = owner_reports_cancelled_setup(owner, release_nonce, owner_messages)
+            return dispatch.setup_stop_confirmed
 
         def wait_for_cancelled_owner():
-            timeout = cleanup_timeout()
-            deadline = monotonic() + timeout
-            with suppress(sp.TimeoutExpired):
-                owner.wait(timeout=timeout)
-            return max(0, deadline - monotonic())
+            deadline = monotonic() + cleanup_timeout()
+            while (remaining := deadline - monotonic()) > 0:
+                if owner_confirmed_setup_stop():
+                    return 0
+                try:
+                    owner.wait(timeout=min(1, remaining))
+                except sp.TimeoutExpired:
+                    continue
+                return max(0, deadline - monotonic())
+            return 0
 
         def wait_for_owner_after_payload(status, refused):
             short_grace = 25 if refused else 2
@@ -997,7 +1067,11 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 return owner.wait(timeout=short_grace)
             deadline = monotonic() + cleanup_timeout()
             while (remaining := deadline - monotonic()) > 0:
-                if volumes.abandoned_cleanup.is_set() or (status == 130 and volumes.gate_handles_cleanup.is_set()):
+                if (
+                    volumes.abandoned_cleanup.is_set()
+                    or (status in (130, 255) and owner_confirmed_setup_stop())
+                    or (status == 130 and volumes.gate_handles_cleanup.is_set())
+                ):
                     return owner.wait(timeout=min(remaining, short_grace))
                 # A delayed acknowledgement should still end the grace;
                 # never infer abandonment from an uncorroborated SSH loss.
@@ -1009,23 +1083,32 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
 
         def cancel_owner(close_payload=None):
             nonlocal cancel_attempted
-            if cancel_attempted:
+            signum = dispatch.cancel_signal()
+            if cancel_attempted or (signum == SIGINT and dispatch.phase is Phase.SETUP):
+                # The launcher stops a definitely pre-command VM itself.
                 return None
             cancel_attempted = True
             script = ("import os, signal as signals, sys, time\nfrom pathlib import Path\n"
                       + inspect.getsource(ssh_pipeline.signal_owner) + "\nsignal_owner(sys.argv[1], int(sys.argv[2]))")
-            command = shlex.join(["python3", "-I", "-c", script, control, str(dispatch.cancel_signal())])
-            try:
-                sent = sp.run([*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no",
-                               target, command], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
-                              stderr=sp.DEVNULL, timeout=4)
-            except (OSError, sp.TimeoutExpired):
-                sent = None
-            if sent is None or sent.returncode:
+            command = shlex.join(["python3", "-I", "-c", script, control, str(signum)])
+
+            def send_cancel(timeout):
+                try:
+                    return sp.run([*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no",
+                                   target, command], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+                                  stderr=sp.DEVNULL, timeout=timeout).returncode == 0
+                except (OSError, sp.TimeoutExpired):
+                    return False
+
+            if not send_cancel(4):
                 # Let a lost payload channel trigger teardown. Start the
                 # grace wait only if closing the channel wasn't interrupted.
                 if close_payload is not None:
                     close_payload()
+                    # Two occupied mux slots can refuse the auxiliary
+                    # signal. Closing the payload frees one for this retry.
+                    if signum == SIGINT and owner.poll() is None:
+                        send_cancel(2)
                 if volumes:
                     volumes.close_mount_admission()
                 wait_for_cancelled_owner()
@@ -1050,11 +1133,14 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             except OSError:
                 dispatch.mark(Phase.LOCAL)
                 raise
-            transfers.submit(feed_staging, owner.stdin, plan_bytes + staged_input)
+            transfers.submit(feed_staging, owner.stdin, plan_bytes, staged_input, staging_ready, dispatch)
             try:
-                return await asyncio.wait_for(wait_setup_listener(owner), timeout=45)
+                dispatch.owner_stop = await asyncio.wait_for(wait_setup_listener(owner), timeout=45)
             except TimeoutError:
                 return False
+            if dispatch.owner_stop:
+                staging_ready.set()
+            return dispatch.owner_stop
 
         async def connect_and_prepare():
             nonlocal bootstrap_ready
@@ -1063,10 +1149,12 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 return connected, False
             bootstrap_ready = True
             if volumes:
-                config["setup"] = await asyncio.to_thread(
+                # Do not make asyncio.run join this on cancellation before
+                # the launcher can request stop.
+                config["setup"] = await asyncio.wrap_future(transfers.submit(
                     volumes.setup, ssh, target, config["setup"], drive_stage + "-volumes",
                     conditional="setup_roots" in config,
-                )
+                ))
             return connected, await start_owner() if parallel and terminal_connect else True
 
         try:
@@ -1106,11 +1194,12 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                         startup = owner_errors.read(16_384).decode(errors="replace")
                         if status == 127 and re.search(r"(?m)^(?:[^\n]*: )?uv: (?:command )?not found\s*$",
                                                        startup):
-                            dispatch.mark(Phase.LOCAL)
                             write_diagnostic(outcome("Setup could not start",
                                                      "uv is not available on the Colab VM.", color=color))
+                            dispatch.mark(Phase.LOCAL)
                             return 127
                         show_ssh_error(log, debug, recovery=allocation_hint(name, store), status=status)
+                    dispatch.mark(Phase.LOCAL)
                     return status
             if timings:
                 completed_steps([(0, CONNECTING, connect_started, monotonic())], labels, color)
@@ -1138,11 +1227,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             # Mux and payload failures can both return 255; only a captured
             # SSH error is evidence for reporting a connection failure.
             ssh_log = Path(tmp) / "payload-ssh.log"
-            # Force only mux-status logging. Globally raising LogLevel
-            # would make OpenSSH print its TTY close footer to the user.
-            mux_status_logging = ["-o", "IgnoreUnknown=LogVerbose",
-                                  "-o", "LogVerbose=*:mux_client_request_session():*"]
-            argv = [*ssh, *mux_status_logging, "-E", str(ssh_log), "-o", "ProxyCommand=false",
+            argv = [*ssh, *MUX_STATUS_LOGGING, "-E", str(ssh_log), "-o", "ProxyCommand=false",
                     "-o", "ControlMaster=no", tty, target, payload]
             before_command = dispatch.phase
 
@@ -1160,8 +1245,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             if refused:
                 command_refused()
             if status == 255:
-                if error := ssh_transport_error(ssh_error):
-                    show_ssh_error(error, debug, recovery=allocation_hint(name, store))
+                payload_problem = ssh_transport_error(ssh_error)
             if owner is not None:
                 if volumes:
                     volumes.close_mount_admission()
@@ -1177,8 +1261,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     owner_status = None
                 if owner_status != status:
                     checked_130 = False
-                    write_diagnostic(outcome("SSH setup outcome unconfirmed",
-                                             allocation_hint(name, store) + ".", color=color))
+                    owner_outcome_unconfirmed = True
                     status = status or 125
             # Further transfer checks cannot replace a nonzero payload status.
             if checked_130:
@@ -1208,9 +1291,20 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             if volumes and dispatch.remote and volumes.has_unflushed_writes:
                 status = status or 125
             return status
-        except KeyboardInterrupt:
-            if dispatch.phase is Phase.SETUP and dispatch.cancel_signal() == SIGINT:
-                close_master()  # The launcher will stop the VM without teardown.
+        except KeyboardInterrupt as exc:
+            if (isinstance(exc, SSHResultDuringCancel) and exc.args == (130,)
+                    and owner is not None and owner.poll() == 130):
+                dispatch.result = 130
+            if dispatch.phase is not Phase.COMMAND and (
+                not dispatch.owner_stop or dispatch.cancel_signal() == SIGINT
+            ):
+                # Local Ctrl+C during known setup needs neither SSH signal
+                # delivery nor a successful assignment check to request stop.
+                dispatch.local_stop_requested = True
+                release(name, store, debug=debug)
+                close_master()
+                if channels:
+                    channels.cancel()
             elif owner is not None and owner.poll() is None:
                 cancel_owner()
             raise
@@ -1218,11 +1312,14 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             summary_stop.set()
             if volumes:
                 volumes.close_mount_admission()
-            if channels and volumes.unconfirmed:
+            if channels and volumes and volumes.unconfirmed:
                 channels.cancel()
             try:
                 close_master(recover=True)
             finally:
+                # An interrupted listener wait is not an ordinary staging EOF:
+                # request the local stop before closing the owner's input.
+                staging_ready.set()
                 try:
                     if owner is not None:
                         try:
@@ -1230,10 +1327,19 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                         except sp.TimeoutExpired:
                             owner.kill()
                             owner.wait()
+                        owner_confirmed_setup_stop()
                         owner.stdout.close()
                 finally:
                     if summary_reader is not None:
                         summary_reader.join(.3)
+                    if (payload_problem or owner_outcome_unconfirmed) and not (
+                        status in (130, 255) and dispatch.setup_stop_confirmed
+                    ):
+                        if payload_problem:
+                            show_ssh_error(payload_problem, debug, recovery=allocation_hint(name, store))
+                        if owner_outcome_unconfirmed:
+                            write_diagnostic(outcome("SSH setup outcome unconfirmed",
+                                                     allocation_hint(name, store) + ".", color=color))
 
 
 def ssh_transport_error(log):
@@ -1560,17 +1666,33 @@ def execute(args, command, config, ini, known_hosts, copies, task_groups, termin
         write_diagnostic(outcome("oncolab failed", "Unexpected internal error. Use --debug for details.", color=color))
         if args.debug:
             debug_internal(exc)
+    setup_cancel_lost_transport = status == 255 and dispatch.setup_stop_confirmed
+    if setup_cancel_lost_transport:
+        # The SSH exit packet can be lost when Colab stops the VM.
+        status = 130
     name = name or stored_session_name(store)
     if name:
         endpoint, grant = vm if vm else vm_record(name, store)
-        if not dispatch.remote or (cancelled and status == 130 and dispatch.phase is Phase.SETUP):
+        if not (dispatch.owner_stop or dispatch.local_stop_requested) and (not dispatch.remote or (
+            cancelled and status == 130 and dispatch.phase is Phase.SETUP
+        )):
             release(name, store, debug=args.debug)
-        if confirm_release(endpoint, grant):
+        if status == 130 and dispatch.setup_stop_confirmed and not dispatch.local_stop_requested:
+            verified = release_status(endpoint, grant)
+            # The known setup cannot have launched a command. If the
+            # owner is gone and the original VM is still assigned, take
+            # over the stop; an unverified list is not positive evidence.
+            if verified is False:
+                release(name, store, debug=args.debug)
+                verified = confirm_release(endpoint, grant)
+        else:
+            verified = confirm_release(endpoint, grant)
+        if verified:
             if volumes:
                 volumes.vm_released = True
         else:
             with suppress(KeyboardInterrupt):
                 write_diagnostic(outcome("VM release unconfirmed", endpoint_hint(endpoint), color=color))
-    if cancelled:
+    if cancelled or setup_cancel_lost_transport:
         cancel_footer(False, color)
     return status if status >= 0 else 128 - status

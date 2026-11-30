@@ -38,7 +38,7 @@ class Copy(unittest.TestCase):
             return 130
 
         process.wait.side_effect = wait
-        process.poll.return_value = 130
+        process.poll.side_effect = [None, 130]
         with patch.object(cli.sp, "Popen", return_value=process):
             with self.assertRaises(KeyboardInterrupt):
                 cli.call_with_upload(["ssh", "-T"], None, cancel=lambda _: events.append("cancel") or 120)

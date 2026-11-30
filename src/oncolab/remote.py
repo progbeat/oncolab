@@ -20,7 +20,7 @@ if __package__:
     from .env import expand_profile_env
     from .progress import progress
     from .ssh_pipeline import (COMMAND_GATE_READY, SETUP_LISTENING, CommandStateUnknown, SetupGate,
-                               stdin_packets, staging_directories)
+                               stdin_packets, staging_directories, cancelled_setup_frame)
 
 
 _ONCOLAB_COLOR = False
@@ -407,6 +407,7 @@ class SetupPreflightError(RuntimeError):
 class Lifecycle:
     def __init__(self, stop_setup=None):
         self.stop_setup = stop_setup
+        self.release_claimed = False
         self.setup = None
         self.command = None
         self.interrupted = 0
@@ -472,6 +473,11 @@ class Lifecycle:
                 self.setup.get_loop().call_soon_threadsafe(self.setup.cancel)
             elif self.command is not None and number != SIGINT:
                 self.command.send_signal(number)
+        elif number == SIGINT and self.interrupted != SIGINT and self.stop_setup is not None:
+            # Closing the payload can arrive first when the mux refused the
+            # signal exec. Only an explicit SIGINT may override that EOF.
+            if self.stop_setup():
+                self.interrupted = SIGINT
 
     def request_setup_stop(self):
         if self.interrupted == SIGINT and self.stop_setup is not None:
@@ -904,6 +910,8 @@ async def pipeline_setup(run, lifecycle, plan, drive, gate):
             if not lifecycle.interrupted:
                 raise
             return 128 + lifecycle.interrupted, {}, {}, {}
+        if not data:
+            return 1, {}, {}, {}
         setup_env, command_env, profile_command_env = json.loads(data)
         lifecycle.configure_environment(plan["mounts"], setup_env)
 
@@ -996,7 +1004,14 @@ def main():
     def release_worker():
         # One worker owns the only unassign request. Setup may be blocked
         # writing diagnostics, so it cannot own the scheduling of this request.
-        stop_request.get()
+        setup_cancelled = stop_request.get()
+        if setup_cancelled and owner and (nonce := plan.get("pipeline_release_nonce")):
+            try:
+                # The private owner, not the volume courtesy notice, proves
+                # a command was never admitted.
+                os.write(sys.stdout.fileno(), b"\n" + cancelled_setup_frame(nonce) + b"\n")
+            except OSError:
+                pass
         queued = False
         try:
             unassign()
@@ -1012,10 +1027,16 @@ def main():
         return gate.command_admitted if gate is not None else command_dispatched
 
     def stop_during_setup():
-        if not command_may_have_started():
-            stop_request.put(None)
+        if command_may_have_started():
+            return False
+        # An explicit SIGINT may reach the owner before it has
+        # published the listener.
+        lifecycle.release_claimed = True
+        stop_request.put(True)
+        return True
 
     lifecycle = Lifecycle(stop_during_setup)
+    lifecycle.release_claimed = not owner
     status = 1
     previous = {n: signal(n, lifecycle.interrupt) for n in (SIGINT, SIGHUP, SIGTERM)}
     try:
@@ -1070,7 +1091,9 @@ def main():
             lifecycle.setup_output = []
         if owner:
             # The command side must never connect to a setup gate whose
-            # synchronous preflight already failed.
+            # synchronous preflight already failed. Once publishing
+            # readiness, own release even if staging never arrives.
+            lifecycle.release_claimed = True
             sys.stdout.buffer.write(SETUP_LISTENING)
             sys.stdout.buffer.flush()
             status, runtime_env, command_env, profile_command_env = progress(lambda run: pipeline_setup(run, lifecycle, plan, drive, gate),
@@ -1181,8 +1204,11 @@ def main():
     if not released and (hint := plan.get("recovery_hint")):
         report("Check VM state", f"{hint}.")
     def release_vm():
+        lifecycle.stop_setup = None
+        if not lifecycle.release_claimed:
+            return status, False
         if released:
-            stop_request.put(None)
+            stop_request.put(False)
             if stop_result.get():
                 return (status if status >= 0 else 128 - status), True
         return 125, False
