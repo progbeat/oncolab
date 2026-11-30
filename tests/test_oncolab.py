@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from threading import Event
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -693,8 +694,8 @@ target = "/mnt/work"
                       patch("sys.stderr", new_callable=io.StringIO) as stderr):
                     result = cli.run_session("failed-session", {"setup": {}, "env": {"TEST_SECRET": "fixture"}},
                                              b"private", None,
-                                             ["true"], False, False, False, Event())
-                self.assertEqual(result, (255, False))
+                                             ["true"], False, False, False, cli.Dispatch())
+                self.assertEqual(result, 255)
                 self.assertEqual(operations[1:], ["recover", "close"])
                 self.assertEqual("Could not confirm cleanup" in stderr.getvalue(), bool(cleanup_status))
 
@@ -716,6 +717,7 @@ target = "/mnt/work"
               patch.dict(os.environ, {"COLAB_CLI_RETRY_BACKOFF": "0"}),
               patch.object(cli, "plan", return_value=(config, None, None)),
               patch.object(cli, "allocate", return_value=("session", 0)) as allocate,
+              patch.object(cli, "confirm_release", return_value=True),
               patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
               patch.object(cli, "bootstrap_ssh", side_effect=lambda argv, data: ssh(argv, input=data)),
               patch.object(cli.sp, "run", side_effect=ssh),
@@ -833,7 +835,8 @@ target = "/mnt/work"
             cli_source.touch()
             command = ["oncolab", "--config", str(config), "--copy", str(cli_source)]
             with patch.object(cli, "allocate", return_value=("session", 0)) as allocate, \
-                    patch.object(cli, "run_session", return_value=(0, False)) as session:
+                    patch.object(cli, "release"), patch.object(cli, "confirm_release", return_value=True), \
+                    patch.object(cli, "run_session", return_value=0) as session:
                 with patch("sys.argv", [*command, "--", "true"]):
                     self.assertEqual(cli.main(), 0)
                 self.assertEqual(session.call_args.kwargs["copies"], [
@@ -851,24 +854,60 @@ target = "/mnt/work"
                     self.assertIn("Overlapping --copy destination", stderr.getvalue())
                 allocate.assert_not_called()
 
-    def test_no_forced_stop_after_ambiguous_disconnect(self):
-        with patch.object(cli, "plan", return_value=({"env": {}, "workdir": "/content", "mounts": {}}, None, None)), patch.object(cli, "release") as release, \
-                patch.object(cli, "allocate", return_value=("test-session", 0)), \
-                patch("sys.argv", ["oncolab", "--", "test", "spaces and $metacharacters"]):
-            def session(name, config, ini, hosts, command, forward, terminal, color, attempted, *, copies, **kwargs):
-                self.assertEqual(command, ["test", "spaces and $metacharacters"])
-                attempted.set()
-                return 255, False
-            with patch.object(cli, "run_session", side_effect=session):
-                self.assertEqual(cli.main(), 255)
-            release.assert_not_called()
+    @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"})
+    def test_serial_copy_owns_remote_side_effects_before_command_dispatch(self):
+        dispatch = cli.Dispatch()
+        config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
 
-    def test_definite_pre_payload_failure_releases(self):
-        with patch.object(cli, "plan", return_value=({"env": {}, "workdir": "/content", "mounts": {}}, None, None)), patch.object(cli, "release") as release, \
-                patch.object(cli, "allocate", return_value=("test-session", 0)), \
-                patch.object(cli, "run_session", return_value=(255, True)), patch("sys.argv", ["oncolab", "test"]):
-            self.assertEqual(cli.main(), 255)
-            release.assert_called_once()
+        def submit(*args, **kwargs):
+            self.assertIs(dispatch.phase, cli.Phase.SETUP)
+            raise KeyboardInterrupt
+
+        with (patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+              patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+              patch.object(cli, "ThreadPoolExecutor") as pool,
+              patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)),
+              patch.object(cli, "call_command_ssh") as command):
+            pool.return_value.__enter__.return_value.submit.side_effect = submit
+            with self.assertRaises(KeyboardInterrupt):
+                cli.run_session("vm", config, None, None, ["true"], False, False, False, dispatch,
+                                copies=[(Path("/fixture"), "/content/fixture")])
+        command.assert_not_called()
+        self.assertTrue(dispatch.remote)
+
+    def test_only_local_phase_can_stop_and_all_phases_check_the_original_endpoint(self):
+        config = {"env": {}, "workdir": "/content", "mounts": {}}
+        for phase in cli.Phase:
+            with self.subTest(phase=phase):
+                store = None
+                volumes = SimpleNamespace(dispatched=False)
+
+                def allocate(*args):
+                    nonlocal store
+                    store = args[3]
+                    store.write_text(json.dumps({"test-session": {"endpoint": "original-vm", "_release_grant": "grant"}}))
+                    return "test-session", 0
+
+                def session(name, config, ini, hosts, command, forward, terminal, color, dispatch, **kwargs):
+                    self.assertEqual(command, ["test", "spaces and $metacharacters"])
+                    dispatch.mark(phase)
+                    self.assertEqual(dispatch.volumes.dispatched, phase is not cli.Phase.LOCAL)
+                    store.unlink()
+                    return 255
+
+                with (patch("sys.argv", ["oncolab", "--", "test", "spaces and $metacharacters"]),
+                      patch.object(cli, "plan", return_value=(config, None, None)),
+                      patch.object(cli, "allocate", side_effect=allocate),
+                      patch.object(cli, "run_session", side_effect=session) as run,
+                      patch.object(cli, "Dispatch", side_effect=lambda _ignored, cls=cli.Dispatch: cls(volumes)),
+                      patch.object(cli, "release") as stop,
+                      patch.object(cli, "confirm_release", return_value=False) as confirm,
+                      patch.object(cli, "write_diagnostic") as diagnose):
+                    self.assertEqual(cli.main(), 255)
+                self.assertEqual(stop.call_count, int(phase is cli.Phase.LOCAL))
+                run.assert_called_once()
+                confirm.assert_called_once_with("original-vm", "grant")
+                self.assertIn("original-vm", diagnose.call_args.args[0])
 
     def test_entrypoint_inherits_env_and_keeps_exact_argv(self):
         with tempfile.TemporaryDirectory() as tmp:

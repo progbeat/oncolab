@@ -295,7 +295,7 @@ raise SystemExit(namespace["main"]())
                                         stdin=subprocess.DEVNULL, capture_output=True, timeout=12)
                 self.assertEqual((result.returncode, result.stdout), (255, b""))
                 self.assertEqual(result.stderr, (f"[SSH connection failed] {explanation} "
-                                                 "Check 'colab sessions' for the VM.\n").encode())
+                                                 "Check 'colab sessions' for VM 'fixture-vm'.\n").encode())
 
     def test_timings_ssh_finishes_before_the_remote_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:

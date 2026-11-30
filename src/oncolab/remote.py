@@ -455,12 +455,20 @@ class Lifecycle:
         if not self.interrupted:
             self.interrupted = number
             if self.setup is not None:
-                self.setup.cancel()
+                self.setup.get_loop().call_soon_threadsafe(self.setup.cancel)
             elif self.command is not None and number != SIGINT:
                 self.command.send_signal(number)
 
+    async def wait_for_setup(self, task):
+        self.setup = task
+        try:
+            if self.interrupted:
+                task.cancel()
+            return await task
+        finally:
+            self.setup = None
+
     async def prepare(self, run, plan, drive, drive_config=None):
-        self.setup = asyncio.current_task()
         setup_event = getattr(run, "setup_event", None)
         status = 1
         try:
@@ -468,7 +476,8 @@ class Lifecycle:
                 setup_event("setup-start", time.monotonic())
             if self.interrupted:
                 return 128 + self.interrupted
-            result = await setup_all(run, plan, drive, self, drive_config)
+            task = asyncio.create_task(setup_all(run, plan, drive, self, drive_config))
+            result = await self.wait_for_setup(task)
             if result == 0:
                 self.check_services()
             status = result
@@ -481,7 +490,6 @@ class Lifecycle:
                 raise
             return 128 + self.interrupted
         finally:
-            self.setup = None
             if setup_event:
                 setup_event("setup-finish", time.monotonic(), status)
 
@@ -863,7 +871,13 @@ async def pipeline_setup(run, lifecycle, plan, drive, gate):
     watching = None
     descriptor = None
     try:
-        setup_env, command_env, profile_command_env = json.loads(await stream.readline())
+        try:
+            data = await lifecycle.wait_for_setup(asyncio.create_task(stream.readline()))
+        except asyncio.CancelledError:
+            if not lifecycle.interrupted:
+                raise
+            return 128 + lifecycle.interrupted, {}, {}, {}
+        setup_env, command_env, profile_command_env = json.loads(data)
         lifecycle.configure_environment(plan["mounts"], setup_env)
 
         async def receive_drive():
@@ -898,7 +912,12 @@ async def pipeline_setup(run, lifecycle, plan, drive, gate):
 
         watching = asyncio.create_task(detect_disconnect())
         status = await lifecycle.prepare(run, plan, drive, receive_drive if drive is not None else None)
-        await accepted
+        try:
+            await lifecycle.wait_for_setup(accepted)
+        except asyncio.CancelledError:
+            if not lifecycle.interrupted:
+                raise
+            status = 128 + lifecycle.interrupted
         inherited = {key: value for key, value in lifecycle.inherited_environment.items()
                      if key in ("PATH", "COLAB_DRIVE") or key.startswith("ONCOLAB_MOUNT_")}
         return status, inherited, lifecycle.setup_environment | command_env, profile_command_env
@@ -949,6 +968,12 @@ def main():
             staging_directories(plan["pipeline_dirs"])
             control_dir.mkdir(mode=0o700)
             gate = SetupGate(plan["pipeline_control"])
+            if sys.platform == "linux":
+                pid = os.getpid()
+                start = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+                temporary = control_dir / "owner.tmp"
+                temporary.write_text(f"{pid} {start}")
+                temporary.replace(control_dir / "owner")
             owner_reports = TemporaryFile(dir=control_dir)
             saved_stderr = os.dup(sys.stderr.fileno())
             os.dup2(owner_reports.fileno(), sys.stderr.fileno())

@@ -14,16 +14,17 @@ import sys
 import termios
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, suppress
+from enum import Enum, auto
 from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
-from signal import SIGINT, SIG_IGN, signal
+from signal import SIGINT, SIGTERM, SIG_IGN, getsignal, signal
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
 
 from . import diagnostics, ssh_pipeline
-from .allocation import AllocationError, AllocationLabel, Cancellation, run_allocator, write_diagnostic
+from .allocation import AllocationError, AllocationLabel, Cancellation, colab_python, run_allocator, write_diagnostic
 from .config import plan, read_rclone_config
 from .copy import ARCHIVE_WORKERS, COPY_FAILED, INPUT_CLOSED, copy_plan, send_archive, send_input
 from .diagnostics import outcome, safe_subprocess_details
@@ -68,39 +69,51 @@ def stored_session_name(store):
     return None
 
 
-def allocation_hint(name, store):
+def vm_record(name, store):
     try:
-        endpoint = json.loads(store.read_text())[name]["endpoint"] if store else None
+        record = json.loads(store.read_text())[name] if store else {}
+        endpoint = record["endpoint"]
+        if isinstance(endpoint, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", endpoint):
+            return endpoint, record.get("_release_grant")
     except (OSError, ValueError, KeyError, TypeError):
-        endpoint = None
-    if isinstance(endpoint, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", endpoint):
-        return f"Check 'colab sessions' for VM {endpoint!r}"
-    return "Check 'colab sessions' for the VM"
+        pass
+    return None, None
 
 
-def release(name, terminal, color, store=None, *, debug=False):
-    hint = allocation_hint(name, store)
-    details = []
-    with without_echo(terminal):
-        try:
-            result = run_step("Releasing Colab VM…", lambda: sp.run(
-                [*colab_command(store), "stop", "-s", name], capture_output=True,
-                stdin=sp.DEVNULL, timeout=12,
-            ), terminal, color, timed=False)
-            if result.returncode == 0 and b"Session terminated." in result.stdout:
-                return
-            if debug:
-                details.append(f"  colab stop exited with status {result.returncode}")
-                text = (result.stderr or b"").decode(errors="replace")
-                details.extend(safe_subprocess_details(text))
-        except sp.TimeoutExpired:
-            details.append("  colab stop timed out")
-        except OSError as exc:
-            details.append(f"  {type(exc).__name__} starting colab stop")
-    write_diagnostic(outcome("VM release unconfirmed", hint, color=color))
-    if debug:
-        for detail in details:
-            write_diagnostic(detail)
+def endpoint_hint(endpoint):
+    return f"Check 'colab sessions' for VM {endpoint!r}" if endpoint else "Check 'colab sessions' for the VM"
+
+
+def allocation_hint(name, store):
+    return endpoint_hint(vm_record(name, store)[0])
+
+
+def release(name, store, *, debug=False):
+    # Only the launcher can stop an undispatched VM. The poll is separate:
+    # neither a successful stop request nor translated stdout proves release.
+    previous = signal(SIGINT, lambda *_: None)
+    try:
+        result = sp.run([*colab_command(store), "stop", "-s", name], capture_output=True,
+                        stdin=sp.DEVNULL, timeout=12, start_new_session=True)
+        if debug and result.returncode:
+            for line in safe_subprocess_details((result.stderr or b"").decode(errors="replace")):
+                write_diagnostic(line)
+    except (sp.TimeoutExpired, OSError) as exc:
+        if debug:
+            debug_internal(exc)
+    finally:
+        signal(SIGINT, previous)
+
+
+def confirm_release(endpoint, grant):
+    if not endpoint or not isinstance(grant, str):
+        return False
+    try:
+        worker = str(files("oncolab").joinpath("allocation_worker.py"))
+        return sp.run([*colab_python(), "-I", worker, "--confirm-release", endpoint], input=grant.encode(),
+                      stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=9).returncode == 0
+    except (AllocationError, OSError, ValueError, sp.TimeoutExpired, KeyboardInterrupt):
+        return False
 
 
 def allocate(args, terminal, color, store, labels):
@@ -116,18 +129,12 @@ def allocate(args, terminal, color, store, labels):
             # Stop recording cancellation before choosing the outcome.
             # A subsequent Ctrl+C reaches execute's pre-SSH cleanup.
             signal(SIGINT, previous)
-        if (cancellation.requested or status != 0) and store.is_file():
-            cleanup_handler = signal(SIGINT, SIG_IGN)
-            try:
-                release(name, terminal, color, store, debug=args.debug)
-            finally:
-                signal(SIGINT, cleanup_handler)
         if cancellation.requested or status == 130:
             cancel_footer(echo_was_on, color)
-            return None, 130
+            status = 130
         if status == 0 and getattr(args, "timings", False):
             completed_steps([(0, ALLOCATING, started, monotonic())], labels, color)
-        return (name, 0) if status == 0 else (None, status)
+        return (name if status == 0 or store.is_file() else None), status
     finally:
         cancellation.close()
 
@@ -281,24 +288,29 @@ def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=Fal
     return error, notified
 
 
-def call_with_upload(argv, transfer):
-    process = sp.Popen(argv)
+def call_with_upload(argv, transfer, *, cancel=None):
+    process = sp.Popen(argv, start_new_session=True) if cancel and "-T" in argv else sp.Popen(argv)
     try:
+        if transfer is None:
+            return process.wait()
         while not transfer.done():
             try:
-                status = process.wait(timeout=.2)
+                return process.wait(timeout=.2)
             except sp.TimeoutExpired:
                 continue
-            return status
         _, notified = transfer.result()
         # Otherwise the remote runner could wait for a marker that cannot arrive.
-        if not notified and process.poll() is None:
-            return 255
-        return process.wait()
+        return 255 if not notified and process.poll() is None else process.wait()
+    except KeyboardInterrupt:
+        if cancel is not None and cancel():
+            with suppress(sp.TimeoutExpired):
+                process.wait(timeout=120)  # Includes rclone's 110-second flush budget.
+        raise
     finally:
         if process.poll() is None:
             process.terminate()
             process.wait()
+
 
 def show_remote_handoff(color):
     # Give startup diagnostics their own row even if SSH dies before
@@ -351,10 +363,10 @@ def session_open_refused(log):
                     for line in log.splitlines()))
 
 
-def call_command_ssh(argv, log_path, transfer, owner, *, on_wait_cancel=None):
+def call_command_ssh(argv, log_path, transfer, owner, *, on_wait_cancel=None, cancel=None):
     for pause in (1, 2, None):
         log_path.unlink(missing_ok=True)
-        status = call_with_upload(argv, transfer) if transfer else sp.call(argv)
+        status = call_with_upload(argv, transfer, cancel=cancel) if transfer or cancel else sp.call(argv)
         log = log_tail(log_path) if status == 255 else b""
         refused = session_open_refused(log)
         if not refused or owner is None or pause is None or owner.poll() is not None:
@@ -613,7 +625,54 @@ def embedded_gate(protocol, render_source):
                       "raise SystemExit(command_gate_main(progress))"))
 
 
-def run_session(name, config, rclone_ini, known_hosts, command, forward, terminal, color, attempted, *,
+def ssh_step(label, operation, *args, **kwargs):
+    async def run():
+        previous = getsignal(SIGTERM)
+        if getsignal(SIGINT) != SIG_IGN or not callable(previous):
+            return await operation()
+        # asyncio intentionally leaves inherited SIGINT=SIG_IGN alone.
+        # Still cancel its task cooperatively when the launcher gets SIGTERM.
+        task, loop = asyncio.current_task(), asyncio.get_running_loop()
+
+        def terminate(number, frame):
+            task.cancel()
+            loop.call_soon_threadsafe(lambda: None)
+            with suppress(KeyboardInterrupt):
+                previous(number, frame)
+
+        signal(SIGTERM, terminate)
+        try:
+            return await operation()
+        except asyncio.CancelledError:
+            raise KeyboardInterrupt from None
+        finally:
+            signal(SIGTERM, previous)
+
+    return run_step(label, run, *args, **kwargs)
+
+
+class Phase(Enum):
+    LOCAL = auto()
+    SETUP = auto()
+    COMMAND = auto()
+
+
+class Dispatch:
+    def __init__(self, volumes=None):
+        self.phase = Phase.LOCAL
+        self.volumes = volumes
+
+    def mark(self, phase):
+        self.phase = phase
+        if self.volumes:
+            self.volumes.dispatched = self.remote
+
+    @property
+    def remote(self):
+        return self.phase is not Phase.LOCAL
+
+
+def run_session(name, config, rclone_ini, known_hosts, command, forward, terminal, color, dispatch, *,
                 copies=(), task_copies=None, store=None, debug=False, connect_label=CONNECTING, unclaimed=None, timings=False,
                 volumes=None):
     proxy, identity, public = ssh_options(name, store)
@@ -725,6 +784,10 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         # including Colab's definitive authentication diagnostics.
         proxy_log = Path(tmp) / "proxy-ssh.log"
         proxy_log.touch(mode=0o600)
+        if parallel:
+            # OpenSSH starts the proxy before its shared master detaches.
+            isolate = "import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])"
+            proxy = [sys.executable, "-I", "-c", isolate, *proxy]
         proxy_command = f"{shlex.join(proxy)} 2> {shlex.quote(str(proxy_log))}"
         persist = RECOVERY_SECONDS if volumes and volumes.tokens else 60
         connect_options = [*identity, "-M", "-T", "-o", f"ControlPersist={persist}",
@@ -803,7 +866,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         def stop_transfers():
             if volumes:
                 volumes.close_mount_admission()
-            if channels and attempted.is_set() and volumes.has_unflushed_writes:
+            if channels and dispatch.remote and volumes.has_unflushed_writes:
                 channels.cancel()
             else:
                 close_master()
@@ -818,21 +881,35 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             return await bootstrap_ssh([*ssh, *connect_options, target, stage], staged_input)
 
         owner_log = Path(tmp) / "owner-ssh.log"
+        cancel_sent = False
+
+        def cancel_owner():
+            nonlocal cancel_sent
+            if not cancel_sent:
+                command = shlex.join(["python3", "-I", "-c", ssh_pipeline.CANCEL_OWNER, control])
+                try:
+                    result = sp.run([*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no",
+                                     target, command], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+                                    stderr=sp.DEVNULL, timeout=4)
+                    cancel_sent = result.returncode == 0
+                except (OSError, sp.TimeoutExpired):
+                    pass
+            return cancel_sent
 
         async def start_owner():
             nonlocal owner
             # The first exec publishes its socket; setup can then overlap the
             # config transfer and the second exec as before.
-            attempted.set()
             owner_code = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config)])
+            dispatch.mark(Phase.SETUP)
             try:
                 owner = sp.Popen(
                     [*ssh, "-E", str(owner_log), "-T", "-o", "ProxyCommand=false",
                      "-o", "ControlMaster=no", target, owner_code],
-                    stdin=sp.PIPE, stdout=sp.PIPE, stderr=owner_errors,
+                    stdin=sp.PIPE, stdout=sp.PIPE, stderr=owner_errors, start_new_session=True,
                 )
             except OSError:
-                attempted.clear()
+                dispatch.mark(Phase.LOCAL)
                 raise
             transfers.submit(feed_staging, owner.stdin, staged_input)
             try:
@@ -856,7 +933,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         try:
             connect_started = monotonic()
             with without_echo(terminal_connect):
-                connected, ready = run_step(connect_label, connect_and_prepare, terminal_connect, color,
+                connected, ready = ssh_step(connect_label, connect_and_prepare, terminal_connect, color,
                                             labels=labels, started_at=connect_started)
             if connected.returncode:
                 if connected.returncode in (-SIGINT, 130):
@@ -874,7 +951,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 if not terminal_connect:
                     # Native prompts own the terminal during authentication.
                     # Once they are done, continue the same SSH phase.
-                    ready = run_step(connect_label, start_owner, live_payload, color,
+                    ready = ssh_step(connect_label, start_owner, live_payload, color,
                                      labels=labels, started_at=connect_started)
                 if not ready:
                     log = log_tail(owner_log)
@@ -883,19 +960,19 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     except sp.TimeoutExpired:
                         status = 255
                     if session_open_refused(log):
-                        attempted.clear()
+                        dispatch.mark(Phase.LOCAL)
                         raise SSHBootstrapError(status, log)
                     if not show_owner_errors(owner_errors, debug):
                         owner_errors.seek(0)
                         startup = owner_errors.read(16_384).decode(errors="replace")
                         if status == 127 and re.search(r"(?m)^(?:[^\n]*: )?uv: (?:command )?not found\s*$",
                                                        startup):
-                            attempted.clear()
+                            dispatch.mark(Phase.LOCAL)
                             write_diagnostic(outcome("Setup could not start",
                                                      "uv is not available on the Colab VM.", color=color))
-                            return 127, True
+                            return 127
                         show_ssh_error(log, debug, recovery=allocation_hint(name, store), status=status)
-                    return status, False
+                    return status
             if timings:
                 completed_steps([(0, CONNECTING, connect_started, monotonic())], labels, color)
             if live_payload:
@@ -906,9 +983,9 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 summary_reader.start()
             if not parallel:
                 payload = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config), *command])
-            # No replay after dispatch becomes possible: a lost mux response
-            # does not establish whether the remote runner launched.
-            attempted.set()
+            # Staging copies can also cause remote side effects before exec.
+            if not dispatch.remote and (sources or groups):
+                dispatch.mark(Phase.SETUP)
             transfer = transfers.submit(upload, ssh, target, result, sources, targets,
                                         debug=debug, **channel_options) if sources else None
             task_upload = transfers.submit(upload_tasks, ssh, target, jobdir, groups, endpoint,
@@ -923,11 +1000,16 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                                   "-o", "LogVerbose=*:mux_client_request_session():*"]
             argv = [*ssh, *mux_status_logging, "-E", str(ssh_log), "-o", "ProxyCommand=false",
                     "-o", "ControlMaster=no", tty, target, payload]
+            before_command = dispatch.phase
+            dispatch.mark(Phase.COMMAND)
             status, ssh_error, refused = call_command_ssh(
                 argv, ssh_log, transfer, owner, on_wait_cancel=erase_remote_handoff if live_payload else None,
+                cancel=cancel_owner if owner is not None else None,
             )
-            if live_payload and refused:
-                erase_remote_handoff()
+            if refused:
+                dispatch.mark(before_command)
+                if live_payload:
+                    erase_remote_handoff()
             if status == 255:
                 if error := ssh_transport_error(ssh_error):
                     show_ssh_error(error, debug, recovery=allocation_hint(name, store))
@@ -964,17 +1046,19 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     transfer_errors = task_upload.result()
                 if transfer_errors:
                     status = status or 1
-            if volumes and attempted.is_set() and volumes.has_unflushed_writes:
+            if volumes and dispatch.remote and volumes.has_unflushed_writes:
                 status = status or 125
-            return status, False
+            return status
+        except KeyboardInterrupt:
+            if owner is not None and owner.poll() is None and not cancel_sent and cancel_owner():
+                # Also cover an interruption before the payload channel opens.
+                with suppress(sp.TimeoutExpired):
+                    owner.wait(timeout=12)
+            raise
         finally:
             summary_stop.set()
             if volumes:
                 volumes.close_mount_admission()
-                # Use the same dispatch proof as the SSH retry/release logic.
-                # A definite mux refusal (or missing bootstrap executable)
-                # cannot leave a running volume to recover.
-                volumes.dispatched = attempted.is_set()
             if channels and volumes.unconfirmed:
                 channels.cancel()
             try:
@@ -1114,18 +1198,34 @@ def debug_internal(exc):
 
 def main():
     args = None
+    terminated = False
+
+    def terminate(number, frame):
+        # Detached SSH channels must see orderly cancellation on SIGTERM too.
+        nonlocal terminated
+        terminated = True
+        handler = getsignal(SIGINT)
+        if callable(handler):
+            handler(SIGINT, frame)
+        else:
+            raise KeyboardInterrupt
+
+    previous = signal(SIGTERM, terminate)
     try:
         parser, args, command = parse_args()
-        return command_line(parser, args, command)
+        status = command_line(parser, args, command)
+        return 143 if terminated and status == 130 else status
     except KeyboardInterrupt:
         cancel_footer(False, not os.environ.get("NO_COLOR"))
-        return 130
+        return 143 if terminated else 130
     except Exception as exc:
         # Includes failures that occur before an allocation can exist.
         write_diagnostic(outcome("oncolab failed", "Unexpected internal error. Use --debug for details."))
         if args is not None and args.debug:
             debug_internal(exc)
         return 1
+    finally:
+        signal(SIGTERM, previous)
 
 
 def parse_args():
@@ -1218,7 +1318,7 @@ def command_line(parser, args, command):
             return 1
 
 
-def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups, terminal, color, store, attempted,
+def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups, terminal, color, store, dispatch,
               *, volumes=None):
     labels = preparation_labels(config, bool(copies))
     unclaimed = set()
@@ -1233,16 +1333,16 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
             connection.state = (CONNECTING, "", None, prefix)
             try:
                 return run_session(name, config, ini, known_hosts, command,
-                                   args.forward_agent, terminal, color, attempted, copies=copies,
+                                   args.forward_agent, terminal, color, dispatch, copies=copies,
                                    store=store, debug=args.debug, task_copies=task_groups,
                                    connect_label=connection, unclaimed=unclaimed, timings=args.timings,
                                    **({"volumes": volumes} if volumes else {}))
             except SSHBootstrapError as exc:
-                if attempted.is_set():
+                if dispatch.remote:
                     raise
                 if not exc.retry or (args.attempts and number >= args.attempts):
                     show_ssh_error(exc.stderr, args.debug, status=exc.status)
-                    return exc.status, True
+                    return exc.status
                 delay = min(120, args.retry_backoff * 2 ** min(number - 1, 16))
                 if delay:
                     reason = exc.reason or "OpenSSH could not complete the session."
@@ -1252,7 +1352,7 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
                         await asyncio.sleep(delay)
 
                     with without_echo(terminal):
-                        run_step(wait, backoff, terminal, color, labels=labels)
+                        ssh_step(wait, backoff, terminal, color, labels=labels)
     finally:
         if unclaimed:
             unclaimed_credentials(name, color)
@@ -1260,44 +1360,37 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
 
 def execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *, volumes=None):
     name = None
-    attempted = Event()
+    vm = None
+    dispatch = Dispatch(volumes)
+    cancelled = False
     try:
         name, status = allocate(args, terminal, color, store, preparation_labels(config, bool(copies)))
-        if not name:
-            return status
-        status, fallback = retry_ssh(name, args, config, ini, known_hosts, command, copies,
-                                     task_groups, terminal, color, store, attempted,
-                                     **({"volumes": volumes} if volumes else {}))
-        if fallback:
-            release(name, terminal, color, store, debug=args.debug)
-        # OpenSSH's positive 255 is indistinguishable from a legitimate
-        # remote exit 255. Do not diagnose the payload's exit status.
-        if attempted.is_set() and status < 0:
-            write_diagnostic(outcome("SSH outcome unconfirmed", allocation_hint(name, store), color=color))
-        return status if status >= 0 else 128 - status
+        if name and not status:
+            # colab stop or ssh can replace the session file.
+            vm = vm_record(name, store)
+            status = retry_ssh(name, args, config, ini, known_hosts, command, copies,
+                               task_groups, terminal, color, store, dispatch, volumes=volumes)
+            if dispatch.remote and status < 0:
+                label = "SSH setup outcome unconfirmed" if dispatch.phase is Phase.SETUP else "SSH outcome unconfirmed"
+                write_diagnostic(outcome(label, endpoint_hint(vm[0]), color=color))
     except KeyboardInterrupt:
-        # After SSH takes ownership, the existing remote teardown owns release.
-        # SIGINT can land before the caller receives the allocation result.
-        name = name or stored_session_name(store)
-        if name and not attempted.is_set():
-            previous = signal(SIGINT, SIG_IGN)
-            try:
-                release(name, terminal, color, store, debug=args.debug)
-            finally:
-                signal(SIGINT, previous)
-        elif name:
-            write_diagnostic(outcome("VM status unconfirmed", allocation_hint(name, store) + ".", color=color))
-        cancel_footer(False, color)
-        return 130
+        status, cancelled = 130, True
     except (AllocationError, OSError) as exc:
+        status = 1
         write_diagnostic(outcome("Could not start session", str(exc), color=color))
     except Exception as exc:
+        status = 1
         write_diagnostic(outcome("oncolab failed", "Unexpected internal error. Use --debug for details.", color=color))
         if args.debug:
             debug_internal(exc)
     name = name or stored_session_name(store)
-    if name and not attempted.is_set():
-        release(name, terminal, color, store, debug=args.debug)
-    elif name:
-        write_diagnostic(outcome("VM status unconfirmed", allocation_hint(name, store) + ".", color=color))
-    return 1
+    if name:
+        endpoint, grant = vm if vm else vm_record(name, store)
+        if not dispatch.remote:
+            release(name, store, debug=args.debug)
+        if not confirm_release(endpoint, grant):
+            with suppress(KeyboardInterrupt):
+                write_diagnostic(outcome("VM release unconfirmed", endpoint_hint(endpoint), color=color))
+    if cancelled:
+        cancel_footer(False, color)
+    return status if status >= 0 else 128 - status

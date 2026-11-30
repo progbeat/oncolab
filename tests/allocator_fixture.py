@@ -19,6 +19,10 @@ if sys.argv[1:2] == ["--config"] and sys.argv[3:4] == ["stop"]:
     print("[colab] Session terminated.")
     sys.exit(0)
 assert sys.argv[1] == "-I" and sys.argv[2].endswith("/allocation_worker.py")
+if sys.argv[3:4] == ["--confirm-release"]:
+    assert sys.argv[4] == "fixture-vm"
+    assert sys.stdin.read() == "a" * 64
+    sys.exit(0)
 mode = os.environ.get("TEST_ALLOCATION", "success")
 if mode == "crash":
     print("Traceback (most recent call last):", file=sys.stderr)
@@ -44,7 +48,7 @@ if mode == "cancel":
     except KeyboardInterrupt:
         sys.exit(130)
 store, name = sys.argv[3:5]
-Path(store).write_text(json.dumps({name: {}}))
+Path(store).write_text(json.dumps({name: {"endpoint": "fixture-vm", "_release_grant": "a" * 64}}))
 """)
     colab = root / "colab"
     colab.write_text("#!/bin/sh\n" + "'''exec' " + shlex.quote(str(launcher)) + ' "$0" "$@"\n' + "' '''\n")

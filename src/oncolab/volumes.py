@@ -13,8 +13,10 @@ import subprocess
 import sys
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from importlib.resources import files
+from math import isfinite
 from pathlib import Path
 from tempfile import mkdtemp
 from threading import Lock, Thread
@@ -130,6 +132,19 @@ def state_filter(root, source):
     raise OSError("Could not locate oncolab's private writeback state directory relative to the export.")
 
 
+def counter(value):
+    return type(value) is int and value >= 0
+
+
+def valid_upload(item):
+    if not isinstance(item, dict):
+        return False
+    expiry = item.get("expiry")
+    return (counter(item.get("id")) and counter(item.get("tries"))
+            and type(item.get("uploading")) is bool
+            and (type(expiry) is int or type(expiry) is float and isfinite(expiry)))
+
+
 class Export:
     def __init__(self, rclone, volume, temporary, cache, filter_args):
         self.volume = volume
@@ -138,32 +153,43 @@ class Export:
         self.flushed = False
         self.leased = False
         self.lock = Lock()
-        options = ["--read-only"] if volume["read_only"] else [
-            "--cache-dir", str(cache), "--vfs-cache-mode", "full",
-            "--rc", "--rc-no-auth", "--rc-addr", "unix://" + str(self.rc_path),
-        ]
-        log = temporary / "server.log"
-        with log.open("wb") as output:
+        options = ["--cache-dir", str(cache)] if cache is not None else []
+        with (temporary / "server.log").open("wb") as output:
             self.process = subprocess.Popen(
-                [sys.executable, "-c", SUPERVISE, rclone, "serve", "nfs",
-                 "--config", os.devnull, "--addr", "127.0.0.1:0", *options, *filter_args, volume["source"]],
+                [sys.executable, "-c", SUPERVISE, rclone, "rcd", "--config", os.devnull,
+                 "--rc-no-auth", "--rc-addr", "unix://" + str(self.rc_path), *options, *filter_args],
                 stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
                 # Keep the host cache alive while the foreground command handles Ctrl+C.
                 start_new_session=True,
                 env={key: value for key, value in os.environ.items() if not key.startswith("RCLONE_")},
             )
-        self.log = log
 
     def wait_ready(self):
+        params = {"type": "nfs", "fs": self.volume["source"], "addr": "127.0.0.1:0"}
+        if self.cache is None:
+            params["read_only"] = True
+        else:
+            params["vfs_cache_mode"] = "full"
         deadline = time.monotonic() + 8
+        problem = "RC socket did not become available"
         while self.process.poll() is None and time.monotonic() < deadline:
-            if match := re.search(r"NFS Server running at 127\.0\.0\.1:(\d+)",
-                                  self.log.read_text(errors="replace")):
-                if self.volume["read_only"] or self.rc_path.exists():
-                    self.port = int(match[1])
-                    return
-            time.sleep(.05)
-        raise OSError("Could not start the local rclone NFS server. Check rclone serve nfs support.")
+            try:
+                server = self.rc("serve/start", params)
+            except (FileNotFoundError, ConnectionRefusedError):
+                time.sleep(.05)
+                continue
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                problem = str(exc)
+                break
+            addr = server.get("addr")
+            match = re.fullmatch(r"127\.0\.0\.1:([0-9]{1,5})", addr) if isinstance(addr, str) else None
+            if match and 0 < int(match[1]) <= 65535 and isinstance(server.get("id"), str) and server["id"]:
+                self.port = int(match[1])
+                return
+            problem = "invalid serve/start response"
+            break
+        raise OSError(f"Could not start local NFS export ({problem}). "
+                      "Install rclone 1.76.0 or newer with NFS support on this computer.")
 
     def rc(self, method, payload=None):
         client = UnixHTTP(self.rc_path)
@@ -173,7 +199,10 @@ class Export:
             response = client.getresponse()
             if response.status != 200:
                 raise OSError(f"rclone {method} returned HTTP {response.status}")
-            return json.load(response)
+            data = json.load(response)
+            if not isinstance(data, dict):
+                raise OSError(f"rclone {method} returned an invalid response")
+            return data
         finally:
             client.close()
 
@@ -183,7 +212,9 @@ class Export:
             deadline = time.monotonic() + 110
             accelerated = set()
             while time.monotonic() < deadline:
-                queue = self.rc("vfs/queue").get("queue") or []
+                queue = self.rc("vfs/queue").get("queue")
+                if not isinstance(queue, list) or not all(valid_upload(item) for item in queue):
+                    raise OSError("rclone vfs/queue returned invalid queue information")
                 for item in queue:
                     key = item["id"], item["tries"]
                     if (not item["uploading"] and item["tries"] == 0
@@ -194,9 +225,12 @@ class Export:
                         except OSError:
                             # An upload may finish between reading and moving the item.
                             pass
-                disk = self.rc("vfs/stats")["diskCache"]
-                if not queue and not any(disk[k] for k in
-                                         ("uploadsQueued", "uploadsInProgress", "erroredFiles", "outOfSpace")):
+                disk = self.rc("vfs/stats").get("diskCache")
+                counters = ("uploadsQueued", "uploadsInProgress", "erroredFiles")
+                if (not isinstance(disk, dict) or type(disk.get("outOfSpace")) is not bool
+                        or not all(counter(disk.get(key)) for key in counters)):
+                    raise OSError("rclone vfs/stats returned invalid disk cache information")
+                if not queue and not disk["outOfSpace"] and not any(disk[key] for key in counters):
                     self.flushed = True
                     return
                 time.sleep(.2)
@@ -280,8 +314,13 @@ class LocalVolumes:
                     name: {**export.volume, "cache": export.cache.name}
                     for name, export in self.exports.items() if export.cache is not None
                 }, indent=2) + "\n")
-            for export in self.exports.values():
-                export.wait_ready()
+            # serve/start waits for readiness; overlap independent exports.
+            with ThreadPoolExecutor(max_workers=min(8, len(self.exports))) as pool:
+                try:
+                    list(pool.map(Export.wait_ready, self.exports.values()))
+                except BaseException:
+                    self.stack.close()  # Close RC servers before joining their waiters.
+                    raise
             if self.state:
                 for ex in self.exports.values():
                     if not ex.volume["read_only"]:

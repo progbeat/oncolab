@@ -37,6 +37,8 @@ service and readiness output stays quiet, and teardown output goes to stderr.
 
 ## Local volumes
 
+Local volumes require an NFS-enabled rclone 1.76.0 or newer on the host.
+
 To mount a directory from the machine running oncolab, use repeatable
 `-v LOCAL:TARGET[:ro|rw]` (or `--volume`). This is separate from
 `--mount`, which mounts an rclone remote such as Google Drive.
@@ -455,8 +457,37 @@ Changing only `HOME` does not change the UID.
   verified host keys, set `[ssh].known_hosts` to a local file that pins
   `colab-runtime`. Do not use a key copied from an unverified connection.
 - On a failed unmount or ambiguous SSH disconnect after command start,
-  `oncolab` does not force-stop the VM. Check `colab sessions` rather than
-  assuming it stopped.
+  `oncolab` does not force-stop the VM. A release request does not prove the
+  VM has gone away. oncolab briefly checks active assignments using the
+  original Colab sign-in. If release cannot be confirmed, use
+  `colab sessions` with the VM ID from the diagnostic. On Ctrl+C, oncolab
+  gives the remote runner time to finish cleanup before closing SSH. If an
+  outstanding write cannot be confirmed, its local cache is retained.
+- If the allocation request may have reached Colab but did not return a clear
+  result, retries look for that allocation instead of sending another create
+  request. With `--attempts 0`, Ctrl+C stops that wait.
+
+### Live smoke test for local volumes
+
+This opt-in check allocates a disposable CPU VM. Use rclone 1.76.0 and
+two empty local directories; keep rclone's default writeback delay.
+
+1. Mount them with `-v "$ro:/mnt/check-ro:ro" -v "$rw:/mnt/check-rw:rw"`.
+   Put a fixture file in the read-only directory before launch and read it
+   from Colab. From the VM, use `findmnt -o OPTIONS /mnt/check-ro` to find
+   the allocated NFS port. Mount that same export at a second target with
+   the same NFS port options and `rw,nosharecache`: a write must still fail
+   with “Read-only file system”. Unmount the second target afterward.
+2. Set `XDG_STATE_HOME="$ro/.state"` before launch and verify that
+   `/mnt/check-ro/.state/oncolab/volumes` is not visible in Colab.
+3. Write a known byte string to `/mnt/check-rw/fixture`, fsync and close
+   it, then pause without exiting. On the host, use
+   `rclone rc --unix-socket PATH vfs/queue` on that run's writable export
+   socket under `/tmp/oc-vol-*/` and verify that the fixture is queued.
+4. Exit normally and immediately compare the local file with the bytes
+   written on Colab. There should be no release warning, and the endpoint
+   should be absent from `colab sessions`. Repeat with Ctrl+C while the
+   fixture is queued; expect exit status 130.
 
 ## Development
 

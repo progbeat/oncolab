@@ -6,6 +6,7 @@ import re
 import sys
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from hashlib import sha256
 from pathlib import Path
 from signal import SIGINT, SIG_IGN, signal
 from time import monotonic, sleep
@@ -95,6 +96,13 @@ def credential_session(auth, authorized_session, refresh_error=(), transport_err
         auth._run_remote_flow = original
         if refresh is not None:
             credential_type.refresh = refresh
+
+
+def release_grant(session):
+    # Bind a later list request to the OAuth grant used for allocation.
+    # Store only a digest, never the refresh token.
+    token = getattr(getattr(session, "credentials", None), "refresh_token", None)
+    return sha256(token.encode()).hexdigest() if isinstance(token, str) and token else None
 
 
 class Allocation:
@@ -187,19 +195,22 @@ class Allocation:
         return data
 
     def attempt(self):
-        # Always reconcile against the same allocation ID before another POST.
+        # Keep polling the same allocation ID; a fresh token is not proof
+        # that a previous ambiguous POST failed to create the VM.
         data = self.lookup()
         if self.endpoint:
             return data
+        if self.uncertain:
+            raise Failure("The previous VM allocation is still unconfirmed", retry=True,
+                          detail="checking the previous allocation")
         token = data.get("token")
         if not isinstance(token, str) or not token:
             raise Failure("Google Colab did not return an allocation token")
-        previous = self.uncertain
         self.uncertain = True
         try:
             data = self.request("POST", "/assign", params=self.params, token=token)
         except Failure as exc:
-            self.uncertain = previous or exc.uncertain
+            self.uncertain = exc.uncertain
             raise
         endpoint = data.get("endpoint")
         if not isinstance(endpoint, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", endpoint):
@@ -231,14 +242,30 @@ class Allocation:
                     delay -= 3600
                 sleep(delay)
 
+    def wait_for_release(self, endpoint, seconds):
+        deadline = monotonic() + seconds
+        while (remaining := deadline - monotonic()) > 0:
+            data = self.request("GET", "/assignments", timeout=min(2, remaining))
+            assignments = data.get("assignments")
+            if not isinstance(assignments, list) or any(
+                not isinstance(item, dict) or not isinstance(item.get("endpoint"), str)
+                or not item["endpoint"] for item in assignments
+            ):
+                raise Failure("Google Colab returned an invalid assignment list")
+            if all(item["endpoint"] != endpoint for item in assignments):
+                return True
+            sleep(max(0, min(.5, deadline - monotonic())))
+        return False
+
     def cleanup(self):
         if not self.endpoint and not self.uncertain:
             return
         emit(label="Checking Colab VM…", detail="checking whether allocation completed")
+        cleanup_deadline = monotonic() + 10
         if not self.endpoint:
             # Allow late allocation to become visible, then reserve time
             # for both release calls inside the supervisor's 11-second grace.
-            deadline = monotonic() + 5.5
+            deadline = cleanup_deadline - 4.5
             while (remaining := deadline - monotonic()) > 0:
                 holdoff = self.reconcile_after - monotonic()
                 if holdoff >= remaining:
@@ -262,6 +289,8 @@ class Allocation:
         if not isinstance(token, str) or not token:
             raise Failure("Google Colab did not return a release token")
         self.request("POST", path, token=token, timeout=2)
+        if not self.wait_for_release(self.endpoint, cleanup_deadline - monotonic()):
+            raise Failure("VM release could not be confirmed")
 
 
 def save_session(store, name, result, allocation):
@@ -279,7 +308,8 @@ def save_session(store, name, result, allocation):
     state = dict(name=name, endpoint=allocation.endpoint, token=token, url=url,
                  token_expires_at=(datetime.now(timezone.utc) + timedelta(seconds=duration)).isoformat(),
                  variant=allocation.params["variant"], accelerator=allocation.params["accelerator"],
-                 machine_shape="HIGH_RAM" if allocation.params.get("shape") == "hm" else "STANDARD")
+                 machine_shape="HIGH_RAM" if allocation.params.get("shape") == "hm" else "STANDARD",
+                 _release_grant=release_grant(allocation.session))
     pending = Path(store).with_suffix(".tmp")
     with os.fdopen(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
         json.dump({name: state}, out)
@@ -296,6 +326,17 @@ def debug_error(exc, debug):
 
 
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--confirm-release":
+        grant = sys.stdin.read(65)
+        if not re.fullmatch(r"[0-9a-f]{64}", grant):
+            return 1
+        try:
+            session, _ = connect()
+            if release_grant(session) != grant:
+                return 1
+            return 0 if Allocation(session, "NONE", "DEFAULT", False).wait_for_release(sys.argv[2], 6) else 1
+        except (Failure, OSError):
+            return 1
     store, name, accelerator, variant, high_mem, attempts, debug, timeout, backoff = sys.argv[1:]
     backend = None
     status = 1
@@ -323,14 +364,13 @@ def main():
         emit(error="Unexpected error while creating a Colab VM. Use --debug for details.")
         debug_error(exc, debug == "1")
     finally:
-        if backend and status != 0:
+        # After atomic publication, only the launcher may stop this VM.
+        if backend and status != 0 and not Path(store).is_file():
             try:
                 backend.cleanup()
             except Exception as exc:
                 emit(error=f"Could not verify release of VM {backend.endpoint!r}; check 'colab sessions'.", unconfirmed=True)
                 debug_error(exc, debug == "1")
-            finally:
-                Path(store).unlink(missing_ok=True)
     return status
 
 

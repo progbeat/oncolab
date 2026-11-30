@@ -154,6 +154,32 @@ class VolumeLifecycleTests(unittest.TestCase):
         finally:
             local.stack.close()
 
+    def test_nfs_port_comes_from_the_local_rc_response(self):
+        export = Export.__new__(Export)
+        export.process = Mock(poll=Mock(return_value=None))
+        export.cache = None
+        export.volume = {"source": "/test"}
+        export.rc = Mock(return_value={"addr": "127.0.0.1:2345", "id": "server"})
+        export.wait_ready()
+        self.assertEqual(export.port, 2345)
+        export.rc.assert_called_once_with("serve/start", {
+            "type": "nfs", "fs": "/test", "addr": "127.0.0.1:0", "read_only": True,
+        })
+        export.rc.side_effect = OSError("NFS not supported")
+        with self.assertRaisesRegex(OSError, "rclone 1.76.0 or newer"):
+            export.wait_ready()
+
+    def test_malformed_rc_writeback_data_never_confirms_flush(self):
+        disk = dict(uploadsQueued=0, uploadsInProgress=0, erroredFiles=0, outOfSpace=False)
+        for queue, stats in (("", disk), ([], {**disk, "uploadsQueued": None})):
+            with self.subTest(queue=queue, stats=stats):
+                export = Export.__new__(Export)
+                export.lock, export.flushed = Lock(), False
+                export.rc = Mock(side_effect=[{"queue": queue}, {"diskCache": stats}])
+                with self.assertRaises(OSError):
+                    export.drain()
+                self.assertFalse(export.flushed)
+
     def test_drain_waits_for_pending_and_active_writes(self):
         export = Export.__new__(Export)
         export.lock, export.flushed = Lock(), False
@@ -342,9 +368,9 @@ class VolumeLifecycleTests(unittest.TestCase):
               patch.object(cli, "call_command_ssh", side_effect=failed_teardown),
               patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
             self.assertEqual(cli.run_session(
-                "vm", config, None, None, ["true"], False, False, False, Event(),
+                "vm", config, None, None, ["true"], False, False, False, cli.Dispatch(local),
                 task_copies={"reader": [(Path("/fixture"), "-", 0o600)]}, volumes=local,
-            ), (125, False))
+            ), 125)
         self.assertTrue(local.unconfirmed)
         self.assertTrue(stopped.is_set())
         local.keep_transport.assert_called_once()

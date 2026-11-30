@@ -137,18 +137,18 @@ class Protocol(unittest.TestCase):
                 backend.request("GET", "/assign")
             self.assertTrue(refusal.exception.retry)
 
-    def test_uncertain_post_reconciles_same_id_before_retry(self):
+    def test_uncertain_post_polls_same_id_without_replaying_the_post(self):
         backend = worker.Allocation(None, "A100", "GPU", True)
         with (patch.object(backend, "request", side_effect=[
             {"token": "assignment"}, worker.Failure("timeout", retry=True, uncertain=True),
-            {"endpoint": "existing"},
+            {"token": "not visible yet"}, {"endpoint": "existing"},
         ]) as request, patch.object(worker, "emit") as emit, patch.object(worker, "sleep")):
             self.assertEqual(backend.run(4), {"endpoint": "existing"})
-        self.assertEqual([c.args[0] for c in request.call_args_list], ["GET", "POST", "GET"])
+        self.assertEqual([c.args[0] for c in request.call_args_list], ["GET", "POST", "GET", "GET"])
         self.assertEqual(len({c.kwargs["params"]["nbh"] for c in request.call_args_list}), 1)
         self.assertEqual(backend.params["shape"], "hm")
-        waiting, = [c.kwargs for c in emit.call_args_list if c.kwargs["label"] == "Waiting to retry…"]
-        self.assertEqual(waiting["detail"], "timeout")
+        reasons = [c.kwargs["detail"] for c in emit.call_args_list if c.kwargs["label"] == "Waiting to retry…"]
+        self.assertEqual(reasons, ["timeout", "checking the previous allocation"])
 
     def test_creating_and_waiting_show_the_same_requested_target_and_attempt(self):
         for accelerator, variant, high_mem, target in (
@@ -219,11 +219,32 @@ class Protocol(unittest.TestCase):
         with (patch.object(backend, "request", side_effect=[
             {"token": "not-visible"}, {"token": "still-not-visible"},
             {"endpoint": "own-vm"}, {"token": "release"}, {},
+            {"assignments": [{"endpoint": "own-vm"}]}, {"assignments": [{"endpoint": "other-vm"}]},
         ]) as request, patch.object(worker, "emit"), patch.object(worker, "sleep")):
             backend.cleanup()
         self.assertEqual([c.args for c in request.call_args_list],
-                         [("GET", "/assign")] * 3 + [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm")])
+                         [("GET", "/assign")] * 3 + [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm")]
+                         + [("GET", "/assignments")] * 2)
 
+
+    def test_confirmation_rejects_wrong_login_or_invalid_assignment_list(self):
+        from io import StringIO
+
+        session = SimpleNamespace(credentials=SimpleNamespace(refresh_token="fixture grant"))
+        grant = worker.release_grant(session)
+        for supplied, response, expected in (
+            ("a" * 64, {"assignments": []}, 1),
+            (grant, {}, 1),
+            (grant, {"assignments": [{"endpoint": None}]}, 1),
+            (grant, {"assignments": [{"endpoint": "different-vm"}]}, 0),
+        ):
+            with (self.subTest(supplied=supplied, response=response),
+                  patch.object(sys, "argv", ["worker", "--confirm-release", "vm"]),
+                  patch.object(sys, "stdin", StringIO(supplied)),
+                  patch.object(worker, "connect", return_value=(session, None)),
+                  patch.object(worker.Allocation, "request", return_value=response) as request):
+                self.assertEqual(worker.main(), expected)
+                self.assertEqual(request.call_count, int(supplied == grant))
 
     def test_cancellation_does_not_reconcile_before_server_holdoff(self):
         backend = worker.Allocation(None, "NONE", "DEFAULT", False)
@@ -279,9 +300,13 @@ class Protocol(unittest.TestCase):
             with (patch.object(cli, "signal", side_effect=change_handler),
                   patch.object(cli, "run_allocator", return_value=0),
                   patch.object(cli, "release") as release,
-                  patch.object(cli, "cancel_footer")):
-                self.assertEqual(cli.allocate(SimpleNamespace(debug=False), False, False, store, ()), (None, 130))
+                  patch.object(cli, "run_session") as session,
+                  patch.object(cli, "cancel_footer"), patch.object(cli, "confirm_release", return_value=True)):
+                args = SimpleNamespace(debug=False)
+                self.assertEqual(cli.execute(args, ["true"], {"setup": {}}, None, None, [], {},
+                                             False, False, store), 130)
             release.assert_called_once()
+            session.assert_not_called()
 
 
 class InstalledCLI(unittest.TestCase):

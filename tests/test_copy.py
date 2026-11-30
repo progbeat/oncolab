@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from oncolab.cli import call_with_upload, upload
 from oncolab.config import ConfigError, plan
@@ -21,6 +21,26 @@ from oncolab.remote import setup_all, wait_copy
 
 
 class Copy(unittest.TestCase):
+    def test_ssh_cancellation_waits_for_remote_cleanup_before_closing_channel(self):
+        from oncolab import cli
+
+        process = Mock()
+        events = []
+
+        def wait(timeout=None):
+            events.append(("wait", timeout))
+            if len(events) == 1:
+                raise KeyboardInterrupt
+            return 130
+
+        process.wait.side_effect = wait
+        process.poll.return_value = 130
+        with patch.object(cli.sp, "Popen", return_value=process):
+            with self.assertRaises(KeyboardInterrupt):
+                cli.call_with_upload(["ssh", "-T"], None, cancel=lambda: events.append("cancel") or True)
+        self.assertEqual(events, [("wait", None), "cancel", ("wait", 120)])
+        process.terminate.assert_not_called()
+
     def test_destinations_and_overlaps(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "train with spaces.py"

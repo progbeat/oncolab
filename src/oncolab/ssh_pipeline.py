@@ -21,6 +21,24 @@ SETUP_CANCEL = b'["cancelled",null]\n'
 CONTROL_LIMIT = 16 * 1024 * 1024
 
 
+# Use a pidfd and the published start time; a stale PID is not the setup owner.
+CANCEL_OWNER = r"""
+import os, signal, sys, time
+from pathlib import Path
+identity = Path(sys.argv[1]).with_name("owner")
+deadline = time.monotonic() + 2
+while not identity.exists() and time.monotonic() < deadline:
+    time.sleep(.05)
+pid, start = identity.read_text().split()
+pid = int(pid)
+fd = os.pidfd_open(pid)
+if Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19] == start:
+    signal.pidfd_send_signal(fd, signal.SIGTERM)
+else:
+    raise SystemExit(1)
+"""
+
+
 def packet(*fields):
     return (json.dumps(fields, separators=(",", ":")) + "\n").encode()
 
@@ -236,6 +254,8 @@ def receive_cleanup(peer, buffer, *, cancelling=False):
             pipeline_stderr(base64.b64decode(fields[0]))
         elif kind == "end-diagnostics":
             peer.sendall(packet("drained"))
+        elif kind == "cancel" and not fields:
+            continue  # Cancellation and the payload's exit crossed in flight.
         elif not cancelling:
             raise ValueError("Invalid cleanup result")
 
