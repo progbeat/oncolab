@@ -37,6 +37,10 @@ from .progress import (
 )
 
 
+# Allow the remote owner to finish rclone's 110-second flush on cancellation.
+CANCEL_CLEANUP_SECONDS = 120
+
+
 @contextmanager
 def without_echo(enabled):
     if not (enabled and sys.stdin.isatty()):
@@ -304,7 +308,7 @@ def call_with_upload(argv, transfer, *, cancel=None):
     except KeyboardInterrupt:
         if cancel is not None and cancel():
             with suppress(sp.TimeoutExpired):
-                process.wait(timeout=120)  # Includes rclone's 110-second flush budget.
+                process.wait(timeout=CANCEL_CLEANUP_SECONDS)
         raise
     finally:
         if process.poll() is None:
@@ -661,6 +665,7 @@ class Dispatch:
     def __init__(self, volumes=None):
         self.phase = Phase.LOCAL
         self.volumes = volumes
+        self.result = None
 
     def mark(self, phase):
         self.phase = phase
@@ -1006,6 +1011,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 argv, ssh_log, transfer, owner, on_wait_cancel=erase_remote_handoff if live_payload else None,
                 cancel=cancel_owner if owner is not None else None,
             )
+            checked_130 = status == 130
             if refused:
                 dispatch.mark(before_command)
                 if live_payload:
@@ -1021,9 +1027,13 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 except sp.TimeoutExpired:
                     owner_status = None
                 if owner_status != status:
+                    checked_130 = False
                     write_diagnostic(outcome("SSH setup outcome unconfirmed",
                                              allocation_hint(name, store) + ".", color=color))
                     status = status or 125
+            # Further transfer checks cannot replace a nonzero payload status.
+            if checked_130:
+                dispatch.result = 130
             if owner is not None and status:
                 # The runner can fail before the display channel connects.
                 # Never replay raw first-channel ProxyCommand diagnostics.
@@ -1053,7 +1063,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             if owner is not None and owner.poll() is None and not cancel_sent and cancel_owner():
                 # Also cover an interruption before the payload channel opens.
                 with suppress(sp.TimeoutExpired):
-                    owner.wait(timeout=12)
+                    owner.wait(timeout=CANCEL_CLEANUP_SECONDS)
             raise
         finally:
             summary_stop.set()
@@ -1210,14 +1220,16 @@ def main():
         else:
             raise KeyboardInterrupt
 
+    def cancellation_status():
+        return 143 if terminated else 130
+
     previous = signal(SIGTERM, terminate)
     try:
         parser, args, command = parse_args()
-        status = command_line(parser, args, command)
-        return 143 if terminated and status == 130 else status
+        return command_line(parser, args, command, cancellation_status)
     except KeyboardInterrupt:
         cancel_footer(False, not os.environ.get("NO_COLOR"))
-        return 143 if terminated else 130
+        return cancellation_status()
     except Exception as exc:
         # Includes failures that occur before an allocation can exist.
         write_diagnostic(outcome("oncolab failed", "Unexpected internal error. Use --debug for details."))
@@ -1289,7 +1301,7 @@ def parse_args():
     return parser, args, command
 
 
-def command_line(parser, args, command):
+def command_line(parser, args, command, cancellation_status):
     try:
         config, rclone_path, known_hosts = plan(
             args.config, cli_mounts=args.mount, cli_ports=args.publish, cli_volumes=args.volume,
@@ -1305,17 +1317,23 @@ def command_line(parser, args, command):
     color = not os.environ.get("NO_COLOR")
     terminal = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
     volumes = config.pop("volumes", {})
-    with TemporaryDirectory(prefix="oncolab-session-") as directory:
-        store = Path(directory) / "sessions.json"
-        if not volumes:
-            return execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store)
-        try:
-            with LocalVolumes(volumes, color) as local:
-                return execute(args, command, config, ini, known_hosts, copies, task_groups,
-                               terminal, color, store, volumes=local)
-        except OSError as exc:
-            write_diagnostic(outcome("Local volume setup failed", str(exc), color=color))
-            return 1
+    status = None
+    try:
+        with TemporaryDirectory(prefix="oncolab-session-") as directory:
+            store = Path(directory) / "sessions.json"
+            try:
+                with (LocalVolumes(volumes, color) if volumes else nullcontext()) as local:
+                    status = execute(args, command, config, ini, known_hosts, copies, task_groups,
+                                     terminal, color, store, cancellation_status, volumes=local)
+            except OSError as exc:
+                if not volumes:
+                    raise
+                write_diagnostic(outcome("Local volume setup failed", str(exc), color=color))
+                return 1
+    except KeyboardInterrupt:
+        if status != 130:
+            raise
+    return status
 
 
 def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups, terminal, color, store, dispatch,
@@ -1358,13 +1376,16 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
             unclaimed_credentials(name, color)
 
 
-def execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *, volumes=None):
+def execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store,
+            cancellation_status, *, volumes=None):
     name = None
     vm = None
     dispatch = Dispatch(volumes)
     cancelled = False
     try:
         name, status = allocate(args, terminal, color, store, preparation_labels(config, bool(copies)))
+        if status == 130:
+            status = cancellation_status()
         if name and not status:
             # colab stop or ssh can replace the session file.
             vm = vm_record(name, store)
@@ -1374,7 +1395,8 @@ def execute(args, command, config, ini, known_hosts, copies, task_groups, termin
                 label = "SSH setup outcome unconfirmed" if dispatch.phase is Phase.SETUP else "SSH outcome unconfirmed"
                 write_diagnostic(outcome(label, endpoint_hint(vm[0]), color=color))
     except KeyboardInterrupt:
-        status, cancelled = 130, True
+        cancelled = dispatch.result is None
+        status = cancellation_status() if cancelled else dispatch.result
     except (AllocationError, OSError) as exc:
         status = 1
         write_diagnostic(outcome("Could not start session", str(exc), color=color))

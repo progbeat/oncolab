@@ -304,7 +304,7 @@ class Protocol(unittest.TestCase):
                   patch.object(cli, "cancel_footer"), patch.object(cli, "confirm_release", return_value=True)):
                 args = SimpleNamespace(debug=False)
                 self.assertEqual(cli.execute(args, ["true"], {"setup": {}}, None, None, [], {},
-                                             False, False, store), 130)
+                                             False, False, store, lambda: 130), 130)
             release.assert_called_once()
             session.assert_not_called()
 

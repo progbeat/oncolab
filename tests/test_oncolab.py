@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -908,6 +909,78 @@ target = "/mnt/work"
                 run.assert_called_once()
                 confirm.assert_called_once_with("original-vm", "grant")
                 self.assertIn("original-vm", diagnose.call_args.args[0])
+
+    @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})
+    def test_cancelling_setup_uses_the_same_cleanup_budget_as_cancelling_payload(self):
+        config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
+        owner = Mock(poll=Mock(return_value=None))
+        order = []
+
+        def ssh(argv, **kwargs):
+            order.append("close" if "-O" in argv else "cancel")
+            return subprocess.CompletedProcess([], 0)
+
+        owner.wait.side_effect = lambda timeout: order.append(timeout) or 143
+        with (patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+              patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+              patch.object(cli, "wait_setup_listener", side_effect=KeyboardInterrupt),
+              patch.object(cli.sp, "Popen", return_value=owner),
+              patch.object(cli.sp, "run", side_effect=ssh)):
+            with self.assertRaises(KeyboardInterrupt):
+                cli.run_session("vm", config, None, None, ["true"], False, False, False, cli.Dispatch())
+        self.assertEqual(order[:3], ["cancel", cli.CANCEL_CLEANUP_SECONDS, "close"])
+
+    @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})
+    def test_sigterm_closing_ssh_preserves_checked_status(self):
+        config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
+
+        def ssh(argv, **kwargs):
+            if "-O" in argv:
+                signal.raise_signal(signal.SIGTERM)
+            return subprocess.CompletedProcess([], 0)
+
+        for copying in (False, True):
+            copies = [(Path("/fixture"), "/content/fixture")] if copying else []
+            with (self.subTest(copying=copying), patch("sys.argv", ["oncolab", "--", "true"]),
+                  patch.object(cli, "plan", return_value=(config, None, None)),
+                  patch.object(cli, "allocate", return_value=("test-session", 0)),
+                  patch.object(cli, "prepare_copies", return_value=(copies, {})),
+                  patch.object(cli, "ThreadPoolExecutor") as pool,
+                  patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+                  patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+                  patch.object(cli, "wait_setup_listener", return_value=True),
+                  patch.object(cli, "call_command_ssh", return_value=(130, b"", False)),
+                  patch.object(cli, "confirm_release", return_value=True),
+                  patch.object(cli.sp, "Popen", return_value=Mock(wait=Mock(return_value=130))),
+                  patch.object(cli.sp, "run", side_effect=ssh)):
+                pool.return_value.__enter__.return_value.submit.return_value = Mock(done=Mock(return_value=False))
+                self.assertEqual(cli.main(), 130)
+
+
+    def test_sigterm_after_payload_preserves_its_actual_status_130(self):
+        for stage in ("release diagnostic", "closing host volumes"):
+            config = {"env": {}, "workdir": "/content", "mounts": {}}
+            if stage == "closing host volumes":
+                config["volumes"] = {"fixture": {"target": "/mnt/fixture"}}
+
+            def command(*args, **kwargs):
+                args[-1].mark(cli.Phase.COMMAND)
+                return 130
+
+            def terminate(*_):
+                signal.raise_signal(signal.SIGTERM)
+
+            with (self.subTest(stage=stage), patch("sys.argv", ["oncolab", "--", "true"]),
+                  patch.object(cli, "plan", return_value=(config, None, None)),
+                  patch.object(cli, "allocate", return_value=("test-session", 0)),
+                  patch.object(cli, "retry_ssh", side_effect=command),
+                  patch.object(cli, "LocalVolumes") as volumes,
+                  patch.object(cli, "write_diagnostic") as diagnostic):
+                if stage == "release diagnostic":
+                    diagnostic.side_effect = terminate
+                else:
+                    volumes.return_value.__exit__.side_effect = terminate
+                self.assertEqual(cli.main(), 130)
 
     def test_entrypoint_inherits_env_and_keeps_exact_argv(self):
         with tempfile.TemporaryDirectory() as tmp:
