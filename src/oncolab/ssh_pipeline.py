@@ -303,40 +303,56 @@ def write_cleanup_diagnostic(data, done):
         done.set()
 
 
-def receive_cleanup(peer, buffer, *, cancelling=False, interrupt_timeout=None, interrupted=False):
-    deadline = None
-    abandoned = False
+class CleanupInterrupts:
+    """Carry native SIGINT state from the PTY handoff through cleanup."""
 
-    def interrupt(*_):
-        nonlocal deadline, abandoned
-        if deadline is None:
-            deadline = time.monotonic() + interrupt_timeout
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self.deadline = None
+        self.abandoned = False
+        self.previous = None
+
+    def note(self, *_):
+        if self.deadline is None:
+            self.deadline = time.monotonic() + self.seconds
         else:
-            abandoned = True
+            self.abandoned = True
 
-    def timeout():
-        if interrupt_timeout is None:
+    def start(self, status=0):
+        if self.seconds is not None and self.previous is None:
+            if status == 130:
+                self.note()
+            self.previous = signals.signal(signals.SIGINT, self.note)
+
+    def stop(self):
+        if self.previous is not None:
+            signals.signal(signals.SIGINT, self.previous)
+            self.previous = None
+
+    def timeout(self):
+        if self.seconds is None:
             return None
-        if abandoned:
+        if self.abandoned:
             raise CleanupAbandoned("[cancelled]")
-        if deadline is None:
+        if self.deadline is None:
             return .1
-        remaining = deadline - time.monotonic()
+        remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise CleanupAbandoned("[Cleanup wait timed out]")
         return min(.1, remaining)
 
-    # Record native Ctrl+C instead of unwinding the frame read or starting a
-    # second writer between two updates. Poll so the first interrupt can
-    # start the deadline even while the peer or terminal is blocked.
-    previous = None
-    if interrupt_timeout is not None:
-        if interrupted or cancelling:
-            interrupt()
-        previous = signals.signal(signals.SIGINT, interrupt)
+
+def receive_cleanup(peer, buffer, *, cancelling=False, interrupt_timeout=None, interrupted=False,
+                    cleanup_notice=None, interrupts=None):
+    owns_interrupts = interrupts is None
+    if owns_interrupts:
+        interrupts = CleanupInterrupts(interrupt_timeout)
+    interrupts.start(130 if interrupted or cancelling else 0)
     try:
+        if interrupts.seconds is not None and cleanup_notice is not None:
+            announce_gate_cleanup(cleanup_notice)
         while True:
-            data = receive(peer, buffer, timeout())
+            data = receive(peer, buffer, interrupts.timeout())
             if data is None:
                 continue
             kind, *fields = data
@@ -344,12 +360,12 @@ def receive_cleanup(peer, buffer, *, cancelling=False, interrupt_timeout=None, i
                 return fields[0]
             if kind == "diag":
                 stderr_bytes = base64.b64decode(fields[0])
-                if interrupt_timeout is None:
+                if interrupts.seconds is None:
                     pipeline_stderr(stderr_bytes)
                 else:
                     written = Event()
                     Thread(target=write_cleanup_diagnostic, args=(stderr_bytes, written), daemon=True).start()
-                    while not written.wait(timeout()):
+                    while not written.wait(interrupts.timeout()):
                         pass
             elif kind == "end-diagnostics":
                 peer.sendall(packet("drained"))
@@ -359,8 +375,8 @@ def receive_cleanup(peer, buffer, *, cancelling=False, interrupt_timeout=None, i
             elif not cancelling:
                 raise ValueError("Invalid cleanup result")
     finally:
-        if previous is not None:
-            signals.signal(signals.SIGINT, previous)
+        if owns_interrupts:
+            interrupts.stop()
 
 
 COMMAND_ENTRY = r"""
@@ -419,7 +435,7 @@ def foreground_group(fd, group, attrs=None):
         signals.signal(signals.SIGTTOU, handler)
 
 
-def gated_command(peer, buffer, workdir, environment, command, *, color=False):
+def gated_command(peer, buffer, workdir, environment, command, *, color=False, on_finished=None):
     read_fd, write_fd = os.pipe()
     child = None
     terminal = None
@@ -460,7 +476,10 @@ def gated_command(peer, buffer, workdir, environment, command, *, color=False):
                 # A native PTY delivers Ctrl+C to the command itself too.
                 continue
         finished = True
-        return child.returncode if child.returncode >= 0 else 128 - child.returncode
+        result = child.returncode if child.returncode >= 0 else 128 - child.returncode
+        if on_finished is not None:
+            on_finished(result)  # Before restoring the PTY foreground to the gate.
+        return result
     finally:
         if read_fd >= 0:
             os.close(read_fd)
@@ -487,8 +506,11 @@ def command_gate(path, plan, color, command, render, takeover):
     with socket.socket(socket.AF_UNIX) as peer:
         connected = False
         status = None
+        waiting_for_cleanup = False
         buffer = bytearray()
         interrupt_timeout = plan.get("cleanup_timeout") if sys.stdin.isatty() else None
+        cleanup_notice = plan.get("cleanup_notice")
+        interrupts = CleanupInterrupts(interrupt_timeout)
         try:
             deadline = time.monotonic() + 20
             while True:
@@ -500,8 +522,6 @@ def command_gate(path, plan, color, command, render, takeover):
                         raise
                     time.sleep(.025)
             connected = True
-            if interrupt_timeout is not None and "cleanup_notice" in plan:
-                announce_gate_cleanup(plan["cleanup_notice"])
             peer.setblocking(False)
             live = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
             if not live:
@@ -529,7 +549,8 @@ def command_gate(path, plan, color, command, render, takeover):
                     environment = {k: v for k, v in (references | runtime_env | env | expanded).items()
                                    if v is not None}
                     try:
-                        status = gated_command(peer, buffer, workdir, environment, command, color=color and live)
+                        status = gated_command(peer, buffer, workdir, environment, command, color=color and live,
+                                               on_finished=interrupts.start)
                     except CommandStateUnknown:
                         peer.sendall(packet("unconfirmed", None))
                     else:
@@ -538,7 +559,12 @@ def command_gate(path, plan, color, command, render, takeover):
                 return receive_cleanup(peer, buffer)
             else:
                 raise ValueError("Invalid setup result")
+            waiting_for_cleanup = True
+            return receive_cleanup(peer, buffer, interrupted=status == 130,
+                                   cleanup_notice=cleanup_notice, interrupts=interrupts)
         except KeyboardInterrupt:
+            if waiting_for_cleanup and interrupt_timeout is None:
+                raise
             if status == 130:
                 raise CleanupAbandoned("[cancelled]") from None
             # Keep a single stop owner. A native signal tells the owner to
@@ -554,11 +580,12 @@ def command_gate(path, plan, color, command, render, takeover):
                 if not connected:
                     return 130  # The signalled owner is responsible for release.
                 peer.setblocking(True)
-                return receive_cleanup(peer, buffer, cancelling=True, interrupt_timeout=interrupt_timeout)
+                return receive_cleanup(peer, buffer, cancelling=True,
+                                       cleanup_notice=cleanup_notice, interrupts=interrupts)
             except KeyboardInterrupt:
                 raise CleanupAbandoned("[cancelled]") from None
-        # Keep the channel alive until the setup owner has completed cleanup.
-        return receive_cleanup(peer, buffer, interrupt_timeout=interrupt_timeout, interrupted=status == 130)
+        finally:
+            interrupts.stop()
 
 
 def announce_gate_cleanup(notice, *, abandoned=False):

@@ -160,6 +160,37 @@ class ParallelSSH(unittest.TestCase):
             self.assertEqual(ssh_pipeline.command_gate_main(render), 130)
         self.assertEqual(notice.call_count, 1)
 
+    def test_first_pty_interrupt_after_payload_keeps_actual_status(self):
+        render = Mock(return_value=([], ["run", "/", {}, {}, {}]))
+
+        def finish(*_, on_finished=None, **__):
+            if on_finished is not None:
+                on_finished(23)
+            signal.raise_signal(signal.SIGINT)
+            return 23
+
+        with (patch.object(sys, "argv", ["gate", "/socket", "0", '{"cleanup_timeout":120}', "cmd"]),
+              patch.object(ssh_pipeline.sys, "stdin", Mock(isatty=Mock(return_value=True))),
+              patch.object(ssh_pipeline.socket, "socket") as factory,
+              patch.object(ssh_pipeline, "gated_command", side_effect=finish),
+              patch.object(ssh_pipeline, "signal_owner") as signal_owner,
+              patch.object(ssh_pipeline, "receive", return_value=["status", 23])):
+            self.assertEqual(ssh_pipeline.command_gate_main(render), 23)
+        factory.return_value.__enter__.return_value.sendall.assert_called_once_with(packet("exit", 23))
+        signal_owner.assert_not_called()
+
+    def test_non_pty_cleanup_interrupt_does_not_relay_a_setup_signal(self):
+        with (patch.object(sys, "argv", ["gate", "/socket", "0", '{"cleanup_timeout":120}', "cmd"]),
+              patch.object(ssh_pipeline.sys, "stdin", Mock(isatty=Mock(return_value=False))),
+              patch.object(ssh_pipeline.socket, "socket"),
+              patch.object(ssh_pipeline, "gated_command", return_value=0),
+              patch.object(ssh_pipeline, "receive_cleanup", side_effect=KeyboardInterrupt),
+              patch.object(ssh_pipeline, "pipeline_stderr"),
+              patch.object(ssh_pipeline, "signal_owner") as relay):
+            render = Mock(return_value=([], ["run", "/", {}, {}, {}]))
+            self.assertEqual(ssh_pipeline.command_gate_main(render), 130)
+        relay.assert_not_called()
+
     def test_pty_gate_waits_after_first_cleanup_interrupt_only(self):
         for payload_status, interrupts, result in ((0, 1, 0), (0, 2, 130), (130, 1, 130)):
             responses = iter([None] * interrupts + [["status", payload_status]])
