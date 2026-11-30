@@ -310,9 +310,26 @@ class Protocol(unittest.TestCase):
                       patch.object(worker, "Allocation", return_value=backend)):
                     self.assertEqual(worker.main(), 0 if visible else 1)
                 if visible:
-                    backend.stop.assert_called_once_with("own-vm")
+                    backend.stop.assert_called_once_with("own-vm", timeout=10)
                 else:
                     backend.stop.assert_not_called()
+
+    def test_stop_retries_transient_preflight_failures(self):
+        backend = Mock()
+        transient = worker.Failure("temporarily unavailable", retry=True, delay=.5)
+        backend.assignments.side_effect = [transient, {"own-vm"}]
+        with (patch.object(worker.sys, "argv", ["worker", "--stop", "own-vm"]),
+              patch.object(worker.sys, "stdin", io.StringIO("a" * 64)),
+              patch.object(worker, "connect", side_effect=[transient, (None, None)]) as connect,
+              patch.object(worker, "release_grant", return_value="b" * 64),
+              patch.object(worker, "Allocation", return_value=backend),
+              patch.object(worker, "sleep") as sleep):
+            self.assertEqual(worker.main(), 0)
+        self.assertEqual(connect.call_count, 2)
+        self.assertEqual(backend.assignments.call_count, 2)
+        self.assertEqual([item.args[0] for item in sleep.call_args_list], [.5, .5])
+        self.assertEqual(backend.stop.call_args.args, ("own-vm",))
+        self.assertEqual(backend.stop.call_count, 1)
 
     def test_cancellation_does_not_reconcile_before_server_holdoff(self):
         backend = worker.Allocation(None, "NONE", "DEFAULT", False)

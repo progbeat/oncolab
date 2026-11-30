@@ -243,6 +243,29 @@ class VolumeLifecycleTests(unittest.TestCase):
                     self.assertEqual(export.call_args.args[-1],
                                      ["--exclude", r"/.local/state\[one\]/oncolab/volumes/**"])
 
+    def test_interruption_aborts_readiness_before_joining_workers(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        pool = Mock(spec=ThreadPoolExecutor)
+        pool.submit.return_value.result.side_effect = KeyboardInterrupt
+
+        def expect_cancel(**kwargs):
+            _, cancelled = pool.submit.call_args.args
+            self.assertTrue(cancelled.is_set())
+            self.assertTrue(kwargs["cancel_futures"])
+
+        pool.shutdown.side_effect = expect_cancel
+        with tempfile.TemporaryDirectory() as name:
+            volume = {"source": name, "target": "/mnt/data", "read_only": True}
+            with (patch.dict("os.environ", {"XDG_STATE_HOME": name}),
+                  patch("oncolab.volumes.shutil.which", return_value="/rclone"),
+                  patch("oncolab.volumes.Export"),
+                  patch("oncolab.volumes.ThreadPoolExecutor", return_value=pool)):
+                with self.assertRaises(KeyboardInterrupt):
+                    with LocalVolumes({"home": volume}, False):
+                        self.fail("cancelled volume was admitted")
+        pool.shutdown.assert_called_once()
+
     def test_state_filter_uses_the_spelling_rclone_sees_on_disk(self):
         with tempfile.TemporaryDirectory() as name:
             source = Path(name).resolve()

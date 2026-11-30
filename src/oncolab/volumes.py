@@ -18,7 +18,7 @@ from math import isfinite
 from importlib.resources import files
 from pathlib import Path
 from tempfile import mkdtemp
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 
 from .allocation import write_diagnostic
 from .config import directory_span
@@ -126,7 +126,7 @@ class Export:
                 env={key: value for key, value in os.environ.items() if not key.startswith("RCLONE_")},
             )
 
-    def wait_ready(self):
+    def wait_ready(self, cancelled):
         params = {"type": "nfs", "fs": self.volume["source"], "addr": "127.0.0.1:0"}
         if self.cache is None:
             params["read_only"] = True
@@ -134,11 +134,11 @@ class Export:
             params["vfs_cache_mode"] = "full"
         deadline = time.monotonic() + 8
         problem = "RC socket did not become available"
-        while self.process.poll() is None and time.monotonic() < deadline:
+        while not cancelled.is_set() and self.process.poll() is None and time.monotonic() < deadline:
             try:
                 server = self.rc("serve/start", params)
             except (FileNotFoundError, ConnectionRefusedError):
-                time.sleep(.05)
+                cancelled.wait(.05)
                 continue
             except (OSError, ValueError, http.client.HTTPException) as exc:
                 problem = str(exc)
@@ -150,6 +150,8 @@ class Export:
                 return
             problem = "invalid serve/start response"
             break
+        if cancelled.is_set():
+            return
         raise OSError(f"Could not start local NFS export ({problem}). "
                       "Install rclone 1.76.0 or newer with NFS support on this computer.")
 
@@ -251,9 +253,14 @@ class LocalVolumes:
                     name: {**export.volume, "cache": export.cache.name}
                     for name, export in self.exports.items() if export.cache is not None
                 }, indent=2) + "\n")
-            with ThreadPoolExecutor() as workers:
-                for startup in [workers.submit(export.wait_ready) for export in self.exports.values()]:
+            cancelled = Event()
+            workers = ThreadPoolExecutor()
+            try:
+                for startup in [workers.submit(export.wait_ready, cancelled) for export in self.exports.values()]:
                     startup.result()
+            finally:
+                cancelled.set()
+                workers.shutdown(cancel_futures=True)
             if self.state:
                 for ex in self.exports.values():
                     if not ex.volume["read_only"]:
