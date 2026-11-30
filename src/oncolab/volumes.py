@@ -281,9 +281,12 @@ class LocalVolumes:
         self.dispatched = False
         self.state = None
         self.temporary = None
+        self.pending_transport = None
+        self.vm_released = False
         self.kept_transport = None
         self.forwarded_flush_port = None
         self.cleanup_notice_token = secrets.token_urlsafe(24)
+        self.gate_handles_cleanup = Event()
         self.abandoned_cleanup = Event()
         self.forwarded_exports = {}
         self.recovery_command = None
@@ -340,12 +343,12 @@ class LocalVolumes:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 path = self.path.removeprefix("/")
-                if path.startswith("abandon/"):
-                    if not secrets.compare_digest(path.removeprefix("abandon/").encode(),
-                                                  volumes.cleanup_notice_token.encode()):
+                action, _, notice_token = path.partition("/")
+                if action in {"gate-ready", "gate-abandoned"}:
+                    if not secrets.compare_digest(notice_token.encode(), volumes.cleanup_notice_token.encode()):
                         self.send_error(404)
                         return
-                    volumes.abandoned_cleanup.set()
+                    (volumes.abandoned_cleanup if action == "gate-abandoned" else volumes.gate_handles_cleanup).set()
                     self.send_response(204)
                     self.end_headers()
                     return
@@ -449,8 +452,31 @@ class LocalVolumes:
         try:
             yield str(directory)
         finally:
-            if directory != self.kept_transport:
+            if self.pending_transport is None and directory != self.kept_transport:
                 shutil.rmtree(directory, ignore_errors=True)
+
+    def defer_transport(self, ssh, target, directory, close):
+        if not self.unconfirmed:
+            return False
+        # Keep the mux path and the host exports until the launcher checks
+        # whether this VM was released. Do not publish a recovery lease yet.
+        self.pending_transport = (ssh, target, directory, close)
+        return True
+
+    def _finish_transport(self):
+        if self.pending_transport is None:
+            return
+        ssh, target, directory, close = self.pending_transport
+        self.pending_transport = None
+        try:
+            if not self.vm_released:
+                self.keep_transport(ssh, target, directory)
+        finally:
+            if self.kept_transport != Path(directory):
+                try:
+                    close(released=self.vm_released)
+                finally:
+                    shutil.rmtree(directory, ignore_errors=True)
 
     def keep_transport(self, ssh, target, directory):
         if not self.unconfirmed:
@@ -504,6 +530,12 @@ class LocalVolumes:
         return True
 
     def __exit__(self, *exc):
+        try:
+            self._finish_transport()
+        finally:
+            self._close_exports()
+
+    def _close_exports(self):
         try:
             if self.recovery_command is not None:
                 write_diagnostic(outcome("Volume recovery available",

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import asyncio
 import base64
 import io
@@ -975,7 +976,8 @@ target = "/mnt/work"
             ("command", 2, True, 255, True), ("command", 2, True, "interrupt", False),
             ("command", 2, True, "interrupt closing payload", False),
             ("command", 0, True, 255, False), ("pty-cancel", 2, False, 0, False),
-            ("early-130", 2, False, 0, False),
+            ("early-130", 2, False, 0, False), ("ready-130", 2, False, 0, False),
+            ("abandoned-255", 2, False, 0, False), ("late-abandon", 2, False, 0, False),
         ):
             config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
             owner, client = Mock(poll=Mock(return_value=None)), Mock(poll=Mock(return_value=255))
@@ -984,13 +986,15 @@ target = "/mnt/work"
                 volumes.exports = {str(i): SimpleNamespace(volume={"read_only": False}, flushed=False)
                                    for i in range(writable)}
                 volumes.tokens = volumes.exports
-                if stage == "pty-cancel":
+                if stage == "ready-130":
+                    volumes.gate_handles_cleanup.set()
+                if stage in {"pty-cancel", "abandoned-255"}:
                     volumes.abandoned_cleanup.set()
             order = []
             waits = []
             clock = 100
             finish = clock + max(8, writable * 80)
-            payload_status = 130 if stage in {"pty-cancel", "early-130"} else 255
+            payload_status = 130 if stage in {"pty-cancel", "early-130", "ready-130"} else 255
 
             if cancel_status:
                 client.poll.side_effect = lambda: 255 if client.terminate.called else None
@@ -1022,6 +1026,8 @@ target = "/mnt/work"
                 if timeout is None:
                     return 143
                 waits.append(timeout)
+                if stage == "late-abandon" and len(waits) == 1:
+                    volumes.abandoned_cleanup.set()
                 if finish > clock + timeout:
                     clock += timeout
                     raise subprocess.TimeoutExpired("owner", timeout)
@@ -1056,14 +1062,15 @@ target = "/mnt/work"
                     return cli.run_session("vm", config, None, None, ["true"], False, False, False,
                                            cli.Dispatch(volumes), volumes=volumes)
 
-                if interrupted:
-                    with self.assertRaises(KeyboardInterrupt):
-                        run()
-                else:
-                    self.assertEqual(run(), payload_status)
-                if stage == "pty-cancel":
-                    # No long wait after a remote abort or completed result.
-                    self.assertEqual(waits, [2, 5])
+                with volumes if volumes else nullcontext():
+                    if interrupted:
+                        with self.assertRaises(KeyboardInterrupt):
+                            run()
+                    else:
+                        self.assertEqual(run(), payload_status)
+                if stage in {"pty-cancel", "ready-130", "abandoned-255", "late-abandon"}:
+                    # No long wait after known completion or abandonment.
+                    self.assertEqual(waits, [1, 2, 5] if stage == "late-abandon" else [2, 5])
                     self.assertEqual(order, ["close"])
                     continue
                 expected = (["close"] if stage in {"setup", "refused"} else ["cancel", "flushed", "close"]

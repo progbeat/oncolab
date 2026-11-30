@@ -11,6 +11,7 @@ import select
 import signal as signals
 import subprocess as sp
 import sys
+import termios
 import time
 
 if __package__:
@@ -370,10 +371,12 @@ def stop_gate_command(child):
         raise CommandStateUnknown("Could not confirm that the command stopped") from exc
 
 
-def foreground_group(fd, group):
+def foreground_group(fd, group, attrs=None):
     handler = signals.signal(signals.SIGTTOU, signals.SIG_IGN)
     try:
         os.tcsetpgrp(fd, group)
+        if attrs is not None:
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
     finally:
         signals.signal(signals.SIGTTOU, handler)
 
@@ -382,7 +385,7 @@ def gated_command(peer, buffer, workdir, environment, command, *, color=False):
     read_fd, write_fd = os.pipe()
     child = None
     terminal = None
-    old_group = None
+    terminal_state = None
     finished = False
     try:
         # Python and its loader must not see user variables or cwd until
@@ -400,10 +403,10 @@ def gated_command(peer, buffer, workdir, environment, command, *, color=False):
         if sys.stdin.isatty():
             terminal = sys.stdin.fileno()
             try:
-                old_group = os.tcgetpgrp(terminal)
+                terminal_state = os.tcgetpgrp(terminal), termios.tcgetattr(terminal)
                 foreground_group(terminal, child.pid)
-            except OSError:
-                old_group = None
+            except (OSError, termios.error):
+                terminal_state = None
         admission = os.fdopen(write_fd, "wb")
         write_fd = -1
         with admission:
@@ -428,16 +431,17 @@ def gated_command(peer, buffer, workdir, environment, command, *, color=False):
         try:
             if child is not None and not finished:
                 stop_gate_command(child)
-                if old_group is not None:
+                if terminal_state is not None:
                     # Interactive shells can move jobs into other process
                     # groups. Do not tear down mounts on an external abort
                     # unless we can prove the whole terminal session is idle.
                     raise CommandStateUnknown("Could not confirm that the interactive command stopped")
         finally:
-            if old_group is not None:
+            if terminal_state is not None:
                 try:
-                    foreground_group(terminal, old_group)
-                except OSError:
+                    # The payload may leave the PTY in a mode that no longer signals Ctrl+C.
+                    foreground_group(terminal, *terminal_state)
+                except (OSError, termios.error):
                     pass
 
 
@@ -458,6 +462,8 @@ def command_gate(path, plan, color, command, render, takeover):
                         raise
                     time.sleep(.025)
             connected = True
+            if interrupt_timeout is not None and "cleanup_notice" in plan:
+                announce_gate_cleanup(plan["cleanup_notice"])
             peer.setblocking(False)
             live = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
             if not live:
@@ -517,15 +523,16 @@ def command_gate(path, plan, color, command, render, takeover):
         return receive_cleanup(peer, buffer, interrupt_timeout=interrupt_timeout, interrupted=status == 130)
 
 
-def notify_abandoned_cleanup(notice):
+def announce_gate_cleanup(notice, *, abandoned=False):
     if notice is None:
         return
     port, token = notice
     client = http.client.HTTPConnection("127.0.0.1", port, timeout=.5)
     try:
-        # This acknowledges an already delivered native interrupt; it does
-        # not signal the owner or open an additional SSH exec channel.
-        client.request("POST", f"/abandon/{token}")
+        # Establish that the native gate owns its cleanup wait. No signal
+        # is relayed here and no additional SSH exec is opened.
+        action = "gate-abandoned" if abandoned else "gate-ready"
+        client.request("POST", f"/{action}/{token}")
         client.getresponse().close()
     except (OSError, http.client.HTTPException):
         pass
@@ -548,7 +555,7 @@ def command_gate_main(render):
         return command_gate(path, plan, color == "1", command, render, takeover)
     except CleanupAbandoned as exc:
         try:
-            notify_abandoned_cleanup(plan.get("cleanup_notice"))
+            announce_gate_cleanup(plan.get("cleanup_notice"), abandoned=True)
             cancellation_notice(str(exc))
         except KeyboardInterrupt:
             pass

@@ -847,15 +847,15 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         channels = CopyChannels() if volumes and volumes.tokens and (sources or groups) else None
         channel_options = {"channels": channels} if channels else {}
 
-        def close_master(*, recover=False):
+        def close_master(*, recover=False, released=False):
             nonlocal master_closed
             if master_closed:
                 return
-            master_closed = True
-            if recover and volumes and volumes.keep_transport(ssh, target, tmp):
+            if recover and volumes and volumes.defer_transport(ssh, target, tmp, close_master):
                 return
+            master_closed = True
             try:
-                if pending:
+                if pending and not released:
                     # The runner claims these names by rename; never remove active files.
                     command = shlex.join(["rm", "-f", "--", *pending])
                     try:
@@ -903,6 +903,22 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             with suppress(sp.TimeoutExpired):
                 owner.wait(timeout=timeout)
             return max(0, deadline - monotonic())
+
+        def wait_for_owner_after_payload(status, refused):
+            short_grace = 25 if refused else 2
+            if not volumes or not volumes.has_unflushed_writes:
+                return owner.wait(timeout=short_grace)
+            deadline = monotonic() + cleanup_timeout()
+            while (remaining := deadline - monotonic()) > 0:
+                if volumes.abandoned_cleanup.is_set() or (status == 130 and volumes.gate_handles_cleanup.is_set()):
+                    return owner.wait(timeout=min(remaining, short_grace))
+                # A delayed acknowledgement should still end the grace;
+                # never infer abandonment from an uncorroborated SSH loss.
+                try:
+                    return owner.wait(timeout=min(1, remaining))
+                except sp.TimeoutExpired:
+                    pass
+            return None
 
         def cancel_owner(close_payload=None):
             nonlocal cancel_attempted
@@ -1062,17 +1078,9 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 if volumes:
                     volumes.close_mount_admission()
                 try:
-                    # A rejected payload can't join the gate. Let the owner
-                    # time out and clean up before closing its transport.
-                    # A vanished command channel can leave the owner flushing
-                    # volumes over the still-working shared transport.
-                    grace = 25 if refused else 2
-                    # A deliberate gate abort is not a vanished channel.
-                    # Don't restart its cleanup grace.
-                    if volumes and volumes.has_unflushed_writes:
-                        if status != 130 or not volumes.abandoned_cleanup.is_set():
-                            grace = cleanup_timeout()
-                    owner_status = owner.wait(timeout=grace)
+                    # Give the detached owner a chance to finish on the
+                    # still-working transport even after payload channel loss.
+                    owner_status = wait_for_owner_after_payload(status, refused)
                 except sp.TimeoutExpired:
                     owner_status = None
                 except KeyboardInterrupt:
@@ -1463,7 +1471,10 @@ def execute(args, command, config, ini, known_hosts, copies, task_groups, termin
         endpoint, grant = vm if vm else vm_record(name, store)
         if not dispatch.remote or (cancelled and status == 130 and dispatch.phase is Phase.SETUP):
             release(name, store, debug=args.debug)
-        if not confirm_release(endpoint, grant):
+        if confirm_release(endpoint, grant):
+            if volumes:
+                volumes.vm_released = True
+        else:
             with suppress(KeyboardInterrupt):
                 write_diagnostic(outcome("VM release unconfirmed", endpoint_hint(endpoint), color=color))
     if cancelled:

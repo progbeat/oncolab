@@ -161,9 +161,12 @@ class VolumeLifecycleTests(unittest.TestCase):
                 local.start_flush_listener()
             except PermissionError:
                 self.skipTest("sandbox prevents loopback listener")
-            ssh_pipeline.notify_abandoned_cleanup([local.flush_port, "wrong"])
+            ssh_pipeline.announce_gate_cleanup([local.flush_port, "wrong"])
+            self.assertFalse(local.gate_handles_cleanup.is_set())
+            ssh_pipeline.announce_gate_cleanup([local.flush_port, local.cleanup_notice_token])
+            self.assertTrue(local.gate_handles_cleanup.is_set())
             self.assertFalse(local.abandoned_cleanup.is_set())
-            ssh_pipeline.notify_abandoned_cleanup([local.flush_port, local.cleanup_notice_token])
+            ssh_pipeline.announce_gate_cleanup([local.flush_port, local.cleanup_notice_token], abandoned=True)
             self.assertTrue(local.abandoned_cleanup.is_set())
 
     def test_nfs_port_comes_from_the_local_rc_response(self):
@@ -344,6 +347,70 @@ class VolumeLifecycleTests(unittest.TestCase):
                 Path(directory).rmdir()
 
 
+    def test_live_recovery_requires_release_to_be_unconfirmed(self):
+        for released in (True, False):
+            with self.subTest(released=released), tempfile.TemporaryDirectory() as name:
+                root = Path(name)
+                state = root / "state"
+                state.mkdir()
+                dirty = state / "dirty.bin"
+                dirty.write_bytes(b"unconfirmed")
+                metadata = state / "transport.json"
+                profile = root / "config.toml"
+                profile.touch()
+                local = LocalVolumes({}, False)
+                local.state = state
+                export = Mock(flushed=False, leased=False, cache=state, rc_path=root / "rclone.sock", port=8100)
+                export.process.pid = 123
+                local.exports = {"data": export}
+                local.tokens = {"token": export}
+                local.forwarded_exports = {"data": 9100}
+                local.stack.callback(export.close)
+                mux = []
+                published_before_confirmation = []
+
+                def ssh(argv, **kwargs):
+                    if "-O" in argv:
+                        mux.append((argv[argv.index("-O") + 1], Path(argv[argv.index("-S") + 1]).parent))
+                    return subprocess.CompletedProcess(argv, 0, stdout=b"")
+
+                def confirm(*_):
+                    published_before_confirmation.append(metadata.exists())
+                    return released
+
+                with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
+                      patch("sys.argv", ["oncolab", "--config", str(profile), "-v", f"{root}:/mnt/data", "--", "true"]),
+                      patch.object(cli, "LocalVolumes", return_value=local),
+                      patch.object(local, "setup", side_effect=lambda _ssh, _target, steps, *_a, **_kw: steps),
+                      patch.object(cli, "allocate", return_value=("vm", 0)),
+                      patch.object(cli, "vm_record", return_value=("vm-id", "grant")),
+                      patch.object(cli, "confirm_release", side_effect=confirm),
+                      patch.object(cli, "ssh_options", return_value=(["colab", "ssh"], [], None)),
+                      patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+                      patch.object(cli, "call_command_ssh", return_value=(125, b"", False)),
+                      patch.object(cli.sp, "run", side_effect=ssh),
+                      patch.object(cli.sp, "Popen") as timer,
+                      patch("oncolab.volumes.write_diagnostic") as diagnostic,
+                      patch.object(cli, "write_diagnostic", diagnostic)):
+                    self.assertEqual(cli.main(), 125)
+                try:
+                    self.assertEqual(dirty.read_bytes(), b"unconfirmed")
+                    self.assertEqual(metadata.is_file(), not released)
+                    self.assertEqual(published_before_confirmation, [False])
+                    export.close.assert_called_once()
+                    self.assertEqual(export.lease.call_count, int(not released))
+                    self.assertEqual(timer.call_count, int(not released))
+                    self.assertEqual([operation for operation, _ in mux], ["exit" if released else "check"])
+                    self.assertEqual(mux[0][1].is_dir(), not released)
+                    output = " ".join(c.args[0] for c in diagnostic.call_args_list)
+                    self.assertIn("Volume writes unconfirmed", output)
+                    self.assertEqual("VM release unconfirmed" in output, not released)
+                    self.assertEqual("Reconnect with:" in output, not released)
+                finally:
+                    for _, directory in mux:
+                        if directory.is_dir():
+                            directory.rmdir()
+
     def test_cancelling_copies_stops_existing_and_late_channels(self):
         channels = CopyChannels()
         existing, late = Mock(), Mock()
@@ -359,7 +426,7 @@ class VolumeLifecycleTests(unittest.TestCase):
         local = LocalVolumes({}, False)
         local.tokens = {"token": Mock(flushed=False)}
         local.setup = Mock(side_effect=lambda _ssh, _target, steps, _private, *, conditional: steps)
-        local.keep_transport = Mock(return_value=True)
+        local.keep_transport = Mock(return_value=False)
 
         def pending_copy(*_args, channels=None, **_kwargs):
             with channels.track(stopped.set):
@@ -379,14 +446,17 @@ class VolumeLifecycleTests(unittest.TestCase):
               patch.object(cli, "upload_tasks", side_effect=pending_copy),
               patch.object(cli, "call_command_ssh", side_effect=failed_teardown),
               patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
-            self.assertEqual(cli.run_session(
-                "vm", config, None, None, ["true"], False, False, False, cli.Dispatch(local),
-                task_copies={"reader": [(Path("/fixture"), "-", 0o600)]}, volumes=local,
-            ), 125)
-        self.assertTrue(local.unconfirmed)
-        self.assertTrue(stopped.is_set())
-        local.keep_transport.assert_called_once()
-        self.assertFalse(any("-O" in c.args[0] and "exit" in c.args[0] for c in run.call_args_list))
+            with local:
+                self.assertEqual(cli.run_session(
+                    "vm", config, None, None, ["true"], False, False, False, cli.Dispatch(local),
+                    task_copies={"reader": [(Path("/fixture"), "-", 0o600)]}, volumes=local,
+                ), 125)
+                self.assertTrue(stopped.is_set())
+                local.keep_transport.assert_not_called()
+                self.assertFalse(any("-O" in c.args[0] and "exit" in c.args[0] for c in run.call_args_list))
+            local.keep_transport.assert_called_once()
+            self.assertIn("exit", run.call_args.args[0])
+            self.assertFalse(Path(local.keep_transport.call_args.args[2]).exists())
 
     def test_recovery_keeps_writable_export_if_another_export_stopped(self):
         with tempfile.TemporaryDirectory() as name:

@@ -156,7 +156,7 @@ class ParallelSSH(unittest.TestCase):
               patch.object(ssh_pipeline, "gated_command", side_effect=KeyboardInterrupt),
               patch.object(ssh_pipeline, "signal_owner", side_effect=KeyboardInterrupt),
               patch.object(ssh_pipeline, "pipeline_stderr"),
-              patch.object(ssh_pipeline, "notify_abandoned_cleanup") as notice):
+              patch.object(ssh_pipeline, "announce_gate_cleanup") as notice):
             self.assertEqual(ssh_pipeline.command_gate_main(render), 130)
         self.assertEqual(notice.call_count, 1)
 
@@ -169,7 +169,7 @@ class ParallelSSH(unittest.TestCase):
                   patch.object(ssh_pipeline.socket, "socket"),
                   patch.object(ssh_pipeline, "gated_command", return_value=payload_status),
                   patch.object(ssh_pipeline, "pipeline_stderr"),
-                  patch.object(ssh_pipeline, "notify_abandoned_cleanup") as notice,
+                  patch.object(ssh_pipeline, "announce_gate_cleanup") as notice,
                   patch.object(ssh_pipeline, "receive",
                                side_effect=[KeyboardInterrupt] * interrupts + [["status", payload_status]]) as receive):
                 render = Mock(return_value=([], ["run", "/", {}, {}, {}]))
@@ -183,7 +183,7 @@ class ParallelSSH(unittest.TestCase):
               patch.object(ssh_pipeline, "gated_command", return_value=130),
               patch.object(ssh_pipeline, "signal_owner") as relay,
               patch.object(ssh_pipeline, "pipeline_stderr"),
-              patch.object(ssh_pipeline, "notify_abandoned_cleanup") as notice):
+              patch.object(ssh_pipeline, "announce_gate_cleanup") as notice):
             factory.return_value.__enter__.return_value.sendall.side_effect = KeyboardInterrupt
             render = Mock(return_value=([], ["run", "/", {}, {}, {}]))
             self.assertEqual(ssh_pipeline.command_gate_main(render), 130)
@@ -250,7 +250,7 @@ class ParallelSSH(unittest.TestCase):
     def test_completed_exit_status_does_not_mark_abandoned_cleanup(self):
         with (patch.object(sys, "argv", ["gate", "/socket", "0", "{}", "cmd"]),
               patch.object(ssh_pipeline, "command_gate", return_value=254),
-              patch.object(ssh_pipeline, "notify_abandoned_cleanup") as notice):
+              patch.object(ssh_pipeline, "announce_gate_cleanup") as notice):
             self.assertEqual(ssh_pipeline.command_gate_main(None), 254)
         notice.assert_not_called()
 
@@ -347,39 +347,62 @@ class ParallelSSH(unittest.TestCase):
                 self.assertTrue(terminal.getvalue().startswith(prefix + "[Setup channel closed]"))
                 self.assertEqual(terminal.getvalue().count("\x1b[A"), 1)
 
-    def test_native_pty_delivers_ctrl_c_to_admitted_foreground_group(self):
+    def test_native_pty_delivers_ctrl_c_to_command_then_gate(self):
         owner, gate = socket.socketpair()
         pid, fd = pty.fork()
         if pid == 0:
             owner.close()
             gate_fd = gate.fileno()
             os.set_inheritable(gate_fd, True)
-            command = (
-                "import os, socket, sys; from oncolab.ssh_pipeline import gated_command; "
-                "gate = socket.socket(fileno=int(sys.argv[1])); "
-                "print('EXIT', gated_command(gate, bytearray(), '/', dict(os.environ), "
-                "[sys.executable, '-c', "
-                "'import os,time; assert os.tcgetpgrp(0) == os.getpgrp(); "
-                "print(\"command ready\",flush=True); time.sleep(60)'])); "
-            )
-            os.execv(sys.executable, [sys.executable, "-c", command, str(gate_fd)])
+            command = """
+import os, socket, sys, time
+from oncolab.ssh_pipeline import gated_command
+
+with socket.socket(fileno=int(sys.argv[1])) as gate:
+    status = gated_command(gate, bytearray(), '/', dict(os.environ), [sys.executable, '-c', sys.argv[2]])
+    try:
+        print('EXIT', status, flush=True)
+        time.sleep(60)
+    except KeyboardInterrupt:
+        print('cleanup interrupted', flush=True)
+"""
+            payload = """
+import os, termios, time
+
+assert os.tcgetpgrp(0) == os.getpgrp()
+try:
+    print('command ready', flush=True)
+    time.sleep(60)
+except KeyboardInterrupt:
+    attrs = termios.tcgetattr(0)
+    attrs[3] &= ~termios.ISIG
+    termios.tcsetattr(0, termios.TCSANOW, attrs)
+    raise
+"""
+            os.execv(sys.executable, [sys.executable, "-c", command, str(gate_fd), payload])
         gate.close()
         output = bytearray()
+
+        def wait_for(marker):
+            deadline = time.monotonic() + 6
+            while marker not in output and time.monotonic() < deadline:
+                if select.select([fd], [], [], .1)[0]:
+                    data = os.read(fd, 65536)
+                    if not data:
+                        break
+                    output.extend(data)
+            self.assertIn(marker, output)
+
         try:
             owner.settimeout(6)
-            owner_input = owner.makefile("rb")
-            self.assertEqual(json.loads(owner_input.readline())[0], "started")
+            with owner.makefile("rb") as owner_input:
+                self.assertEqual(json.loads(owner_input.readline())[0], "started")
             owner.sendall(packet("go"))
-            sent = False
-            deadline = time.monotonic() + 8
-            while b"EXIT 130" not in output and time.monotonic() < deadline:
-                if not select.select([fd], [], [], .1)[0]:
-                    continue
-                output.extend(os.read(fd, 65536))
-                if not sent and b"command ready" in output:
-                    os.write(fd, b"\x03")
-                    sent = True
-            self.assertIn(b"EXIT 130", output)
+            wait_for(b"command ready")
+            os.write(fd, b"\x03")
+            wait_for(b"EXIT 130")
+            os.write(fd, b"\x03")
+            wait_for(b"cleanup interrupted")
         finally:
             owner.close()
             os.close(fd)
