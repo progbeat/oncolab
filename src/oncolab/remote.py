@@ -1038,7 +1038,8 @@ def main():
                 if owner and not lifecycle.interrupted:
                     command_dispatched = True
                     gate.send("run", os.getcwd(), runtime_env, command_env, profile_command_env)
-                    status = gate.receive_status(lambda: lifecycle.interrupted)
+                    status = gate.receive_status(lambda: lifecycle.interrupted,
+                                                 lambda: lifecycle.interrupt(SIGINT, None))
                 elif not owner and not lifecycle.interrupted:
                     takeover()
                     try:
@@ -1076,7 +1077,8 @@ def main():
         status = status or 1
     finally:
         lifecycle.command = None
-        setup_cancelled = lifecycle.interrupted == SIGINT and not command_dispatched
+        command_may_run = gate.command_admitted if gate is not None else command_dispatched
+        setup_cancelled = lifecycle.interrupted == SIGINT and not command_may_run
         if setup_cancelled:
             status = 130
         if gate is not None and gate.peer is not None and not command_dispatched:

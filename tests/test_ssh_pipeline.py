@@ -96,13 +96,44 @@ class ParallelSSH(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (-signal.SIGPIPE, b""))
 
     def test_owner_sends_only_one_cancel_when_start_is_in_flight(self):
-        gate = Mock()
-        child = Mock()
-        with (patch.object(ssh_pipeline, "receive", side_effect=[["started", [123, True]], ["exit", 130]]),
-              patch.object(ssh_pipeline, "CommandHandle", return_value=child)):
-            self.assertEqual(ssh_pipeline.SetupGate.receive_status(gate, lambda: signal.SIGINT), 130)
-        gate.send.assert_called_once_with("cancel")
-        child.close.assert_called_once()
+        for interrupt_on_receive in (False, True):
+            gate = Mock(command_admitted=False)
+            child = Mock()
+            interrupted = not interrupt_on_receive
+
+            def received(*args):
+                nonlocal interrupted
+                if receive.call_count > 1:
+                    return ["exit", 130]
+                interrupted = True
+                return ["started", [123, True]]
+
+            with (self.subTest(interrupt_on_receive=interrupt_on_receive),
+                  patch.object(ssh_pipeline, "receive", side_effect=received) as receive,
+                  patch.object(ssh_pipeline, "CommandHandle", return_value=child)):
+                self.assertEqual(ssh_pipeline.SetupGate.receive_status(gate, lambda: signal.SIGINT if interrupted else 0),
+                                 130)
+                gate.send.assert_called_once_with("cancel")
+                self.assertFalse(gate.command_admitted)
+                child.close.assert_called_once()
+
+    def test_owner_records_peer_cancel_before_command_admission(self):
+        gate = Mock(command_admitted=False)
+        cancelled = Mock()
+        with patch.object(ssh_pipeline, "receive", return_value=["cancelled", None]):
+            self.assertEqual(ssh_pipeline.SetupGate.receive_status(gate, lambda: False, cancelled), 130)
+        cancelled.assert_called_once_with()
+        self.assertFalse(gate.command_admitted)
+
+    def test_gate_relays_interrupt_between_setup_and_payload(self):
+        render = Mock(return_value=([], ["run", "/", {}, {}, {}]))
+        with (patch.object(ssh_pipeline.socket, "socket") as socket_factory,
+              patch.object(ssh_pipeline, "expand_profile_env", side_effect=KeyboardInterrupt),
+              patch.object(ssh_pipeline, "pipeline_stderr"),
+              patch.object(ssh_pipeline, "receive_cleanup", return_value=130)):
+            peer = socket_factory.return_value.__enter__.return_value
+            self.assertEqual(ssh_pipeline.command_gate("/unused", {}, False, ["true"], render, Mock()), 130)
+        peer.sendall.assert_called_once_with(ssh_pipeline.SETUP_CANCEL)
 
     def test_gate_loss_after_pty_admission_does_not_confirm_cleanup(self):
         gate = Mock()
@@ -113,6 +144,7 @@ class ParallelSSH(unittest.TestCase):
               self.assertRaises(ssh_pipeline.CommandStateUnknown)):
             ssh_pipeline.SetupGate.receive_status(gate, lambda: False)
         gate.send.assert_called_once_with("go")
+        self.assertTrue(gate.command_admitted)
         child.stop.assert_called_once()
         child.close.assert_called_once()
 

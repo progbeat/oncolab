@@ -61,6 +61,7 @@ class SetupGate:
             self.listener.close()
             raise
         self.peer = None
+        self.command_admitted = False
         self.pending = []
 
     async def accept(self):
@@ -83,7 +84,7 @@ class SetupGate:
         if self.peer is not None:
             self.peer.close()
 
-    def receive_status(self, interrupted):
+    def receive_status(self, interrupted, on_cancel=lambda: None):
         buffer = bytearray()
         child = None
         exited = False
@@ -100,15 +101,17 @@ class SetupGate:
                 if data is None:
                     continue
                 kind, value = data
-                if kind == "cancelled" and child is None:
+                if kind == "cancelled":
+                    on_cancel()
                     return 130
                 if kind == "started" and child is None:
                     pid, interactive = value
                     if type(interactive) is not bool:
                         raise ValueError("Invalid command terminal state")
                     child = CommandHandle(pid)
-                    interactive_admitted = interactive and cancel_at is None
-                    if cancel_at is None:
+                    if cancel_at is None and not interrupted():
+                        self.command_admitted = True
+                        interactive_admitted = interactive
                         self.send("go")
                 elif kind == "exit" and type(value) is int and 0 <= value <= 255:
                     exited = True
@@ -388,49 +391,48 @@ def command_gate(path, plan, color, command, render, takeover):
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(.025)
-        peer.setblocking(False)
         buffer = bytearray()
-        live = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
-
-        if not live:
-            takeover()
         try:
+            peer.setblocking(False)
+            live = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
+            if not live:
+                takeover()
             output, result = render(lambda run: observe_setup(run, peer, buffer, live), live, color,
                                     labels=plan.get("progress_labels", ()),
                                     idle=plan.get("terminal_handoff"), takeover=lambda: takeover(erase=False),
                                     setup=True, timings=plan.get("timings", False),
                                     summary_path=plan.get("summary_path"))
+            peer.setblocking(True)
+            for data in output:
+                pipeline_stderr(base64.b64decode(data))
+            kind, *args = result
+            if kind == "run":
+                workdir, runtime_env, env, profile_env = args
+                # References to PATH see this SSH session's original value.
+                references = os.environ | {k: v for k, v in runtime_env.items() if k != "PATH"}
+                try:
+                    expanded = expand_profile_env(profile_env, references, "launch.env")
+                except RuntimeError as exc:
+                    takeover()
+                    pipeline_stderr(f"[Command could not start] {exc}\n".encode())
+                    peer.sendall(packet("exit", 1))
+                else:
+                    environment = {k: v for k, v in (references | runtime_env | env | expanded).items()
+                                   if v is not None}
+                    try:
+                        status = gated_command(peer, buffer, workdir, environment, command, color=color and live)
+                    except CommandStateUnknown:
+                        peer.sendall(packet("unconfirmed", None))
+                    else:
+                        peer.sendall(packet("exit", status))
+            elif kind != "failed":
+                raise ValueError("Invalid setup result")
         except KeyboardInterrupt:
             takeover()
             pipeline_stderr(b"[cancelled]\n")
             peer.setblocking(True)
             peer.sendall(SETUP_CANCEL)
             return receive_cleanup(peer, buffer, cancelling=True)
-        peer.setblocking(True)
-        for data in output:
-            pipeline_stderr(base64.b64decode(data))
-        kind, *args = result
-        if kind == "run":
-            workdir, runtime_env, env, profile_env = args
-            # The setup PATH is still the launch default, but references to
-            # PATH must see the command SSH session's original value.
-            references = os.environ | {k: v for k, v in runtime_env.items() if k != "PATH"}
-            try:
-                expanded = expand_profile_env(profile_env, references, "launch.env")
-            except RuntimeError as exc:
-                takeover()
-                pipeline_stderr(f"[Command could not start] {exc}\n".encode())
-                peer.sendall(packet("exit", 1))
-                return receive_cleanup(peer, buffer)
-            environment = {k: v for k, v in (references | runtime_env | env | expanded).items() if v is not None}
-            try:
-                status = gated_command(peer, buffer, workdir, environment, command, color=color and live)
-            except CommandStateUnknown:
-                peer.sendall(packet("unconfirmed", None))
-            else:
-                peer.sendall(packet("exit", status))
-        elif kind != "failed":
-            raise ValueError("Invalid setup result")
         # Keep the channel alive until the setup owner has completed cleanup.
         return receive_cleanup(peer, buffer)
 
