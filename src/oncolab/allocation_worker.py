@@ -246,24 +246,25 @@ class Allocation:
         if not self.endpoint and not self.uncertain:
             return
         emit(label="Checking Colab VM…", detail="checking whether allocation completed")
-        if not self.endpoint:
-            # Allow late allocation to become visible, then reserve time
-            # for both release calls inside the supervisor's 11-second grace.
-            deadline = monotonic() + 5.5
-            while (remaining := deadline - monotonic()) > 0:
-                holdoff = self.reconcile_after - monotonic()
-                if holdoff >= remaining:
-                    break
-                if holdoff > 0:
-                    sleep(holdoff)
-                    continue
-                try:
-                    self.lookup(timeout=min(1.5, remaining))
-                except Failure:
-                    pass
-                if self.endpoint:
-                    break
-                sleep(max(0, min(.45, deadline - monotonic())))
+        if self.endpoint:
+            return self.stop(self.endpoint)
+        # Allow late allocation to become visible, then reserve time
+        # for both release calls inside the supervisor's 11-second grace.
+        deadline = monotonic() + 5.5
+        while (remaining := deadline - monotonic()) > 0:
+            holdoff = self.reconcile_after - monotonic()
+            if holdoff >= remaining:
+                break
+            if holdoff > 0:
+                sleep(holdoff)
+                continue
+            try:
+                self.lookup(timeout=min(1.5, remaining))
+            except Failure:
+                pass
+            if self.endpoint:
+                break
+            sleep(max(0, min(.45, deadline - monotonic())))
         if not self.endpoint:
             emit(error="Colab did not confirm a VM ID; no identified VM could be stopped.", unconfirmed=True)
             return

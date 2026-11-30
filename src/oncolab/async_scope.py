@@ -4,13 +4,23 @@ import asyncio
 _active = {}
 
 
+class _Scope:
+    def __init__(self):
+        self.task = asyncio.current_task()
+        self.cancelled = False
+
+
 async def run_interruptible(operation):
     loop = asyncio.get_running_loop()
-    _active[loop] = asyncio.current_task()
+    scope = _active[loop] = _Scope()
     try:
         return await operation()
     finally:
         _active.pop(loop, None)
+        # A nested await can swallow CancelledError. A recorded launcher
+        # signal must not become either phase success or a retryable error.
+        if scope.cancelled:
+            raise asyncio.CancelledError from None
 
 
 def cancel_active():
@@ -18,10 +28,9 @@ def cancel_active():
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return False
-    if (task := _active.get(loop)) is None:
+    if (scope := _active.get(loop)) is None:
         return False
-    # This handler runs on the loop thread. Cancel now so a coroutine
-    # cannot return a successful result before a queued cancel runs.
-    task.cancel()
+    scope.cancelled = True
+    scope.task.cancel()
     loop.call_soon_threadsafe(lambda: None)
     return True

@@ -95,9 +95,9 @@ def colab_python():
 def write_diagnostic(message, *, stream=None, end="\n"):
     stream = sys.stderr if stream is None else stream
     if stream is None:
-        return
+        return False
     data = (message + end).encode(getattr(stream, "encoding", None) or "utf-8", "replace")
-    diagnostic_bytes(data if len(data) <= 512 else data[:511] + b"\n", stream)
+    return diagnostic_bytes(data if len(data) <= 512 else data[:511] + b"\n", stream)
 
 
 def write_diagnostics(messages):

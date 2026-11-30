@@ -248,6 +248,24 @@ class Protocol(unittest.TestCase):
                          [("GET", "/assign")] * 3 + [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm"), ("GET", "/assignments")])
 
 
+    def test_known_vm_cleanup_leaves_time_for_both_release_requests(self):
+        backend = worker.Allocation(None, "NONE", "DEFAULT", False)
+        backend.endpoint = "own-vm"
+        attempts = []
+
+        def request(method, path, *, timeout, token=None):
+            attempts.append((method, path))
+            if path == "/assignments":
+                return {"assignments": []}
+            if timeout <= 1.5:
+                raise worker.Failure("release request timed out", retry=True, uncertain=method == "POST")
+            return {"token": "release"} if method == "GET" else {}
+
+        with patch.object(backend, "request", side_effect=request), patch.object(worker, "emit"):
+            backend.cleanup()
+        self.assertEqual(attempts, [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm"),
+                                   ("GET", "/assignments")])
+
     def test_release_retries_only_a_definitely_unsent_post(self):
         for uncertain in (False, True):
             with self.subTest(uncertain=uncertain):

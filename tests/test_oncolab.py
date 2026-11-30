@@ -867,6 +867,7 @@ target = "/mnt/work"
             stop.assert_awaited_once_with("original-vm", "a" * 64)
 
     def test_signal_at_async_phase_return_prevents_command_dispatch(self):
+        import asyncio
         import signal
 
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -878,6 +879,10 @@ target = "/mnt/work"
                 def retry(*args, **kwargs):
                     async def connected():
                         signal.raise_signal(number)
+                        try:
+                            await asyncio.sleep(0)
+                        except asyncio.CancelledError:
+                            pass  # A nested wait can consume cancellation on Python 3.11.
                         return True
 
                     cli.run_step("Connecting", connected, False, False)
@@ -942,6 +947,32 @@ target = "/mnt/work"
                 self.assertEqual(restored[3] & local_mode, original[3] & local_mode)
         finally:
             os.close(master)
+
+    def test_failed_handoff_output_does_not_authorize_cursor_takeover(self):
+        from contextlib import nullcontext
+
+        config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
+        with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
+              patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
+              patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+              patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+              patch.object(cli, "show_remote_handoff", return_value=False) as handoff,
+              patch.object(cli, "terminal_settings", return_value=nullcontext((None, None))),
+              patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)),
+              patch.object(cli, "call_command_ssh", return_value=(0, b"", False)) as launch):
+            self.assertEqual(cli.run_session("test", config, None, None, ["true"], False, True, False, Event()), 0)
+        handoff.assert_called_once()
+        arguments = shlex.split(launch.call_args.args[0][-1])
+        self.assertNotIn("terminal_handoff", json.loads(arguments[-2]))
+        self.assertIsNone(launch.call_args.kwargs["on_wait_cancel"])
+
+    def test_orderly_ssh_exit_keeps_its_own_terminal_settings(self):
+        stdin = SimpleNamespace(isatty=lambda: True, fileno=lambda: 1)
+        with (patch("sys.stdin", stdin), patch.object(cli.termios, "tcgetattr", return_value=[0] * 7),
+              patch.object(cli.termios, "tcsetattr") as restore):
+            with cli.terminal_settings(True, restore_if=lambda: False):
+                pass
+        restore.assert_not_called()
 
     def test_background_cleanup_does_not_change_foreground_terminal(self):
         stdin = SimpleNamespace(isatty=lambda: True, fileno=lambda: 1)

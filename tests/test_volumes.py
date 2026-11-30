@@ -370,6 +370,30 @@ class VolumeLifecycleTests(unittest.TestCase):
                         export.drain()
                 self.assertIs(export.flushed, valid)
 
+    def test_interrupt_at_mount_cleanup_keeps_a_possibly_dirty_cache(self):
+        config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            cache.mkdir()
+            marker = cache / "possibly-dirty"
+            marker.touch()
+            local = LocalVolumes({}, False)
+            local.state = cache
+            local.tokens = {"fixture": Mock(flushed=False)}
+            local.close_mount_admission = Mock(side_effect=KeyboardInterrupt)
+            with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
+                  patch.object(cli, "ssh_options", return_value=(["colab", "ssh"], [], None)),
+                  patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+                  patch.object(cli, "call_command_ssh", return_value=(125, b"", False)),
+                  patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)),
+                  patch("sys.stderr", new_callable=io.StringIO),
+                  self.assertRaises(KeyboardInterrupt)):
+                try:
+                    cli.run_session("vm", config, None, None, ["true"], False, False, False, Event(), volumes=local)
+                finally:
+                    local.__exit__(None, None, None)
+            self.assertTrue(marker.is_file())
+
     def test_failed_volume_teardown_cancels_pending_copy_and_closes_master(self):
         started, stopped = Event(), Event()
         local = LocalVolumes({}, False)

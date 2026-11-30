@@ -38,13 +38,13 @@ from .vm import VMSession
 
 
 @contextmanager
-def terminal_settings(enabled):
+def terminal_settings(enabled, *, restore_if=None):
     fd = sys.stdin.fileno() if enabled and sys.stdin.isatty() else None
     original = termios.tcgetattr(fd) if fd is not None else None
     try:
         yield fd, original
     finally:
-        if original is not None:
+        if original is not None and (restore_if is None or restore_if()):
             # Do not change settings owned by a foreground job, or let
             # SIGTTOU suspend cleanup if the foreground changes concurrently.
             foreground = True
@@ -280,7 +280,7 @@ def show_remote_handoff(color):
     if color:
         # Match the spinner (ansigray) and label (dim) of live progress.
         label = "\x1b[37m" + label[:1] + "\x1b[0;2m" + label[1:] + "\x1b[0m"
-    write_diagnostic(label, stream=sys.stdout)
+    return write_diagnostic(label, stream=sys.stdout)
 
 
 def erase_remote_handoff():
@@ -578,7 +578,8 @@ async def reverse_port(ssh, target, port):
     argv = [*ssh, "-o", "ProxyCommand=false", "-O", "forward",
             "-R", f"127.0.0.1:0:127.0.0.1:{port}", target]
     try:
-        result = await asyncio.wait_for(bootstrap_ssh(argv, b""), timeout=10)
+        async with asyncio.timeout(10):
+            result = await bootstrap_ssh(argv, b"")
     except TimeoutError:
         raise SSHBootstrapError(255, b"Connection timed out") from None
     if result.returncode:
@@ -654,8 +655,6 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
     if summary_path:
         config["summary_path"] = summary_path
     config.update(debug=debug, timings=timings, progress_labels=labels)
-    if live_payload:
-        config["terminal_handoff"] = STARTING_RUNNER
     parallel = os.environ.get("ONCOLAB_PARALLEL_SETUP", "1") == "1"
     python = ["uv", "run", "--no-project", "python3", "-c"]
     if parallel:
@@ -663,11 +662,8 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         protocol = files("oncolab").joinpath("ssh_pipeline.py").read_text()
         remote = protocol + "\n" + remote
         gate_code = embedded_gate(protocol, render_source)
-        command_plan = {key: config[key] for key in ("terminal_handoff", "progress_labels", "timings", "summary_path") if key in config}
+        command_plan = {key: config[key] for key in ("progress_labels", "timings", "summary_path") if key in config}
         command_plan.update(pipeline_role="command")
-        payload = shlex.join([*python, gate_code, control, str(int(color)), json.dumps(command_plan),
-                              *config["entrypoint"], *command])
-        config.pop("terminal_handoff", None)
         config.update(pipeline_role="setup", pipeline_control=control, pipeline_terminal=live_payload,
                       pipeline_dirs={path: {name: value for name, value in entries.items()
                                            if name not in ("env.json", "rclone.conf")}
@@ -809,11 +805,23 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
 
         owner_log = Path(tmp) / "owner-ssh.log"
 
+        def dispatch():
+            # A signal can interrupt either subprocess launch or cleanup.
+            # Preserve possibly dirty local caches before remote work starts.
+            if volumes:
+                volumes.dispatched = True
+            attempted.set()
+
+        def refuse_dispatch():
+            attempted.clear()
+            if volumes:
+                volumes.dispatched = False
+
         async def start_owner():
             nonlocal owner
             # The first exec publishes its socket; setup can then overlap the
             # config transfer and the second exec as before.
-            attempted.set()
+            dispatch()
             owner_code = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config)])
             try:
                 owner = sp.Popen(
@@ -823,11 +831,12 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     stdin=sp.PIPE, stdout=sp.PIPE, stderr=owner_errors,
                 )
             except OSError:
-                attempted.clear()
+                refuse_dispatch()
                 raise
             transfers.submit(feed_staging, owner.stdin, staged_input)
             try:
-                return await asyncio.wait_for(wait_setup_listener(owner), timeout=45)
+                async with asyncio.timeout(45):
+                    return await wait_setup_listener(owner)
             except TimeoutError:
                 return False
 
@@ -872,7 +881,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     except sp.TimeoutExpired:
                         status = 255
                     if session_open_refused(log):
-                        attempted.clear()
+                        refuse_dispatch()
                         raise SSHBootstrapError(status, log)
                     if finish_connect is not None:
                         finish_connect(False)
@@ -881,7 +890,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                         startup = owner_errors.read(16_384).decode(errors="replace")
                         if status == 127 and re.search(r"(?m)^(?:[^\n]*: )?uv: (?:command )?not found\s*$",
                                                        startup):
-                            attempted.clear()
+                            refuse_dispatch()
                             write_diagnostic(outcome("Setup could not start",
                                                      "uv is not available on the Colab VM.", color=color))
                             return 127
@@ -889,17 +898,23 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     return status
             if finish_connect is not None:
                 finish_connect(True)
-            if live_payload:
-                show_remote_handoff(color)
+            handoff = live_payload and show_remote_handoff(color)
             if local_summary:
                 summary_reader = Thread(target=read_setup_summary,
                                         args=(local_summary, summary_stop, labels, color), daemon=True)
                 summary_reader.start()
-            if not parallel:
+            if parallel:
+                if handoff:
+                    command_plan["terminal_handoff"] = STARTING_RUNNER
+                payload = shlex.join([*python, gate_code, control, str(int(color)), json.dumps(command_plan),
+                                      *config["entrypoint"], *command])
+            else:
+                if handoff:
+                    config["terminal_handoff"] = STARTING_RUNNER
                 payload = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config), *command])
             # No replay after dispatch becomes possible: a lost mux response
             # does not establish whether the remote runner launched.
-            attempted.set()
+            dispatch()
             transfer = transfers.submit(upload, ssh, target, result, sources, targets,
                                         debug=debug, **channel_options) if sources else None
             if transfer:
@@ -922,12 +937,14 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                                   "-o", "LogVerbose=*:mux_client_request_session():*"]
             argv = [*ssh, *mux_status_logging, "-E", str(ssh_log), "-o", "ProxyCommand=false",
                     "-o", "ControlMaster=no", tty, target, payload]
-            # A targeted signal can kill SSH before it restores its raw PTY.
-            with terminal_settings(tty == "-t"):
+            # Preserve SSH's own restore on ordinary exit (including after
+            # suspend/resume); repair the PTY only if SSH was interrupted.
+            status = None
+            with terminal_settings(tty == "-t", restore_if=lambda: status is None or status < 0):
                 status, ssh_error, refused = call_command_ssh(
-                    argv, ssh_log, transfer, owner, on_wait_cancel=erase_remote_handoff if live_payload else None,
+                    argv, ssh_log, transfer, owner, on_wait_cancel=erase_remote_handoff if handoff else None,
                 )
-            if live_payload and refused:
+            if handoff and refused:
                 erase_remote_handoff()
             if status == 255:
                 if error := ssh_transport_error(ssh_error):
@@ -973,10 +990,6 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             summary_stop.set()
             if volumes:
                 volumes.close_mount_admission()
-                # Use the same dispatch proof as the SSH retry/release logic.
-                # A definite mux refusal (or missing bootstrap executable)
-                # cannot leave a running volume to recover.
-                volumes.dispatched = attempted.is_set()
             if channels:
                 channels.cancel()
 
