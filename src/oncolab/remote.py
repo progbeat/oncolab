@@ -17,7 +17,7 @@ if __package__:
     from .diagnostics import outcome, safe_subprocess_details
     from .env import expand_profile_env
     from .progress import progress
-    from .ssh_pipeline import (SETUP_LISTENING, CommandStateUnknown, SetupGate,
+    from .ssh_pipeline import (COMMAND_GATE_READY, SETUP_LISTENING, CommandStateUnknown, SetupGate,
                                stdin_packets, staging_directories)
 
 
@@ -874,7 +874,15 @@ def send_setup_output(gate, lifecycle):
 
 
 async def pipeline_setup(run, lifecycle, plan, drive, gate):
-    accepted = asyncio.create_task(gate.accept())
+    async def accept_gate():
+        await gate.accept()
+        if plan.get("pipeline_relay_terminal"):
+            try:
+                os.write(sys.stdout.fileno(), COMMAND_GATE_READY)
+            except OSError:
+                pass
+
+    accepted = asyncio.create_task(accept_gate())
     stream, transport = await stdin_packets()
     loop = asyncio.get_running_loop()
     watching = None

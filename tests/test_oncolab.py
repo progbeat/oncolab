@@ -1135,25 +1135,44 @@ target = "/mnt/work"
                 self.assertEqual(cli.main(), 130)
 
 
-    def test_hangup_uses_cleanup_unless_inherited_as_ignored(self):
-        def command_line(*args):
-            signal.raise_signal(signal.SIGHUP)
-            return 23
+    def test_shutdown_signal_uses_cleanup_unless_inherited_as_ignored(self):
+        for number in (signal.SIGHUP, signal.SIGTERM):
+            def command_line(*args):
+                signal.raise_signal(number)
+                return 23
 
-        prior_handler = Mock()
-        for inherited, status in ((prior_handler, 128 + signal.SIGHUP), (signal.SIG_IGN, 23)):
-            with (self.subTest(status=status),
-                  patch.object(cli, "parse_args", return_value=(None, None, [])),
-                  patch.object(cli, "command_line", side_effect=command_line),
-                  patch.object(cli, "cancel_footer") as cancelled):
-                previous = signal.signal(signal.SIGHUP, inherited)
+            prior_handler = Mock()
+            for inherited, status in ((prior_handler, 128 + number), (signal.SIG_IGN, 23)):
+                with (self.subTest(number=number, status=status),
+                      patch.object(cli, "parse_args", return_value=(None, None, [])),
+                      patch.object(cli, "command_line", side_effect=command_line),
+                      patch.object(cli, "cancel_footer") as cancelled):
+                    previous = signal.signal(number, inherited)
+                    try:
+                        self.assertEqual(cli.main(), status)
+                        self.assertEqual(signal.getsignal(number), inherited)
+                    finally:
+                        signal.signal(number, previous)
+                    self.assertEqual(cancelled.call_count, int(status != 23))
+            prior_handler.assert_not_called()
+
+    def test_ignored_term_is_inherited_only_by_foreground_ssh(self):
+        child = "import os, signal; os.kill(os.getpid(), signal.SIGTERM); raise SystemExit(23)"
+        for phase, status in (("bootstrap", 23), ("-t", 23), ("-T", -signal.SIGTERM)):
+            def command_line(*args):
+                argv = [sys.executable, "-c", child, phase]
+                if phase == "bootstrap":
+                    return asyncio.run(cli.bootstrap_ssh(argv, b"")).returncode
+                return cli.call_with_upload(argv, None, cancel=Mock())
+
+            with (self.subTest(phase=phase), patch.object(cli, "parse_args", return_value=(None, None, [])),
+                  patch.object(cli, "command_line", side_effect=command_line)):
+                previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
                 try:
                     self.assertEqual(cli.main(), status)
-                    self.assertEqual(signal.getsignal(signal.SIGHUP), inherited)
+                    self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
                 finally:
-                    signal.signal(signal.SIGHUP, previous)
-                self.assertEqual(cancelled.call_count, int(status != 23))
-        prior_handler.assert_not_called()
+                    signal.signal(signal.SIGTERM, previous)
 
     def test_sigterm_after_payload_preserves_its_actual_status_130(self):
         for stage in ("release diagnostic", "closing host volumes"):

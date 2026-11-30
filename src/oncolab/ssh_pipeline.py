@@ -20,6 +20,7 @@ if __package__:
 
 
 SETUP_LISTENING = b"oncolab-setup-listening\n"
+COMMAND_GATE_READY = b"1"
 CONTROL_LIMIT = 16 * 1024 * 1024
 
 

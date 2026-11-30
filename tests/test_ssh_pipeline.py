@@ -20,7 +20,7 @@ from oncolab import ssh_pipeline
 from oncolab.cli import call_command_ssh, embedded_gate
 from oncolab.duration import format_duration
 from oncolab.progress import SetupTimeline, completed_steps, display_label, progress, setup_summary_socket
-from oncolab.ssh_pipeline import SETUP_LISTENING, packet
+from oncolab.ssh_pipeline import COMMAND_GATE_READY, SETUP_LISTENING, packet
 
 
 DRIVE_FIXTURE = '''
@@ -487,7 +487,7 @@ except KeyboardInterrupt:
             os.waitpid(pid, 0)
 
     def test_setup_precedes_drive_config_and_command_waits(self):
-        self.run_pipeline()
+        self.run_pipeline(relay_terminal=True)
 
     def test_pruned_drive_is_not_advertised_in_parallel_channel(self):
         self.run_pipeline(pruned_mount=True)
@@ -527,7 +527,7 @@ except KeyboardInterrupt:
 
     def run_pipeline(self, *, disconnect=False, setup_fails=False, cancel_owner=False, cancel_client=False,
                      release_fails=False, native_env=False, slow_stderr=False, payload_status=255,
-                     preflight_fails=False, timings=False, pruned_mount=False, hold_accept=False):
+                     preflight_fails=False, timings=False, pruned_mount=False, hold_accept=False, relay_terminal=False):
         with tempfile.TemporaryDirectory(prefix="ocp-", dir="/tmp") as directory:
             root = Path(directory)
             if release_fails:
@@ -549,6 +549,7 @@ except KeyboardInterrupt:
             config = {
                 "pipeline_role": "setup", "pipeline_control": control, "debug": True,
                 "pipeline_dirs": {drive: {}}, "entrypoint": [], "workdir": directory,
+                "pipeline_relay_terminal": relay_terminal,
                 "mounts": {"mounts.work": {"target": "/mock/drive"}},
                 "setup": {"independent": {"description": "Independent setup", "needs": [],
                                            "argv": [sys.executable, "-c", mark]}},
@@ -633,6 +634,9 @@ raise SystemExit(command_gate_main(tracked_progress))
                 owner.stdin.write(packet({"SETUP_VALUE": "early"}, command_env,
                                          {"COMMAND_DRIVE": "${COLAB_DRIVE}", "PATH": "/content/tools:${PATH}"}))
                 owner.stdin.flush()
+                if relay_terminal:
+                    self.assertTrue(select.select([owner.stdout], [], [], 3)[0])
+                    self.assertEqual(owner.stdout.read(1), COMMAND_GATE_READY)
                 wait_file(root / "independent")
                 wait_file(root / "prerequisites")
                 self.assertFalse((root / "mount-started").exists())

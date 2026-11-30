@@ -293,10 +293,18 @@ def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=Fal
     return error, notified
 
 
-def relay_terminal_input(source, sink, stopped):
+def relay_terminal_input(source, sink, stopped, ready=None):
     # The foreground launcher, not the detached SSH master, reads the
     # controlling terminal. A suspended/background job cannot consume input.
-    with sink, suppress(OSError):
+    try:
+        if ready is not None:
+            admitted = poll()
+            admitted.register(ready, POLLIN)
+            while not stopped.is_set():
+                if admitted.poll(100):
+                    if os.read(ready.fileno(), 1) != ssh_pipeline.COMMAND_GATE_READY:
+                        return
+                    break
         fd = sink.fileno()
         os.set_blocking(fd, False)
         readable, writable = poll(), poll()
@@ -317,16 +325,31 @@ def relay_terminal_input(source, sink, stopped):
                     pending = os.read(source, 65536)
                     if not pending:
                         return
+    except OSError:
+        pass
+    finally:
+        # True input EOF closes the pipe. Pausing the relay on cancellation
+        # must not send EOF to a payload that has yet to receive its signal.
+        if not stopped.is_set():
+            sink.close()
 
 
-def call_with_upload(argv, transfer, *, cancel=None):
+def foreground_ssh(argv):
+    if getsignal(SIGTERM) is ignore_termination:
+        # This transport is part of the caller's foreground job, not a
+        # detached helper. Pass on the caller's original TERM immunity.
+        return ["/bin/sh", "-c", 'trap "" TERM; exec "$@"', "oncolab-ssh", *argv]
+    return argv
+
+
+def call_with_upload(argv, transfer, *, cancel=None, terminal_ready=None):
     detached = cancel is not None and "-T" in argv
-    source = sys.stdin.fileno() if detached and sys.stdin.isatty() else None
-    stop_input = Event() if source is not None else None
+    source = sys.stdin.fileno() if detached and terminal_ready is not None and sys.stdin.isatty() else None
+    stopped = Event() if source is not None else None
     options = {"start_new_session": True} if detached else {}
-    if stop_input is not None:
+    if stopped is not None:
         options.update(stdin=sp.PIPE, bufsize=0)
-    process = sp.Popen(argv, **options)
+    process = sp.Popen(argv if detached else foreground_ssh(argv), **options)
     stopping = False
     input_relay = None
 
@@ -335,11 +358,17 @@ def call_with_upload(argv, transfer, *, cancel=None):
         if not stopping and process.poll() is None:
             stopping = True
             process.terminate()
-            process.wait()
+            try:
+                process.wait(timeout=2)
+            except sp.TimeoutExpired:
+                # A foreground mux client can still ignore TERM before admission.
+                process.kill()
+                process.wait()
 
     try:
-        if stop_input is not None:
-            input_relay = Thread(target=relay_terminal_input, args=(source, process.stdin, stop_input), daemon=True)
+        if stopped is not None:
+            input_relay = Thread(target=relay_terminal_input,
+                                 args=(source, process.stdin, stopped, terminal_ready), daemon=True)
             input_relay.start()
         if transfer is None:
             return process.wait()
@@ -352,18 +381,22 @@ def call_with_upload(argv, transfer, *, cancel=None):
         # Otherwise the remote runner could wait for a marker that cannot arrive.
         return 255 if not notified and process.poll() is None else process.wait()
     except KeyboardInterrupt:
+        if stopped is not None:
+            stopped.set()
         if cancel is not None and (remaining := cancel(close_payload)) is not None:
             with suppress(sp.TimeoutExpired):
                 process.wait(timeout=remaining)
         raise
     finally:
-        if stop_input is not None:
-            stop_input.set()
+        if stopped is not None:
+            stopped.set()
         try:
             close_payload()
         finally:
             if input_relay is not None and input_relay.ident is not None:
                 input_relay.join(.25)
+            if stopped is not None:
+                process.stdin.close()
 
 
 def show_remote_handoff(color):
@@ -418,9 +451,13 @@ def session_open_refused(log):
 
 
 def call_command_ssh(argv, log_path, transfer, owner, *, on_wait_cancel=None, cancel=None):
+    # The setup owner acknowledges the remote gate over its private stdout.
+    # Until then, the relay cannot consume input a refused attempt might lose.
+    ready = owner.stdout if owner is not None and cancel is not None else None
     for pause in (1, 2, None):
         log_path.unlink(missing_ok=True)
-        status = call_with_upload(argv, transfer, cancel=cancel) if transfer or cancel else sp.call(argv)
+        status = (call_with_upload(argv, transfer, cancel=cancel, terminal_ready=ready)
+                  if transfer or cancel else sp.call(foreground_ssh(argv)))
         log = log_tail(log_path) if status == 255 else b""
         refused = session_open_refused(log)
         if not refused or owner is None or pause is None or owner.poll() is not None:
@@ -563,7 +600,7 @@ async def bootstrap_ssh(argv, data):
     loop = asyncio.get_running_loop()
     spawn = asyncio.create_task(loop.subprocess_exec(
         lambda: asyncio.subprocess.SubprocessStreamProtocol(limit=64 * 1024, loop=loop),
-        *argv, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE,
+        *foreground_ssh(argv), stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE,
     ))
     transport = exchange = None
     try:
@@ -679,10 +716,14 @@ def embedded_gate(protocol, render_source):
                       "raise SystemExit(command_gate_main(progress))"))
 
 
+def ignore_termination(*_):
+    pass
+
+
 def ssh_step(label, operation, *args, **kwargs):
     async def run():
         previous = {number: handler for number in (SIGHUP, SIGTERM)
-                    if callable(handler := getsignal(number))}
+                    if callable(handler := getsignal(number)) and handler is not ignore_termination}
         if getsignal(SIGINT) != SIG_IGN or not previous:
             return await operation()
         # asyncio intentionally leaves inherited SIGINT=SIG_IGN alone.
@@ -809,6 +850,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         command_plan.update(pipeline_role="command", cleanup_timeout=cleanup_timeout())
         config.pop("terminal_handoff", None)
         config.update(pipeline_role="setup", pipeline_control=control, pipeline_terminal=live_payload,
+                      pipeline_relay_terminal=tty == "-T" and sys.stdin.isatty(),
                       pipeline_dirs={path: {name: value for name, value in entries.items()
                                            if name not in ("env.json", "rclone.conf")}
                                      for path, entries in staging.items()})
@@ -1331,8 +1373,10 @@ def main():
     def cancellation_status():
         return 128 + interrupted_by
 
-    previous = {SIGTERM: signal(SIGTERM, terminate)}
-    # nohup and shell disown deliberately make a job immune to hangups.
+    # Honor an ignored TERM in the launcher, but do not leak that
+    # disposition into exec'd private SSH clients: they must be stoppable.
+    terminate_handler = ignore_termination if getsignal(SIGTERM) == SIG_IGN else terminate
+    previous = {SIGTERM: signal(SIGTERM, terminate_handler)}
     if getsignal(SIGHUP) != SIG_IGN:
         previous[SIGHUP] = signal(SIGHUP, terminate)
     try:
