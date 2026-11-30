@@ -208,6 +208,64 @@ class Copy(unittest.TestCase):
         future.set_result(("transfer failed", False))
         self.assertEqual(call_with_upload([sys.executable, "-c", "import time; time.sleep(30)"], future), 255)
 
+    def test_forced_ssh_copy_abort_restores_the_native_terminal(self):
+        import pty
+        import signal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # This child owns a real controlling PTY; the nested process
+            # stands in for SSH that enters raw mode and ignores SIGTERM.
+            source = """
+import sys, termios, threading, time
+from concurrent.futures import Future
+from pathlib import Path
+from oncolab.cli import call_command_ssh
+root = Path(sys.argv[1])
+ready = root / "raw"
+before = termios.tcgetattr(0)
+future = Future()
+def fail_copy():
+    while not ready.exists():
+        time.sleep(.01)
+    future.set_result(("interrupted", False))
+threading.Thread(target=fail_copy, daemon=True).start()
+child = "import signal, sys, time, tty; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); tty.setraw(0); Path(sys.argv[1]).touch(); time.sleep(30)"
+status, _, _ = call_command_ssh([sys.executable, "-c", child, str(ready)],
+                               root / "ssh.log", future, None, terminal=True)
+assert status == 255
+after = termios.tcgetattr(0)
+mode = termios.ECHO | termios.ICANON | termios.ISIG
+assert before[:3] == after[:3] and before[3] & mode == after[3] & mode, (before, after)
+"""
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.execv(sys.executable, [sys.executable, "-c", source, tmp])
+            try:
+                import select
+                self.assertTrue(select.select([fd], [], [], 8)[0], "the PTY runner did not exit")
+                output = b""
+                while True:
+                    try:
+                        data = os.read(fd, 65536)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            break
+                        raise
+                    if not data:
+                        break
+                    output += data
+                _, status = os.waitpid(pid, 0)
+                pid = None
+                self.assertEqual(os.waitstatus_to_exitcode(status), 0, output)
+            finally:
+                os.close(fd)
+                if pid is not None:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    os.waitpid(pid, 0)
+
     def test_copy_dependencies_name_setup_tasks(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.toml"

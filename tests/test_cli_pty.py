@@ -239,7 +239,8 @@ raise SystemExit(namespace["main"]())
     def test_owner_refusal_retries_and_timings_keeps_only_the_final_result(self):
         for refusals, status, marker in (("2", 0, "✓"), ("3", 255, "✗")):
             for master_error in ("", 'Control socket "/tmp/fixture-mux" does not exist',
-                                 "Control socket connect(/tmp/fixture-mux): Connection refused"):
+                                 "Control socket connect(/tmp/fixture-mux): Connection refused",
+                                 "master hello exchange failed"):
                 with self.subTest(refusals=refusals, master_error=master_error), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     oncolab, env = self.fake_commands(root)

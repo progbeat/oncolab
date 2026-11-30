@@ -236,7 +236,7 @@ def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=Fal
     return error, notified
 
 
-def call_with_upload(argv, transfer):
+def call_with_upload(argv, transfer, *, on_interrupt=None):
     process = sp.Popen(argv)
     try:
         while not transfer.done():
@@ -252,6 +252,8 @@ def call_with_upload(argv, transfer):
         return process.wait()
     finally:
         if process.poll() is None:
+            if on_interrupt is not None:
+                on_interrupt()
             with suppress(ProcessLookupError):
                 process.terminate()
             try:
@@ -312,30 +314,40 @@ def session_open_refused(log):
                     for line in log.splitlines()))
 
 
-def control_socket_unavailable(log):
-    # The setup-owner invocation disables direct fallback with
-    # ProxyCommand=false, so this local diagnostic proves no exec was sent.
-    return any(re.search(rb'muxclient\(\):.*Control socket (?:".+" does not exist|'
-                         rb'connect\(.+\): Connection refused)\s*$', line)
+def control_master_unavailable(log):
+    # The owner disables direct fallback. These local connect and hello
+    # failures happen before the mux client can request a remote session.
+    return any(re.search(rb'muxclient(?:\(\))?:.*(?:master hello exchange failed|'
+                         rb'Control socket (?:".+" does not exist|connect\(.+\): Connection refused))\s*$', line)
                for line in log.splitlines())
 
 
-def call_command_ssh(argv, log_path, transfer, owner, *, on_wait_cancel=None):
-    for pause in (1, 2, None):
-        log_path.unlink(missing_ok=True)
-        status = call_with_upload(argv, transfer) if transfer else sp.call(argv)
-        log = log_tail(log_path) if status == 255 else b""
-        refused = session_open_refused(log)
-        if not refused or owner is None or pause is None or owner.poll() is not None:
-            return status, log, refused
-        try:
-            sleep(pause)
-        except KeyboardInterrupt:
-            if on_wait_cancel:
-                on_wait_cancel()
-            raise
-        if owner.poll() is not None:
-            return status, log, refused
+def call_command_ssh(argv, log_path, transfer, owner, *, terminal=False, on_wait_cancel=None):
+    status = None
+    interrupted = False
+
+    def interrupt_terminal():
+        nonlocal interrupted
+        interrupted = True
+
+    # Preserve SSH's own restore on ordinary exit, including suspend/resume.
+    with terminal_settings(terminal, restore_if=lambda: interrupted or status is None or status < 0):
+        for pause in (1, 2, None):
+            log_path.unlink(missing_ok=True)
+            status = None
+            status = (call_with_upload(argv, transfer, on_interrupt=interrupt_terminal) if transfer else sp.call(argv))
+            log = log_tail(log_path) if status == 255 else b""
+            refused = session_open_refused(log)
+            if not refused or owner is None or pause is None or owner.poll() is not None:
+                return status, log, refused
+            try:
+                sleep(pause)
+            except KeyboardInterrupt:
+                if on_wait_cancel:
+                    on_wait_cancel()
+                raise
+            if owner.poll() is not None:
+                return status, log, refused
 
 
 def upload_stream(endpoint, key, source, *, channels=None):
@@ -888,7 +900,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                         status = owner.wait(timeout=1)
                     except sp.TimeoutExpired:
                         status = None
-                    if session_open_refused(log) or (status == 255 and control_socket_unavailable(log)):
+                    if session_open_refused(log) or (status == 255 and control_master_unavailable(log)):
                         refuse_dispatch()
                         raise SSHBootstrapError(status or 255, log)
                     status = status or 255
@@ -946,13 +958,10 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                                   "-o", "LogVerbose=*:mux_client_request_session():*"]
             argv = [*ssh, *mux_status_logging, "-E", str(ssh_log), "-o", "ProxyCommand=false",
                     "-o", "ControlMaster=no", tty, target, payload]
-            # Preserve SSH's own restore on ordinary exit (including after
-            # suspend/resume); repair the PTY only if SSH was interrupted.
-            status = None
-            with terminal_settings(tty == "-t", restore_if=lambda: status is None or status < 0):
-                status, ssh_error, refused = call_command_ssh(
-                    argv, ssh_log, transfer, owner, on_wait_cancel=erase_remote_handoff if handoff else None,
-                )
+            status, ssh_error, refused = call_command_ssh(
+                argv, ssh_log, transfer, owner, terminal=tty == "-t",
+                on_wait_cancel=erase_remote_handoff if handoff else None,
+            )
             if handoff and refused:
                 erase_remote_handoff()
             if status == 255:
