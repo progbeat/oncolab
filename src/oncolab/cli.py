@@ -19,7 +19,7 @@ from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
 from select import POLLHUP, POLLIN, POLLOUT, poll
-from signal import SIGHUP, SIGINT, SIGTERM, SIG_IGN, getsignal, signal
+from signal import SIGHUP, SIGINT, SIGKILL, SIGTERM, SIG_IGN, getsignal, signal
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
@@ -466,6 +466,80 @@ def session_open_refused(log):
             and any(re.search(rb"mux_client_request_session(?:\(\))?:.*"
                               rb"session request failed: Session open refused by peer\s*$", line)
                     for line in log.splitlines()))
+
+
+# The fallback reuses the current VM's runtime grant. Do not run the CLI's
+# session selector: it reads the keyring and can ask for a new OAuth login.
+FRESH_SIGNAL_PROXY = """\
+import json, sys
+from pathlib import Path
+from colab_cli.commands.ssh import _bridge_proxy_mode, _build_ws_url, _connect_websocket
+from colab_cli.state import SessionState
+
+store, name, endpoint, public_key = sys.argv[1:]
+session = SessionState.model_validate(json.loads(Path(store).read_text())[name])
+key = Path(public_key).read_text().strip()
+if session.name != name or session.endpoint != endpoint or len(key.split()) < 2 or len(key.splitlines()) != 1:
+    raise SystemExit(1)
+raise SystemExit(_bridge_proxy_mode(_connect_websocket(_build_ws_url(session), key)))
+"""
+
+
+# Keep the session leader alive after publishing SSH's result, so the
+# launcher can reap its still-owned group even if a ProxyCommand lingers.
+FRESH_SIGNAL_PROCESS = """\
+import os, subprocess, sys
+status = subprocess.call(sys.argv[1:], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+os.write(1, (str(status) + "\\n").encode("ascii"))
+sys.stdin.buffer.read(1)
+"""
+
+
+def run_fresh_signal_ssh(argv, timeout):
+    # Defer interruptions until the entire helper group is gone.
+    previous = {}
+    deferred = {}
+    process = None
+
+    def defer(number, frame):
+        deferred.setdefault(number, frame)
+
+    try:
+        for number in (SIGINT, SIGTERM, SIGHUP):
+            handler = getsignal(number)
+            if callable(handler) and handler is not ignore_termination:
+                previous[number] = handler
+                signal(number, defer)
+        deadline = monotonic() + timeout
+        environment = os.environ | {"SSH_ASKPASS_REQUIRE": "never"}
+        process = sp.Popen([sys.executable, "-I", "-c", FRESH_SIGNAL_PROCESS, *argv],
+                           stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL,
+                           env=environment, start_new_session=True)
+        ready = poll()
+        ready.register(process.stdout, POLLIN | POLLHUP)
+        while not deferred:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise sp.TimeoutExpired(argv, timeout)
+            if ready.poll(math.ceil(min(.1, remaining) * 1000)):
+                result = process.stdout.readline()
+                return int(result) if result else None
+        raise KeyboardInterrupt
+    finally:
+        try:
+            if process is not None:
+                # The leader has not been reaped, so its PGID cannot be reused.
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, SIGKILL)
+                process.wait()
+                process.stdin.close()
+                process.stdout.close()
+        finally:
+            for number, handler in previous.items():
+                signal(number, handler)
+            for number, frame in deferred.items():
+                previous[number](number, frame)
 
 
 def call_command_ssh(argv, log_path, transfer, owner, *, on_wait_cancel=None, cancel=None):
@@ -939,6 +1013,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         # including Colab's definitive authentication diagnostics.
         proxy_log = Path(tmp) / "proxy-ssh.log"
         proxy_log.touch(mode=0o600)
+        signal_endpoint = vm_record(name, store)[0] if store is not None and public else None
         if parallel:
             # OpenSSH starts the proxy before its shared master detaches.
             isolate = "import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])"
@@ -1092,15 +1167,31 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                       + inspect.getsource(ssh_pipeline.signal_owner) + "\nsignal_owner(sys.argv[1], int(sys.argv[2]))")
             command = shlex.join(["python3", "-I", "-c", script, control, str(signum)])
 
-            def send_cancel(timeout):
-                try:
-                    return sp.run([*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no",
-                                   target, command], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
-                                  stderr=sp.DEVNULL, timeout=timeout).returncode == 0
-                except (OSError, sp.TimeoutExpired):
-                    return False
+            cancel_log = Path(tmp) / "cancel-ssh.log"
+            mux = [*ssh, *MUX_STATUS_LOGGING, "-E", str(cancel_log), "-T",
+                   "-o", "ProxyCommand=false", "-o", "ControlMaster=no"]
 
-            if not send_cancel(4):
+            def send_cancel(argv, timeout):
+                try:
+                    return sp.run([*argv, target, command], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+                                  stderr=sp.DEVNULL, timeout=timeout).returncode
+                except (OSError, sp.TimeoutExpired):
+                    return None
+
+            sent = send_cancel(mux, 4)
+            if signal_endpoint and sent == 255 and session_open_refused(log_tail(cancel_log)):
+                # MaxSessions is per SSH connection. A new, signal-only
+                # connection avoids closing the command before signaling it.
+                try:
+                    proxy_argv = [*colab_python(), "-I", "-c", FRESH_SIGNAL_PROXY,
+                                  str(store), name, signal_endpoint, str(public)]
+                    proxy_option = "ProxyCommand=" + shlex.join(proxy_argv).replace("%", "%%")
+                    direct = ["ssh", "-F", os.devnull, "-S", "none", "-a", "-T",
+                              "-o", "BatchMode=yes", "-o", proxy_option, *identity, *trust]
+                    sent = run_fresh_signal_ssh([*direct, target, command], 10)
+                except (AllocationError, OSError, sp.TimeoutExpired):
+                    sent = None
+            if sent != 0:
                 # Let a lost payload channel trigger teardown. Start the
                 # grace wait only if closing the channel wasn't interrupted.
                 if close_payload is not None:
@@ -1108,7 +1199,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     # Two occupied mux slots can refuse the auxiliary
                     # signal. Closing the payload frees one for this retry.
                     if signum == SIGINT and owner.poll() is None:
-                        send_cancel(2)
+                        send_cancel(mux, 2)
                 if volumes:
                     volumes.close_mount_admission()
                 wait_for_cancelled_owner()
@@ -1302,7 +1393,6 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 # delivery nor a successful assignment check to request stop.
                 dispatch.local_stop_requested = True
                 release(name, store, debug=debug)
-                close_master()
                 if channels:
                     channels.cancel()
             elif owner is not None and owner.poll() is None:

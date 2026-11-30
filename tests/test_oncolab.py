@@ -1088,6 +1088,62 @@ target = "/mnt/work"
                     self.assertEqual(stop.call_count, int(fallback and observed is False))
                     self.assertEqual(footer.call_count, int(origin == "owner transport lost"))
 
+    def test_fresh_signal_proxy_reuses_only_the_original_runtime_grant(self):
+        ssh = SimpleNamespace(_build_ws_url=Mock(return_value="fixture-url"),
+                              _connect_websocket=Mock(return_value="fixture-socket"),
+                              _bridge_proxy_mode=Mock(return_value=17))
+        state = SimpleNamespace(SessionState=SimpleNamespace(model_validate=lambda record: SimpleNamespace(**record)))
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory) / "sessions.json"
+            store.write_text(json.dumps({"vm": {"name": "vm", "endpoint": "running", "token": "fixture"}}))
+            key = Path(directory) / "key.pub"
+            key.write_text("ssh-ed25519 fixture")
+            with patch.dict(sys.modules, {"colab_cli.commands.ssh": ssh, "colab_cli.state": state}):
+                for endpoint, status in (("other-vm", 1), ("running", 17)):
+                    with (self.subTest(endpoint=endpoint),
+                          patch.object(sys, "argv", ["proxy", str(store), "vm", endpoint, str(key)]),
+                          self.assertRaises(SystemExit) as outcome):
+                        exec(cli.FRESH_SIGNAL_PROXY, {})
+                    self.assertEqual(outcome.exception.code, status)
+            ssh._connect_websocket.assert_called_once_with("fixture-url", "ssh-ed25519 fixture")
+            ssh._bridge_proxy_mode.assert_called_once_with("fixture-socket")
+
+    @patch.dict(os.environ, {"SSH_ASKPASS_REQUIRE": "force", "SSH_AUTH_SOCK": "/fixture-agent"})
+    def test_fresh_signal_ssh_reaps_the_client_and_proxy_group(self):
+        previous = signal.signal(signal.SIGTERM, cli.ignore_termination)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        for stage in ("success", "spawn", "result", "kill", "timeout"):
+            with (self.subTest(stage=stage),
+                  patch.object(cli.sp, "Popen") as spawn, patch.object(os, "killpg") as kill,
+                  patch.object(cli, "poll") as poll,
+                  patch.object(cli, "monotonic", side_effect=[0, 0, 10])):
+                process = spawn.return_value
+                process.stdout.readline.return_value = b"0\n"
+                poll.return_value.poll.return_value = [(1, cli.POLLIN)]
+                if stage == "spawn":
+                    def start(*_, **__):
+                        signal.raise_signal(signal.SIGTERM)  # Inherited ignored TERM.
+                        signal.raise_signal(signal.SIGINT)
+                        return process
+
+                    spawn.side_effect = start
+                if stage == "result":
+                    poll.return_value.poll.side_effect = lambda _: signal.raise_signal(signal.SIGINT) or [(1, cli.POLLIN)]
+                if stage == "kill":
+                    kill.side_effect = lambda *_: signal.raise_signal(signal.SIGINT)
+                if stage == "timeout":
+                    poll.return_value.poll.return_value = []
+                if stage == "success":
+                    self.assertEqual(cli.run_fresh_signal_ssh(["ssh"], 10), 0)
+                else:
+                    with self.assertRaises(subprocess.TimeoutExpired if stage == "timeout" else KeyboardInterrupt):
+                        cli.run_fresh_signal_ssh(["ssh"], 10)
+                self.assertTrue(spawn.call_args.kwargs["start_new_session"])
+                self.assertEqual(spawn.call_args.kwargs["env"]["SSH_ASKPASS_REQUIRE"], "never")
+                self.assertEqual(spawn.call_args.kwargs["env"]["SSH_AUTH_SOCK"], "/fixture-agent")
+                kill.assert_called_once_with(process.pid, signal.SIGKILL)
+                process.wait.assert_called_once_with()
+
     def test_local_stop_does_not_wait_for_volume_forwarding(self):
         stopped = Event()
         observed = []
@@ -1114,7 +1170,8 @@ target = "/mnt/work"
     @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})
     def test_waits_for_setup_owner_before_closing_transport(self):
         for stage, writable, interrupted, cancel_status, late_mount in (
-            ("setup", 0, True, 0, False), ("setup-term", 0, True, 0, False), ("startup-wait", 0, True, 255, False), ("owner-refused", 0, True, 0, False), ("refused", 0, True, 0, False), ("refused-copy", 0, True, 255, False), ("refused-copy-error", 0, True, 255, False), ("refused-in-wait", 0, True, 255, False),
+            ("setup", 0, True, 0, False), ("setup-term", 0, True, 0, False), ("startup-wait", 0, True, 255, False), ("owner-refused", 0, True, 0, False), ("refused", 0, True, 0, False),
+            ("refused-recovery", 1, True, 0, False), ("full-mux-hup", 0, True, 255, False), ("refused-copy", 0, True, 255, False), ("refused-copy-error", 0, True, 255, False), ("refused-in-wait", 0, True, 255, False),
             ("checked-interrupt", 0, True, 0, False), ("checked-interrupt-aux-fails", 0, True, 255, False), ("command", 0, True, 0, False), ("command", 2, True, 0, False),
             ("setup-proof-interrupt", 2, True, 0, False), ("setup-proof-255", 2, False, 0, False), ("command", 2, False, 0, False), ("command", 2, True, 255, False),
             ("command", 2, True, 255, True), ("command", 2, True, "interrupt", False),
@@ -1130,6 +1187,8 @@ target = "/mnt/work"
                 volumes.exports = {str(i): SimpleNamespace(volume={"read_only": False}, flushed=False)
                                    for i in range(writable)}
                 volumes.tokens = volumes.exports
+                if stage == "refused-recovery":
+                    volumes.keep_transport = Mock(return_value=False)
                 if stage == "ready-130":
                     volumes.gate_handles_cleanup.set()
                 if stage in {"pty-cancel", "abandoned-255"}:
@@ -1162,8 +1221,10 @@ target = "/mnt/work"
             dispatch = cli.Dispatch(volumes)
             if stage == "setup-term":
                 dispatch.cancel_signal = lambda: signal.SIGTERM
+            if stage == "full-mux-hup":
+                dispatch.cancel_signal = lambda: signal.SIGHUP
 
-            if cancel_status and not refused_copy and not checked_interrupt:
+            if cancel_status and not refused_copy and not checked_interrupt and stage != "full-mux-hup":
                 client.poll.side_effect = lambda: 255 if client.terminate.called else None
                 client.terminate.side_effect = lambda: order.append("payload closed")
             if late_mount:
@@ -1182,6 +1243,15 @@ target = "/mnt/work"
             def ssh(argv, **kwargs):
                 if "-O" in argv:
                     order.append("close")
+                    return subprocess.CompletedProcess([], 0)
+                if "-S" in argv and argv[argv.index("-S") + 1] == "none":
+                    order.append("cancel without mux")
+                    self.assertTrue(argv[-1].endswith(f" {int(signal.SIGHUP)}"))
+                    proxy_option = next(arg for arg in argv if arg.startswith("ProxyCommand="))
+                    proxy_argv = shlex.split(proxy_option.removeprefix("ProxyCommand="))
+                    self.assertEqual(proxy_argv, [sys.executable, "-I", "-c", cli.FRESH_SIGNAL_PROXY,
+                                                  "/private-session", "vm", "fixture-vm", "/fixture-key.pub"])
+                    self.assertFalse(client.terminate.called)
                     return subprocess.CompletedProcess([], 0)
                 order.append("cancel")
                 if cancel_status == "interrupt":
@@ -1216,7 +1286,7 @@ target = "/mnt/work"
 
             owner.wait.side_effect = wait_owner
             client.wait.side_effect = ([KeyboardInterrupt, payload_status]
-                                       if interrupted and (stage in {"command", "refused-in-wait", "refused-copy-error", "setup-proof-interrupt"} or checked_interrupt) else [payload_status])
+                                       if interrupted and (stage in {"command", "refused-in-wait", "refused-copy-error", "setup-proof-interrupt", "full-mux-hup"} or checked_interrupt) else [payload_status])
             if cancel_status == "interrupt closing payload":
                 client.wait.side_effect = [KeyboardInterrupt, KeyboardInterrupt, -signal.SIGKILL]
                 client.kill.side_effect = lambda: order.append("payload killed")
@@ -1230,6 +1300,7 @@ target = "/mnt/work"
                     ("refused", "payload-ssh.log"), ("refused-copy", "payload-ssh.log"),
                     ("refused-copy-error", "payload-ssh.log"),
                     ("refused-in-wait", "payload-ssh.log"), ("owner-refused", "owner-ssh.log"),
+                    ("refused-recovery", "payload-ssh.log"), ("full-mux-hup", "cancel-ssh.log"),
                 } else b""
             with (self.subTest(stage=stage, writable=writable, interrupted=interrupted,
                                cancel_status=cancel_status, late_mount=late_mount),
@@ -1244,7 +1315,11 @@ target = "/mnt/work"
                     patch.object(cli, "monotonic", side_effect=lambda: clock),
                     patch.object(cli, "owner_reports_cancelled_setup",
                                  return_value=stage in {"setup-proof-interrupt", "setup-proof-255"}),
-                    patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+                    patch.object(cli, "ssh_options", return_value=(["colab", "--config", "/private-session",
+                                                                      "ssh", "--proxy-mode"], [],
+                                                                      Path("/fixture-key.pub") if stage == "full-mux-hup" else None)),
+                    patch.object(cli, "vm_record", return_value=("fixture-vm", None)),
+                    patch.object(cli, "colab_python", return_value=[sys.executable]),
                     patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
                     patch.object(cli, "wait_setup_listener", return_value=stage != "startup-wait",
                                  side_effect=KeyboardInterrupt if stage in {"setup", "setup-term", "owner-refused"} else None),
@@ -1254,6 +1329,7 @@ target = "/mnt/work"
                     patch.object(cli, "upload_tasks", side_effect=upload),
                     patch.object(cli.sp, "Popen", side_effect=processes),
                     patch.object(cli.sp, "run", side_effect=ssh),
+                    patch.object(cli, "run_fresh_signal_ssh", side_effect=lambda argv, timeout: ssh(argv).returncode),
                 ):
                     stack.enter_context(stub)
 
@@ -1265,7 +1341,8 @@ target = "/mnt/work"
                         groups["work"] = [(*entries[0], False)]
                     return cli.run_session("vm", config, None, None, ["true"], False, False, False,
                                            dispatch, copies=entries if refused_copy and not groups else (),
-                                           task_copies=groups, volumes=volumes)
+                                           task_copies=groups, volumes=volumes,
+                                           store=Path("/private-session") if stage == "full-mux-hup" else None)
 
                 with volumes if volumes else nullcontext():
                     if interrupted:
@@ -1288,8 +1365,17 @@ target = "/mnt/work"
                 if stage in {"setup", "setup-term", "startup-wait", "owner-refused"}:
                     self.assertEqual(order[:2], ["release", "close"])
                     continue
+                if stage == "refused-recovery":
+                    self.assertTrue(dispatch.local_stop_requested)
+                    volumes.keep_transport.assert_called_once()
+                    self.assertEqual(order, ["release", "close"])
+                    continue
+                if stage == "full-mux-hup":
+                    self.assertEqual(order[:3], ["cancel", "cancel without mux", "flushed"])
+                    continue
                 if stage == "refused" or refused_copy:
-                    self.assertEqual(order[:2], ["release", "close"])
+                    self.assertEqual(order[0], "release")
+                    self.assertIn("close", order)
                     self.assertNotIn("cancel", order)
                     continue
                 if checked_interrupt:
