@@ -17,15 +17,16 @@ read a sign-in response from the command's stdin.
 
 - **The accelerator was rejected:** try a different GPU or TPU, or remove
   `--gpu` / `--tpu` for a CPU VM.
-- **Colab reports a session limit:** stop an idle session you no longer need
-  once its writes have finished, then retry. oncolab does not stop VMs from other
-  runs to make room.
+- **Colab reports a session limit:** run `colab sessions` and end an idle
+  session if you no longer need it. First check that it has no pending writes.
 - **Colab reports a rate limit:** wait before starting another run.
 - **The progress says `Waiting to retry…`:** read the reason and countdown.
   For transient failures, `--attempts N` sets the number of attempts
   (default: 4), `--attempts 1` disables retries, and `--attempts 0` retries
   until you press Ctrl+C. If Colab asks for a wait longer than two minutes, a
-  bounded run reports the delay and exits rather than retrying early.
+  bounded run reports the delay and exits rather than retrying early. If
+  Colab may already have accepted a creation request, oncolab checks for
+  that VM instead of asking Colab to create another one.
 
 ### SSH fails or asks for a passphrase
 
@@ -53,13 +54,12 @@ for a loopback example.
 
 ### SSH dropped while the command was running
 
-Check the remote command's outputs before retrying. oncolab does not rerun
-a command once it may have started. A nonzero exit from the remote command
-is different from a failure reported by oncolab itself.
+oncolab asks Colab to stop the VM if the connection cannot continue. It
+never retries a command that may have started. Check any expected outputs
+before running it again.
 
-### The VM might still be running
+### oncolab could not confirm the VM stopped
 
-For `[VM left running]` or `[VM release unconfirmed]`, match the endpoint in
-the message to `colab sessions`. It may not have a familiar name. Resolve
-any pending writes or mount cleanup, then stop that VM in Colab's Manage
-sessions view if it is still running.
+`[VM release unconfirmed]` means oncolab could not verify release. Check
+the exact VM ID from the message in Colab's Manage sessions view and stop
+it there if it is still assigned.

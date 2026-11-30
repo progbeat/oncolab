@@ -47,7 +47,7 @@ oncolab -v ./data:/content/data:ro -v ./results:/content/results -- python3 -c \
   'from pathlib import Path; print(list(Path("data").iterdir())); Path("results/hello.txt").write_text("hello")'
 ```
 
-Install rclone 1.76.0 or newer with `rclone serve nfs` on the local computer. The VM
+Install a recent rclone with `rclone serve nfs` on the local computer. The VM
 uses its native NFS client; the local computer needs neither root nor FUSE.
 Only the selected directories are exported, through a loopback SSH reverse
 forward. The NFS server does not authenticate clients; only use this on a
@@ -77,14 +77,8 @@ Writable volumes use a local rclone cache. On orderly teardown, oncolab
 syncs and unmounts the VM's filesystem, then drains the host's pending writes
 before releasing the VM. A command-side `fsync` is not a confirmation of
 host writeback. If oncolab cannot confirm the flush, it reports a failure and
-retains its cache and recovery information. If the SSH connection is still
-usable, oncolab keeps the original transport and local exports available for
-up to ten minutes and prints a reconnect command. Use that command to stop
-processes still using the mount, then run `sync -f /path/to/mount` followed by
-`umount /path/to/mount` on the VM. On the host, check the VFS queue and stats
-over the rclone socket recorded in `transport.json`; only stop the VM after
-confirming the writes are on the host. If the transport is already lost or
-expires, the local cache can only contain bytes already received.
+retains its local cache. The cache contains only bytes that reached the
+host, not writes that were left on the VM.
 
 The reported cache directory may contain private file data. Do not remove
 it until you have recovered or discarded those writes. When a volume contains
@@ -285,11 +279,10 @@ can keep receiving its input after the main command starts; it may need the
 main command to connect before consuming the rest. Late failures are reported
 without interrupting the command or its cleanup.
 
-On orderly exit, an optional `teardown` runs for a task that began execution,
-even if its setup stopped partway through, before releasing its dependencies.
-If teardown fails after the command could have started, oncolab keeps the VM.
-If the command could not have started, oncolab stops the VM even if teardown
-fails. Ctrl+C before the command can start does not guarantee teardown.
+An optional `teardown` runs for a task that began execution, even if its
+setup stopped partway through. It runs before releasing direct or transitive
+dependencies. If teardown fails, oncolab reports the failure and still
+attempts to stop the VM.
 Use `needs` for dependencies and `run` for commands. Older `depends` and
 `script` fields are not supported. To run a local script, stream it into the
 step with `copy = "prepare.sh:-"` and run `["bash", "-s"]`.
@@ -456,25 +449,13 @@ Changing only `HOME` does not change the UID.
 - SSH normally trusts the authenticated Colab bridge. If you have independently
   verified host keys, set `[ssh].known_hosts` to a local file that pins
   `colab-runtime`. Do not use a key copied from an unverified connection.
-- The local launcher requests shutdown; the VM runner reports teardown but
-  does not request shutdown itself. A shutdown is confirmed only when the
-  original Colab account's assignment list no longer includes that VM.
-- If the command could not have started, including after setup failure,
-  oncolab stops the VM. Ctrl+C before the command can start does not wait
-  for teardown hooks. Setup prepares a disposable VM: don't rely on it to make
-  durable changes outside the VM. Cancellation does not undo external
-  changes a setup hook already made.
-- If the connection is lost after the launcher may have allowed the command
-  to start, oncolab will not rerun the command. Without confirmation that
-  it exited and teardown finished, oncolab leaves the VM assigned and keeps
-  any unconfirmed volume writeback cache. Check `colab sessions` for the VM
-  identifier printed by oncolab.
-- Interactive Ctrl+C goes to the remote foreground process. For SIGINT
-  delivered to the local launcher after command admission, oncolab attempts
-  to relay a native signal over authenticated SSH. If this path is lost or
-  refused, it cannot promise delivery. If the launcher itself is killed
-  before it can request shutdown, use `colab sessions` to find and inspect
-  the remaining VM.
+- oncolab retries recoverable SSH failures before launching the command.
+  Once the command may have started, oncolab never launches it again.
+  If SSH cannot continue, oncolab requests that Colab stop the VM and
+  checks that it is no longer assigned.
+- Setup prepares a disposable VM. Do not rely on setup for durable external
+  writes: Ctrl+C during setup may stop the VM without running teardown
+  hooks, and does not roll back any external writes already made.
 
 ## Development
 

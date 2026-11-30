@@ -18,15 +18,13 @@ LOGIN = "No usable Colab credentials. Run 'colab sessions' in a terminal to sign
 
 
 class Failure(Exception):
-    def __init__(self, message, *, retry=False, delay=0, uncertain=False, detail=None,
-                 retry_after_hint=False, http_status=None):
+    def __init__(self, message, *, retry=False, delay=0, uncertain=False, detail=None, retry_after_hint=False):
         super().__init__(message)
         self.retry = retry
         self.delay = delay
         self.uncertain = uncertain
         self.detail = detail or message
         self.retry_after_hint = retry_after_hint
-        self.http_status = http_status
 
 
 def emit(**event):
@@ -35,10 +33,6 @@ def emit(**event):
         os.write(sys.stdout.fileno(), (json.dumps(event) + "\n").encode())
     except OSError:
         pass
-
-
-def valid_endpoint(endpoint):
-    return isinstance(endpoint, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", endpoint) is not None
 
 
 def retry_after(value):
@@ -55,41 +49,10 @@ def connect():
         from colab_cli import auth
         from google.auth.exceptions import RefreshError, TransportError
         from google.auth.transport.requests import AuthorizedSession
-        from requests.exceptions import ConnectionError, Timeout
-        from requests.utils import select_proxy
-        from urllib3.exceptions import MaxRetryError, NewConnectionError
     except ImportError:
         raise Failure("Cannot load Colab CLI authentication. Install or update 'google-colab-cli' with uv.") from None
 
-    class WriteSession(AuthorizedSession):
-        def request(self, method, url, **kwargs):
-            # Writes are serialized, and OAuth uses its own transport. The
-            # auth deadline and the wire deadline can raise the same Timeout.
-            self._post_dispatched = False
-            try:
-                return super().request(method, url, **kwargs)
-            except Timeout:
-                if method == "POST" and url == API + "/assign" and not self._post_dispatched:
-                    raise Failure("Colab request timed out", retry=True, detail="time out") from None
-                raise
-
-        def send(self, request, **kwargs):
-            if request.method == "POST":
-                self._post_dispatched = True
-            try:
-                return super().send(request, **kwargs)
-            except ConnectionError as exc:
-                # With the default zero-retry adapter this exact wrapper is a
-                # single failed direct connection, not an interrupted request.
-                error = exc.args[0] if exc.args else None
-                if (request.method == "POST" and request.url.partition("?")[0] == API + "/assign"
-                        and type(exc) is ConnectionError and isinstance(error, MaxRetryError)
-                        and isinstance(error.reason, NewConnectionError)
-                        and not select_proxy(request.url, kwargs.get("proxies"))):
-                    raise Failure("Could not reach Google Colab", retry=True, detail="network error") from None
-                raise
-
-    return credential_session(auth, WriteSession, RefreshError, TransportError)
+    return credential_session(auth, AuthorizedSession, RefreshError, TransportError)
 
 
 def identity_unavailable():
@@ -135,13 +98,6 @@ def credential_session(auth, authorized_session, refresh_error=(), transport_err
             credential_type.refresh = refresh
 
 
-def release_grant(session):
-    # Bind a later list request to the OAuth grant used for allocation.
-    # Store only a digest, never the refresh token.
-    token = getattr(getattr(session, "credentials", None), "refresh_token", None)
-    return sha256(token.encode()).hexdigest() if isinstance(token, str) and token else None
-
-
 class Allocation:
     def __init__(self, session, accelerator, variant, high_mem, request_timeout=120, *,
                  write_session=None, authenticate=None):
@@ -162,9 +118,8 @@ class Allocation:
 
     def request(self, method, path, *, params=None, token=None, timeout=None):
         from google.auth.exceptions import RefreshError, TransportError
-        from requests.exceptions import ChunkedEncodingError, ConnectionError, ConnectTimeout, ProxyError, SSLError, Timeout
+        from requests.exceptions import ChunkedEncodingError, ConnectTimeout, ConnectionError, ProxyError, SSLError, Timeout
 
-        creating = method == "POST" and path == "/assign"
         timeout = self.request_timeout if timeout is None else timeout
         headers = {"Accept": "application/json", "X-Colab-Client-Agent": "colab-cli"}
         if token:
@@ -175,107 +130,85 @@ class Allocation:
                                             timeout=(min(4, timeout), timeout), max_allowed_time=timeout,
                                             allow_redirects=False)
         except RefreshError as exc:
-            # The write session disables response-triggered refresh. A refresh
-            # error on create came from before_request, before the POST was sent.
-            uncertain = method == "POST" and not creating
             if exc.retryable:
                 failure = identity_unavailable()
-                failure.uncertain = uncertain
+                failure.uncertain = method == "POST"
                 raise failure from None
-            raise Failure(LOGIN, uncertain=uncertain) from None
+            raise Failure(LOGIN, uncertain=method == "POST") from None
+        except ConnectTimeout:
+            raise Failure("Colab connection timed out", retry=True, detail="connection timed out") from None
+        except SSLError:
+            raise Failure("Could not establish secure TLS with Colab; check the trusted certificates.",
+                          uncertain=method == "POST") from None
         except (Timeout, ConnectionError, TransportError, ChunkedEncodingError) as exc:
-            # AuthorizedSession uses requests for the Colab request itself;
-            # Google Auth's TransportError wraps the credential transport.
-            auth_transport = creating and isinstance(exc, TransportError)
-            cause = exc.__cause__ if auth_transport else exc
-            if isinstance(cause, SSLError):
-                raise Failure("Could not establish secure TLS with Colab; check the trusted certificates.",
-                              uncertain=method == "POST" and not auth_transport) from None
-            if isinstance(cause, ProxyError) and "407" in str(cause):
+            if isinstance(exc, ProxyError) and "407" in str(exc):
                 raise Failure("Your network proxy requires authentication; check its configuration.") from None
             message = "Colab request timed out" if isinstance(exc, Timeout) else "Could not reach Google Colab"
-            # ConnectTimeout is raised before the POST reaches Colab.
-            raise Failure(message, retry=True,
-                          uncertain=method == "POST" and not auth_transport and not isinstance(exc, ConnectTimeout),
+            raise Failure(message, retry=True, uncertain=method == "POST",
                           detail="time out" if isinstance(exc, Timeout) else "network error") from None
         code = response.status_code
         if not 200 <= code < 300:
             reason = {400: "invalid request or accelerator not available to this account",
                       401: LOGIN, 403: "Access denied; check the signed-in account",
-                      412: "Colab refused to allocate a new VM (session, usage or capacity limit)",
+                      412: "Allocation refused (session, usage or capacity limit)",
                       429: "Colab is rate limiting requests", 502: "Colab gateway error",
                       503: "Colab service unavailable", 504: "Colab gateway timed out"}.get(code, "unexpected response")
             if code == 400 and path == "/assign" and self.params["variant"] != "DEFAULT":
                 reason = f"Colab rejected {self.params['accelerator']}; try another accelerator or omit --gpu/--tpu"
-            retry_details = {502: "502 gateway error", 503: "503 unavailable", 504: "504 gateway timeout"}
-            if code == 500 and path in ("/assign", "/assignments"):
-                reason = "Colab internal server error"
-                retry_details[500] = "500 internal server error"
+            retry_details = {500: "500 server error", 502: "502 gateway error", 503: "503 unavailable", 504: "504 gateway timeout"}
             delay = retry_after(response.headers.get("Retry-After", ""))
             if path == "/assign" and delay and (code in retry_details or code == 429):
                 self.reconcile_after = max(self.reconcile_after, monotonic() + delay)
             if not math.isfinite(delay):
                 raise Failure(f"HTTP {code}: {reason}; server holdoff is too large to schedule",
-                              uncertain=method == "POST" and code >= 500, http_status=code)
+                              uncertain=method == "POST" and code >= 500)
             show_holdoff = code == 429 or delay > 120
             if show_holdoff and not delay:
                 reason += "; wait before trying again"
             # Respect a long server holdoff without making a normal command
             # wait for hours, and never start another request before it ends.
-            retry = code in retry_details or (code == 429 and method == "GET" and path == "/assignments")
-            raise Failure(f"HTTP {code}: {reason}", retry=retry,
+            raise Failure(f"HTTP {code}: {reason}", retry=code in retry_details,
                           delay=delay, retry_after_hint=show_holdoff and bool(delay),
-                          uncertain=method == "POST" and code >= 500, detail=retry_details.get(code),
-                          http_status=code)
+                          uncertain=method == "POST" and code >= 500, detail=retry_details.get(code))
         raw = response.text.removeprefix(")]}'\n")
         try:
             data = json.loads(raw) if raw.strip() else {}
             if not isinstance(data, dict):
                 raise ValueError
         except ValueError:
-            message = "Google Colab returned an unexpected response"
-            if not creating:
-                raise Failure(message, uncertain=method == "POST") from None
-        else:
-            endpoint = data.get("endpoint")
-            if not creating or valid_endpoint(endpoint):
-                return data
-            message = "Google Colab did not return a usable VM ID"
-        delay = retry_after(response.headers.get("Retry-After", ""))
-        if delay:
-            self.reconcile_after = max(self.reconcile_after, monotonic() + delay)
-        if not math.isfinite(delay):
-            raise Failure(f"{message}; server holdoff is too large to schedule", uncertain=True)
-        raise Failure(message, retry=True, uncertain=True, delay=delay, retry_after_hint=delay > 120)
+            raise Failure("Google Colab returned an unexpected response",
+                          uncertain=method == "POST") from None
+        return data
 
     def lookup(self, timeout=None):
         data = self.request("GET", "/assign", params=self.params, timeout=timeout)
         endpoint = data.get("endpoint")
         if endpoint is not None:
-            if not valid_endpoint(endpoint):
+            if not isinstance(endpoint, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", endpoint):
                 raise Failure("Google Colab returned an invalid VM ID")
             self.endpoint = endpoint
         return data
 
     def attempt(self):
-        # Keep polling the same allocation ID; a fresh token is not proof
-        # that a previous ambiguous POST failed to create the VM.
+        # Always reconcile against the same allocation ID before another POST.
         data = self.lookup()
         if self.endpoint:
             return data
-        if self.uncertain:
-            raise Failure("The previous VM allocation is still unconfirmed", retry=True,
-                          detail="checking the previous allocation")
         token = data.get("token")
         if not isinstance(token, str) or not token:
             raise Failure("Google Colab did not return an allocation token")
+        if self.uncertain:
+            raise Failure("Waiting for Colab to confirm the previous allocation request", retry=True)
         self.uncertain = True
         try:
             data = self.request("POST", "/assign", params=self.params, token=token)
         except Failure as exc:
             self.uncertain = exc.uncertain
             raise
-        self.endpoint = data["endpoint"]
+        endpoint = data.get("endpoint")
+        if not isinstance(endpoint, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", endpoint):
+            raise Failure("Google Colab did not return a usable VM ID")
+        self.endpoint = endpoint
         return data
 
     def run(self, attempts, backoff=1):
@@ -302,42 +235,14 @@ class Allocation:
                     delay -= 3600
                 sleep(delay)
 
-    def wait_for_release(self, endpoint, seconds, *, distinguish_active=False):
-        observed = None
-        deadline = monotonic() + seconds
-        while (remaining := deadline - monotonic()) > 0:
-            delay = .5
-            try:
-                data = self.request("GET", "/assignments", timeout=min(2, remaining))
-            except Failure as exc:
-                observed = None
-                if not exc.retry:
-                    raise
-                delay = max(delay, exc.delay)
-            else:
-                assignments = data.get("assignments")
-                if not isinstance(assignments, list) or any(
-                    not isinstance(item, dict) or not valid_endpoint(item.get("endpoint"))
-                    for item in assignments
-                ):
-                    raise Failure("Google Colab returned an invalid assignment list")
-                if all(item["endpoint"] != endpoint for item in assignments):
-                    return True
-                observed = False
-            if delay >= deadline - monotonic():
-                break
-            sleep(delay)
-        return observed if distinguish_active else False
-
     def cleanup(self):
         if not self.endpoint and not self.uncertain:
             return
         emit(label="Checking Colab VM…", detail="checking whether allocation completed")
-        cleanup_deadline = monotonic() + 10
         if not self.endpoint:
             # Allow late allocation to become visible, then reserve time
             # for both release calls inside the supervisor's 11-second grace.
-            deadline = cleanup_deadline - 4.5
+            deadline = monotonic() + 5.5
             while (remaining := deadline - monotonic()) > 0:
                 holdoff = self.reconcile_after - monotonic()
                 if holdoff >= remaining:
@@ -353,35 +258,55 @@ class Allocation:
                     break
                 sleep(max(0, min(.45, deadline - monotonic())))
         if not self.endpoint:
-            emit(error="Colab did not confirm a VM ID after reconciliation. No identified VM could be stopped.",
-                 unconfirmed=True)
+            emit(error="Colab did not confirm a VM ID; no identified VM could be stopped.", unconfirmed=True)
             return
-        path = "/unassign/" + self.endpoint
-        # Fetching a token is read-only. A ConnectTimeout is known not to
-        # deliver the POST; other POST failures may already have stopped it.
+        self.stop(self.endpoint, timeout=4)
+
+    def stop(self, endpoint, *, timeout=10):
+        """Request release once, then confirm this exact endpoint is absent."""
+        deadline = monotonic() + timeout
+        path = "/unassign/" + endpoint
+        # Read failures and connection timeouts before a POST was sent
+        # can be retried. After an ambiguous POST, only verify the result.
         for attempt in range(2):
             try:
-                release = self.request("GET", path, timeout=2)
+                token = self.request("GET", path, timeout=1).get("token")
+                if isinstance(token, str) and token:
+                    self.request("POST", path, token=token, timeout=1)
             except Failure as exc:
-                retry, delay = exc.retry, exc.delay
+                if attempt or exc.uncertain or not exc.retry or exc.delay + 2 >= deadline - monotonic():
+                    break
+                sleep(max(.25, exc.delay))
             else:
-                token = release.get("token")
-                if not isinstance(token, str) or not token:
-                    break
-                try:
-                    self.request("POST", path, token=token, timeout=2)
-                except Failure as exc:
-                    retry = exc.retry and not exc.uncertain and exc.http_status is None
-                    delay = exc.delay
-                else:
-                    break
-            delay = max(.25, delay)
-            if attempt or not retry or monotonic() + delay + 2 >= cleanup_deadline:
+                break
+        while (remaining := deadline - monotonic()) > 0:
+            delay = .35
+            try:
+                data = self.request("GET", "/assignments", timeout=min(2, remaining))
+            except Failure as exc:
+                if not exc.retry:
+                    raise
+                delay = max(delay, exc.delay)
+            else:
+                rows = data.get("assignments")
+                if not isinstance(rows, list) or any(not isinstance(row, dict) or
+                        not valid_endpoint(row.get("endpoint")) for row in rows):
+                    raise Failure("Google Colab returned an invalid assignment list")
+                if all(row["endpoint"] != endpoint for row in rows):
+                    return
+            if delay >= deadline - monotonic():
                 break
             sleep(delay)
-        if not self.wait_for_release(self.endpoint, cleanup_deadline - monotonic()):
-            raise Failure("VM release could not be confirmed")
-        return True
+        raise Failure("Could not confirm VM release")
+
+
+def valid_endpoint(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value)
+
+
+def release_grant(session):
+    token = getattr(getattr(session, "credentials", None), "refresh_token", None)
+    return sha256(token.encode()).hexdigest() if isinstance(token, str) and token else None
 
 
 def save_session(store, name, result, allocation):
@@ -398,9 +323,9 @@ def save_session(store, name, result, allocation):
         raise Failure("Google Colab returned invalid SSH connection details")
     state = dict(name=name, endpoint=allocation.endpoint, token=token, url=url,
                  token_expires_at=(datetime.now(timezone.utc) + timedelta(seconds=duration)).isoformat(),
+                 _release_grant=release_grant(allocation.session),
                  variant=allocation.params["variant"], accelerator=allocation.params["accelerator"],
-                 machine_shape="HIGH_RAM" if allocation.params.get("shape") == "hm" else "STANDARD",
-                 _release_grant=release_grant(allocation.session))
+                 machine_shape="HIGH_RAM" if allocation.params.get("shape") == "hm" else "STANDARD")
     pending = Path(store).with_suffix(".tmp")
     with os.fdopen(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
         json.dump({name: state}, out)
@@ -418,17 +343,14 @@ def debug_error(exc, debug):
 
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--stop":
-        endpoint = sys.argv[2]
-        grant = sys.stdin.read(65)
+        endpoint, grant = sys.argv[2], sys.stdin.read(65)
         if not valid_endpoint(endpoint) or not re.fullmatch(r"[0-9a-f]{64}", grant):
             return 1
         try:
-            session, write_session = connect()
+            session, writer = connect()
             if release_grant(session) != grant:
                 return 1
-            backend = Allocation(session, "NONE", "DEFAULT", False, write_session=write_session)
-            backend.endpoint = endpoint
-            backend.cleanup()
+            Allocation(session, "NONE", "DEFAULT", False, write_session=writer).stop(endpoint)
             return 0
         except (Failure, OSError):
             return 1
@@ -459,19 +381,14 @@ def main():
         emit(error="Unexpected error while creating a Colab VM. Use --debug for details.")
         debug_error(exc, debug == "1")
     finally:
-        # After atomic publication, only the launcher may stop this VM.
         if backend and status != 0 and not Path(store).is_file():
             try:
-                if backend.cleanup() is True:
-                    emit(released=True)
+                backend.cleanup()
             except Exception as exc:
-                if backend.endpoint:
-                    emit(error=f"Could not verify release of VM {backend.endpoint!r}; check 'colab sessions'.",
-                         unconfirmed=True)
-                else:
-                    emit(error="Colab did not confirm a VM ID; no identified VM could be stopped.",
-                         unconfirmed=True)
+                emit(error=f"Could not verify release of VM {backend.endpoint!r}.", unconfirmed=True)
                 debug_error(exc, debug == "1")
+            finally:
+                Path(store).unlink(missing_ok=True)
     return status
 
 

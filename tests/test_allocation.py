@@ -15,31 +15,6 @@ from allocator_fixture import fake_colab
 from oncolab import allocation, allocation_worker as worker, cli
 
 
-class NetworkException(Exception):
-    pass
-class RefreshError(Exception):
-    retryable = True
-exceptions = SimpleNamespace(RefreshError=RefreshError, TransportError=NetworkException)
-class TruncatedResponse(Exception):
-    pass
-class CertificateError(ConnectionError):
-    pass
-class ProxyError(ConnectionError):
-    pass
-class ConnectTimeout(ConnectionError, TimeoutError):
-    pass
-
-
-class ReadTimeout(TimeoutError):
-    pass
-
-
-requests = SimpleNamespace(Timeout=TimeoutError, ConnectTimeout=ConnectTimeout, ConnectionError=ConnectionError,
-                           ChunkedEncodingError=TruncatedResponse, ProxyError=ProxyError,
-                           SSLError=CertificateError)
-TRANSPORT_MODULES = {"google.auth.exceptions": exceptions, "requests.exceptions": requests}
-
-
 class Protocol(unittest.TestCase):
     def test_default_retry_starts_at_one_second_and_respects_server_delay(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["oncolab", "true"]):
@@ -109,7 +84,23 @@ class Protocol(unittest.TestCase):
         new_session.assert_called_once_with(credentials, max_refresh_attempts=0)
 
     def test_wire_parameters_and_http_errors(self):
-        with patch.dict(sys.modules, TRANSPORT_MODULES):
+        class NetworkException(Exception):
+            pass
+        class RefreshError(Exception):
+            retryable = True
+        exceptions = SimpleNamespace(RefreshError=RefreshError, TransportError=NetworkException)
+        class TruncatedResponse(Exception):
+            pass
+        class CertificateError(ConnectionError):
+            pass
+        class ProxyError(ConnectionError):
+            pass
+        class ConnectTimeout(TimeoutError):
+            pass
+        requests = SimpleNamespace(ConnectTimeout=ConnectTimeout, Timeout=TimeoutError, ConnectionError=ConnectionError,
+                                   ChunkedEncodingError=TruncatedResponse, ProxyError=ProxyError,
+                                   SSLError=CertificateError)
+        with patch.dict(sys.modules, {"google.auth.exceptions": exceptions, "requests.exceptions": requests}):
             session = Mock()
             session.request.side_effect = [
                 SimpleNamespace(status_code=503, headers={"Retry-After": "9"}),
@@ -148,260 +139,18 @@ class Protocol(unittest.TestCase):
                 backend.request("GET", "/assign")
             self.assertTrue(refusal.exception.retry)
 
-    @patch.dict(sys.modules, TRANSPORT_MODULES)
-    def test_connect_timeout_can_retry_allocation_post(self):
-        session = Mock()
-        token = SimpleNamespace(status_code=200, text='{"token":"assignment"}')
-        assigned = SimpleNamespace(status_code=200, text='{"endpoint":"own-vm"}')
-        session.request.side_effect = [token, ConnectTimeout(), token, assigned]
-        backend = worker.Allocation(session, "NONE", "DEFAULT", False)
-        with patch.object(worker, "emit"), patch.object(worker, "sleep"):
-            self.assertEqual(backend.run(2), {"endpoint": "own-vm"})
-        self.assertEqual([call.args[0] for call in session.request.call_args_list],
-                         ["GET", "POST", "GET", "POST"])
-
-    @patch.dict(sys.modules, TRANSPORT_MODULES)
-    def test_ambiguous_create_response_polls_same_id_without_reposting(self):
-        for response, delay in (
-            (ReadTimeout(), 1),
-            (SimpleNamespace(status_code=500, text="", headers={"Retry-After": "9"}), 9),
-            (SimpleNamespace(status_code=200, text="{", headers={"Retry-After": "60"}), 60),
-            (SimpleNamespace(status_code=200, text="{}", headers={"Retry-After": "4"}), 4),
-            (SimpleNamespace(status_code=200, text='{"endpoint":"not/a/vm"}', headers={}), 1),
-        ):
-            with self.subTest(response=response):
-                session = Mock()
-                token = SimpleNamespace(status_code=200, text='{"token":"assignment"}')
-                pending = SimpleNamespace(status_code=200, text='{"token":"another token"}')
-                assigned = SimpleNamespace(status_code=200, text='{"endpoint":"own-vm"}')
-                session.request.side_effect = [token, response, pending, assigned]
-                backend = worker.Allocation(session, "A100", "GPU", True)
-                with patch.object(worker, "emit") as emit, patch.object(worker, "sleep") as sleep:
-                    self.assertEqual(backend.run(3), {"endpoint": "own-vm"})
-                calls = session.request.call_args_list
-                self.assertEqual([c.args for c in calls],
-                                 [(method, worker.API + "/assign") for method in ("GET", "POST", "GET", "GET")])
-                self.assertEqual({c.kwargs["params"]["nbh"] for c in calls}, {backend.params["nbh"]})
-                self.assertTrue(all(c.kwargs["params"]["shape"] == "hm" for c in calls))
-                self.assertEqual([c.args[0] for c in sleep.call_args_list], [delay, 2])
-                if isinstance(response, ReadTimeout):
-                    details = [c.kwargs["detail"] for c in emit.call_args_list
-                               if c.kwargs["label"] == "Waiting to retry…"]
-                    self.assertEqual(details, ["time out", "checking the previous allocation"])
-
-    @patch.dict(sys.modules, TRANSPORT_MODULES)
-    def test_assign_lookup_500_is_retryable_before_and_after_post(self):
-        session = Mock()
-        unavailable = SimpleNamespace(status_code=500, headers={})
-        token = SimpleNamespace(status_code=200, text='{"token":"assignment"}')
-        assigned = SimpleNamespace(status_code=200, text='{"endpoint":"own-vm"}')
-        session.request.side_effect = [unavailable, token, unavailable, unavailable, assigned]
-        backend = worker.Allocation(session, "NONE", "DEFAULT", False)
-        with patch.object(worker, "emit"), patch.object(worker, "sleep"):
-            self.assertEqual(backend.run(4), {"endpoint": "own-vm"})
-        calls = session.request.call_args_list
-        self.assertEqual([c.args[0] for c in calls], ["GET", "GET", "POST", "GET", "GET"])
-        self.assertEqual({c.kwargs["params"]["nbh"] for c in calls}, {backend.params["nbh"]})
-
-    @patch.dict(sys.modules, TRANSPORT_MODULES)
-    def test_write_session_only_retries_definitely_unsent_create(self):
-        class MaxRetryError(Exception):
-            def __init__(self, reason):
-                self.reason = reason
-
-        class NewConnectionError(Exception):
-            pass
-
-        connect_error = ConnectionError(MaxRetryError(NewConnectionError()))
-        broken_connection = ConnectionError(MaxRetryError(ConnectionResetError()))
-        for mode, error, proxied, may_resend in (
-            ("auth timeout", TimeoutError(), False, True),
-            ("wire timeout", TimeoutError(), False, False),
-            ("direct connect", connect_error, False, True),
-            ("proxied connect", connect_error, True, False),
-            ("broken connection", broken_connection, False, False),
-        ):
-            with self.subTest(mode=mode):
-                wire_tokens = []
-                assigned = SimpleNamespace(status_code=200, text='{"endpoint":"own-vm"}')
-
-                class AuthorizedSession:
-                    def __init__(self, credentials, max_refresh_attempts):
-                        self.fail_first = True
-
-                    def request(self, method, url, *, headers, **kwargs):
-                        fail, self.fail_first = self.fail_first, False
-                        if fail and mode == "auth timeout":
-                            raise error
-                        request = SimpleNamespace(method=method, url=url + "?authuser=0", headers=headers)
-                        proxies = {"https": "http://fixture-proxy"} if proxied else {}
-                        return self.send(request, proxies=proxies, fail=fail)
-
-                    def send(self, request, *, proxies, fail):
-                        if fail and mode == "direct connect":
-                            raise error
-                        wire_tokens.append(request.headers["X-Goog-Colab-Token"])
-                        if fail:
-                            raise error
-                        return assigned
-
-                reader = Mock(credentials=object())
-                first = SimpleNamespace(status_code=200, text='{"token":"first"}')
-                fresh = SimpleNamespace(status_code=200, text='{"token":"fresh"}')
-                reader.request.side_effect = [first, fresh if may_resend else assigned]
-                auth = SimpleNamespace(_run_remote_flow=Mock(), get_credentials=lambda: reader)
-                modules = {
-                    "colab_cli": SimpleNamespace(auth=auth),
-                    "google.auth.transport.requests": SimpleNamespace(AuthorizedSession=AuthorizedSession),
-                    "requests.utils": SimpleNamespace(select_proxy=lambda url, proxies: proxies.get("https")),
-                    "urllib3.exceptions": SimpleNamespace(MaxRetryError=MaxRetryError, NewConnectionError=NewConnectionError),
-                }
-                with patch.dict(sys.modules, modules):
-                    backend = worker.Allocation(None, "NONE", "DEFAULT", False, authenticate=worker.connect)
-                    with patch.object(worker, "emit"), patch.object(worker, "sleep"):
-                        self.assertEqual(backend.run(2), {"endpoint": "own-vm"})
-                self.assertEqual(wire_tokens, ["fresh"] if may_resend else ["first"])
-
-    @patch.dict(sys.modules, TRANSPORT_MODULES)
-    def test_oauth_failure_before_create_post_uses_a_fresh_token(self):
-        for error in (RefreshError(), NetworkException()):
-            with self.subTest(error=type(error).__name__):
-                read, write = Mock(), Mock()
-                read.request.side_effect = [
-                    SimpleNamespace(status_code=200, text='{"token":"first"}'),
-                    SimpleNamespace(status_code=200, text='{"token":"fresh"}'),
-                ]
-                write.request.side_effect = [
-                    error, SimpleNamespace(status_code=200, text='{"endpoint":"own-vm"}'),
-                ]
-                backend = worker.Allocation(read, "NONE", "DEFAULT", False, write_session=write)
-                with patch.object(worker, "emit"), patch.object(worker, "sleep"):
-                    self.assertEqual(backend.run(2), {"endpoint": "own-vm"})
-                self.assertEqual([c.kwargs["headers"]["X-Goog-Colab-Token"] for c in write.request.call_args_list],
-                                 ["first", "fresh"])
-
-    @patch.dict(sys.modules, TRANSPORT_MODULES)
-    def test_fatal_oauth_transport_errors_do_not_retry_create_post(self):
-        for cause, hint in (
-            (CertificateError(), "trusted certificates"),
-            (ProxyError("Tunnel connection failed: 407 Proxy Authentication Required"), "proxy requires authentication"),
-        ):
-            with self.subTest(cause=type(cause).__name__):
-                wrapped = NetworkException()
-                wrapped.__cause__ = cause
-                read, write = Mock(), Mock()
-                read.request.return_value = SimpleNamespace(status_code=200, text='{"token":"first"}')
-                write.request.side_effect = wrapped
-                backend = worker.Allocation(read, "NONE", "DEFAULT", False, write_session=write)
-                with (patch.object(worker, "emit"), patch.object(worker, "sleep") as sleep,
-                      self.assertRaisesRegex(worker.Failure, hint)):
-                    backend.run(2)
-                write.request.assert_called_once()
-                sleep.assert_not_called()
-                self.assertFalse(backend.uncertain)
-
-    @patch.dict(sys.modules, TRANSPORT_MODULES)
-    def test_cleanup_recovers_transient_stop_failures_without_replaying_unknown_post(self):
-        token = SimpleNamespace(status_code=200, text='{"token":"release"}')
-        stopped = SimpleNamespace(status_code=200, text='{}')
-        absent = SimpleNamespace(status_code=200, text='{"assignments":[]}')
-        unavailable = SimpleNamespace(status_code=503, headers={"Retry-After": "1"})
-        for initial, methods in (
-            ([unavailable, token, stopped], ["GET", "GET", "POST"]),
-            ([token, ConnectTimeout(), token, stopped], ["GET", "POST", "GET", "POST"]),
-            ([token, unavailable], ["GET", "POST"]),
-        ):
-            with self.subTest(methods=methods):
-                session = Mock()
-                session.request.side_effect = [*initial, absent]
-                backend = worker.Allocation(session, "NONE", "DEFAULT", False)
-                backend.endpoint = "own-vm"
-                with patch.object(worker, "emit"), patch.object(worker, "sleep"):
-                    backend.cleanup()
-                self.assertEqual([call.args[0] for call in session.request.call_args_list], [*methods, "GET"])
-                self.assertTrue(session.request.call_args.args[1].endswith("/assignments"))
-
-    @patch.dict(sys.modules, TRANSPORT_MODULES)
-    def test_cleanup_checks_assignments_after_unassign_read_timeout(self):
-        session = Mock()
-        session.request.side_effect = [
-            SimpleNamespace(status_code=200, text='{"token":"release"}'), ReadTimeout(),
-            SimpleNamespace(status_code=200, text='{"assignments":[]}'),
-        ]
-        backend = worker.Allocation(session, "NONE", "DEFAULT", False)
-        backend.endpoint = "own-vm"
-        with patch.object(worker, "emit"):
-            backend.cleanup()
-        self.assertEqual([(c.args[0], c.args[1].removeprefix(worker.API))
-                          for c in session.request.call_args_list],
-                         [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm"), ("GET", "/assignments")])
-
-    @patch.dict(sys.modules, TRANSPORT_MODULES)
-    def test_cleanup_checks_assignments_after_404_without_retrying_stop(self):
-        for phase, headers in (("GET", {}), ("GET", {"Retry-After": "9999999999999"}), ("POST", {})):
-            with self.subTest(phase=phase, headers=headers):
-                session = Mock()
-                path = worker.API + "/unassign/own-vm"
-                calls = [("GET", path)]
-                responses = []
-                if phase == "POST":
-                    responses.append(SimpleNamespace(status_code=200, text='{"token":"release"}'))
-                    calls.append(("POST", path))
-                session.request.side_effect = [
-                    *responses, SimpleNamespace(status_code=404, headers=headers),
-                    SimpleNamespace(status_code=200, text='{"assignments":[]}'),
-                ]
-                backend = worker.Allocation(session, "NONE", "DEFAULT", False)
-                backend.endpoint = "own-vm"
-                with patch.object(worker, "emit"):
-                    backend.cleanup()
-                self.assertEqual([c.args for c in session.request.call_args_list],
-                                 [*calls, ("GET", worker.API + "/assignments")])
-
-    @patch.dict(sys.modules, TRANSPORT_MODULES)
-    def test_release_verification_retries_within_deadline(self):
-        for status, delay in ((500, 1), (503, 2), (429, 1), (429, 9)):
-            with self.subTest(status=status, retry_after=delay):
-                session = Mock()
-                session.request.side_effect = [
-                    SimpleNamespace(status_code=status, headers={"Retry-After": str(delay)}),
-                    SimpleNamespace(status_code=200, text='{"assignments":[]}'),
-                ]
-                backend = worker.Allocation(session, "NONE", "DEFAULT", False)
-                clock = 100
-
-                def advance(seconds):
-                    nonlocal clock
-                    clock += seconds
-
-                can_retry = delay < 6
-                with (patch.object(worker, "monotonic", side_effect=lambda: clock),
-                      patch.object(worker, "sleep", side_effect=advance)):
-                    self.assertEqual(backend.wait_for_release("own-vm", 6), can_retry)
-                self.assertEqual(clock, 100 + delay if can_retry else 100)
-                self.assertEqual([c.args for c in session.request.call_args_list],
-                                 [("GET", worker.API + "/assignments")] * (2 if can_retry else 1))
-
-    def test_invalid_assignment_endpoint_does_not_confirm_release(self):
-        for endpoint in ("own-vm\n", " "):
-            with self.subTest(endpoint=endpoint):
-                backend = worker.Allocation(None, "NONE", "DEFAULT", False)
-                with patch.object(backend, "request", return_value={"assignments": [{"endpoint": endpoint}]}):
-                    with self.assertRaisesRegex(worker.Failure, "invalid assignment list"):
-                        backend.wait_for_release("own-vm", 1)
-
-    def test_release_probe_distinguishes_assigned_from_unverified(self):
-        for response, expected in (
-            ({"assignments": [{"endpoint": "own-vm"}]}, False),
-            (worker.Failure("unavailable", retry=True), None),
-        ):
-            with self.subTest(response=response):
-                backend = worker.Allocation(None, "NONE", "DEFAULT", False)
-                replies = [response]
-                with (patch.object(backend, "request", side_effect=replies),
-                      patch.object(worker, "monotonic", side_effect=(0, 0, .6, 1)),
-                      patch.object(worker, "sleep")):
-                    self.assertIs(backend.wait_for_release("own-vm", 1, distinguish_active=True), expected)
+    def test_uncertain_post_reconciles_same_id_before_retry(self):
+        backend = worker.Allocation(None, "A100", "GPU", True)
+        with (patch.object(backend, "request", side_effect=[
+            {"token": "assignment"}, worker.Failure("timeout", retry=True, uncertain=True),
+            {"endpoint": "existing"},
+        ]) as request, patch.object(worker, "emit") as emit, patch.object(worker, "sleep")):
+            self.assertEqual(backend.run(4), {"endpoint": "existing"})
+        self.assertEqual([c.args[0] for c in request.call_args_list], ["GET", "POST", "GET"])
+        self.assertEqual(len({c.kwargs["params"]["nbh"] for c in request.call_args_list}), 1)
+        self.assertEqual(backend.params["shape"], "hm")
+        waiting, = [c.kwargs for c in emit.call_args_list if c.kwargs["label"] == "Waiting to retry…"]
+        self.assertEqual(waiting["detail"], "timeout")
 
     def test_creating_and_waiting_show_the_same_requested_target_and_attempt(self):
         for accelerator, variant, high_mem, target in (
@@ -471,36 +220,31 @@ class Protocol(unittest.TestCase):
         backend.uncertain = True
         with (patch.object(backend, "request", side_effect=[
             {"token": "not-visible"}, {"token": "still-not-visible"},
-            {"endpoint": "own-vm"}, {"token": "release"}, {},
-            {"assignments": [{"endpoint": "own-vm"}]}, {"assignments": [{"endpoint": "other-vm"}]},
+            {"endpoint": "own-vm"}, {"token": "release"}, {}, {"assignments": []},
         ]) as request, patch.object(worker, "emit"), patch.object(worker, "sleep")):
             backend.cleanup()
         self.assertEqual([c.args for c in request.call_args_list],
-                         [("GET", "/assign")] * 3 + [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm")]
-                         + [("GET", "/assignments")] * 2)
+                         [("GET", "/assign")] * 3 + [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm"), ("GET", "/assignments")])
 
 
-    def test_stop_rejects_wrong_login_and_verifies_the_assignment_list(self):
-        from io import StringIO
-
-        session = SimpleNamespace(credentials=SimpleNamespace(refresh_token="fixture grant"))
-        grant = worker.release_grant(session)
-        for supplied, response, expected in (
-            ("a" * 64, {"assignments": []}, 1),
-            (grant, {}, 1),
-            (grant, {"assignments": [{"endpoint": None}]}, 1),
-            (grant, {"assignments": [{"endpoint": "different-vm"}]}, 0),
-        ):
-            with (self.subTest(supplied=supplied, response=response),
-                  patch.object(sys, "argv", ["worker", "--stop", "vm"]),
-                  patch.object(sys, "stdin", StringIO(supplied)),
-                  patch.object(worker, "connect", return_value=(session, None)),
-                  patch.object(worker.Allocation, "request", side_effect=[{"token": "stop"}, {}, response]) as request,
-                  patch.object(worker, "emit")):
-                self.assertEqual(worker.main(), expected)
-                self.assertEqual([call.args for call in request.call_args_list],
-                                 [("GET", "/unassign/vm"), ("POST", "/unassign/vm"), ("GET", "/assignments")]
-                                 if supplied == grant else [])
+    def test_release_retries_only_a_definitely_unsent_post(self):
+        for uncertain in (False, True):
+            with self.subTest(uncertain=uncertain):
+                backend = worker.Allocation(None, "NONE", "DEFAULT", False)
+                failure = worker.Failure("timed out", retry=True, uncertain=uncertain)
+                requests = [{"token": "release"}, failure]
+                calls = [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm")]
+                if not uncertain:
+                    requests += [{"token": "fresh"}, {}]
+                    calls += calls.copy()
+                requests += [worker.Failure("HTTP 500", retry=True, delay=1),
+                             {"assignments": [{"endpoint": "unrelated-vm"}]}]
+                with (patch.object(backend, "request", side_effect=requests) as request,
+                      patch.object(worker, "sleep") as sleep):
+                    backend.stop("own-vm")
+                self.assertEqual([c.args for c in request.call_args_list],
+                                 calls + [("GET", "/assignments")] * 2)
+                self.assertEqual(sleep.call_args_list[-1].args, (1,))
 
     def test_cancellation_does_not_reconcile_before_server_holdoff(self):
         backend = worker.Allocation(None, "NONE", "DEFAULT", False)
@@ -510,7 +254,7 @@ class Protocol(unittest.TestCase):
               patch.object(backend, "lookup") as lookup, patch.object(worker, "emit") as emit):
             backend.cleanup()
         lookup.assert_not_called()
-        self.assertIn("did not confirm a VM ID", emit.call_args.kwargs["error"])
+        self.assertIn("no identified VM could be stopped", emit.call_args.kwargs["error"])
 
     def test_cleanup_is_armed_before_reporting_a_failed_post(self):
         backend = Mock()
@@ -539,32 +283,29 @@ class Protocol(unittest.TestCase):
             self.assertEqual(store.stat().st_mode & 0o777, 0o600)
             self.assertEqual(json.loads(store.read_text())["only-test-session"]["endpoint"], "only-test-vm")
 
-    def test_allocator_timeout_after_confirmed_stop_does_not_imply_unknown_vm(self):
-        code = """
-import signal, time
-def stop(*args):
-    print('{"released": true}', flush=True)
-    raise SystemExit(130)
-signal.signal(signal.SIGINT, stop)
-print("ready", flush=True)
-time.sleep(10)
-"""
-        with subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE,
-                              start_new_session=True) as process:
-            self.assertEqual(process.stdout.readline(), b"ready\n")
-            diagnostics = []
-            cancellation = allocation.Cancellation()
-            try:
-                status = allocation.supervise(process, allocation.AllocationLabel(), cancellation, diagnostics,
-                                              debug=False, budget=.4)
-            finally:
-                cancellation.close()
-                if process.poll() is None:
-                    process.kill()
-        self.assertEqual(status, 124)
-        self.assertEqual(diagnostics, [
-            ("VM creation timed out", "Colab confirmed that the allocated VM was stopped."),
-        ])
+    def test_sigint_at_successful_handoff_releases_vm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "sessions.json"
+            store.write_text(json.dumps({"oncolab-000000000000": {"endpoint": "fixture-vm", "_release_grant": "a" * 64}}))
+            installed = []
+
+            def change_handler(number, handler):
+                installed.append(handler)
+                if len(installed) == 2:
+                    # The last signal delivered to the allocator's handler
+                    # arrives just before restoring the previous handler.
+                    installed[0]()
+                return signal.default_int_handler
+
+            with (patch.object(cli, "signal", side_effect=change_handler),
+                  patch.object(cli, "run_allocator", return_value=0),
+                  patch("oncolab.vm.colab_python", return_value=["python"]),
+                  patch("oncolab.vm.sp.run", return_value=SimpleNamespace(returncode=0)) as stop,
+                  patch.object(cli, "cancel_footer")):
+                self.assertEqual(cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None,
+                                             (), {}, False, False, store), 130)
+            self.assertEqual(stop.call_args.args[0][-2:], ["--stop", "fixture-vm"])
+            stop.assert_called_once()
 
 
 class InstalledCLI(unittest.TestCase):
@@ -601,7 +342,7 @@ class InstalledCLI(unittest.TestCase):
             self.assertEqual(proc.returncode, 1)
             self.assertEqual(out, "")
             self.assertEqual(err, "[VM creation unconfirmed] HTTP 503: Colab service unavailable. "
-                                  "Colab did not confirm a VM ID after reconciliation. No identified VM could be stopped.\n")
+                                  "Could not confirm allocation; check 'colab sessions'.\n")
 
     def test_server_holdoff_uses_compact_duration_in_final_error(self):
         with tempfile.TemporaryDirectory() as tmp, self.run_cli("holdoff", tmp) as proc:

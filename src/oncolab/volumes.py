@@ -5,7 +5,6 @@ import json
 import os
 import re
 import secrets
-import shlex
 import shutil
 import signal
 import socket
@@ -13,9 +12,10 @@ import subprocess
 import sys
 import time
 import unicodedata
-from contextlib import ExitStack, contextmanager
-from importlib.resources import files
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from math import isfinite
+from importlib.resources import files
 from pathlib import Path
 from tempfile import mkdtemp
 from threading import Lock, Thread
@@ -27,46 +27,10 @@ from .diagnostics import outcome
 
 # Internal hooks run on the Colab VM, independently of the user's PATH.
 SYSTEM_PYTHON = "/usr/bin/python3"
-RECOVERY_SECONDS = 600
-# Keep exporters alive until the independently timed mux close has run.
-EXPORT_GRACE_SECONDS = 30
-CLOSE_TRANSPORT = """import json, os, subprocess, sys, time
-deadline = time.monotonic() + int(sys.argv[1])
-forwards = json.loads(sys.argv[2])
-target, mux = sys.argv[3], sys.argv[4:]
-def control(*args):
-    try:
-        return subprocess.run(mux + list(args) + [target], stdin=subprocess.DEVNULL,
-                              timeout=5).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-while time.monotonic() < deadline:
-    for pid, bindings in forwards[:]:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            if not any(control("cancel", "-R", binding) for binding in bindings):
-                control("exit")
-                sys.exit(1)
-            forwards.remove([pid, bindings])
-    if not forwards:
-        break
-    time.sleep(1)
-control("exit")
-"""
-
-# A closed owner pipe ends the export, unless an orderly exit granted it a
-# short recovery lease alongside the matching SSH control connection.
 SUPERVISE = """import select, subprocess, sys
 with subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL) as child:
     while child.poll() is None:
         if select.select([sys.stdin], [], [], .2)[0]:
-            lease = sys.stdin.buffer.readline().strip()
-            if lease.isdigit():
-                try:
-                    child.wait(timeout=int(lease))
-                except subprocess.TimeoutExpired:
-                    pass
             if child.poll() is None:
                 child.terminate()
                 try:
@@ -150,7 +114,6 @@ class Export:
         self.rc_path = temporary / "rc.sock"
         self.cache = cache
         self.flushed = False
-        self.leased = False
         self.lock = Lock()
         options = ["--cache-dir", str(cache)] if cache is not None else []
         with (temporary / "server.log").open("wb") as output:
@@ -235,17 +198,8 @@ class Export:
                 time.sleep(.2)
             raise TimeoutError("rclone did not confirm writeback to the source directory")
 
-    def lease(self):
-        if self.process.poll() is not None:
-            raise OSError("The local volume server has already stopped.")
-        self.process.stdin.write(f"{RECOVERY_SECONDS + EXPORT_GRACE_SECONDS}\n".encode())
-        self.process.stdin.flush()
-        self.leased = True
-
     def close(self):
         self.process.stdin.close()
-        if self.leased:
-            return
         try:
             self.process.wait(timeout=6)
         except subprocess.TimeoutExpired:
@@ -254,18 +208,6 @@ class Export:
             except ProcessLookupError:
                 pass
             self.process.wait()
-
-
-def reverse_port(ssh, target, port):
-    result = subprocess.run(
-        [*ssh, "-o", "ProxyCommand=false", "-O", "forward",
-         "-R", f"127.0.0.1:0:127.0.0.1:{port}", target],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10,
-    )
-    value = result.stdout.strip()
-    if result.returncode or not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 65535:
-        raise OSError("SSH could not establish a reverse port for a local volume.")
-    return int(value)
 
 
 class LocalVolumes:
@@ -279,10 +221,6 @@ class LocalVolumes:
         self.dispatched = False
         self.state = None
         self.temporary = None
-        self.kept_transport = None
-        self.forwarded_flush_port = None
-        self.forwarded_exports = {}
-        self.recovery_command = None
         self.stack = ExitStack()
 
     def __enter__(self):
@@ -313,8 +251,9 @@ class LocalVolumes:
                     name: {**export.volume, "cache": export.cache.name}
                     for name, export in self.exports.items() if export.cache is not None
                 }, indent=2) + "\n")
-            for export in self.exports.values():
-                export.wait_ready()
+            with ThreadPoolExecutor() as workers:
+                for startup in [workers.submit(export.wait_ready) for export in self.exports.values()]:
+                    startup.result()
             if self.state:
                 for ex in self.exports.values():
                     if not ex.volume["read_only"]:
@@ -364,7 +303,7 @@ class LocalVolumes:
         self.stack.callback(thread.join)
         self.stack.callback(server.shutdown)
 
-    def setup(self, ssh, target, steps, private_dir, *, conditional=False):
+    def setup(self, forward_port, steps, private_dir, *, conditional=False):
         if not self.exports:
             return steps
         setup_name = "local-volume-hooks"
@@ -379,14 +318,11 @@ class LocalVolumes:
             "argv": [SYSTEM_PYTHON, "-I", "-c", create, helper, source],
             "teardown": [SYSTEM_PYTHON, "-I", "-c", "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", private_dir],
         }}
-        flush_port = reverse_port(ssh, target, self.flush_port) if self.tokens else 0
-        self.forwarded_flush_port = flush_port or None
+        flush_port = forward_port(self.flush_port) if self.tokens else 0
         tokens = {export: token for token, export in self.tokens.items()}
-        self.forwarded_exports = {}
         for name, step in steps.items():
             if export := self.exports.get(name):
-                port = reverse_port(ssh, target, export.port)
-                self.forwarded_exports[name] = port
+                port = forward_port(export.port)
                 volume = export.volume
                 args = [volume["target"], str(port), "ro" if volume["read_only"] else "rw",
                         str(flush_port), tokens.get(export, "")]
@@ -417,86 +353,15 @@ class LocalVolumes:
     def unconfirmed(self):
         return self.dispatched and self.has_unflushed_writes
 
-    @contextmanager
-    def transport_directory(self):
-        directory = Path(mkdtemp(prefix="oc-", dir="/tmp"))
-        try:
-            yield str(directory)
-        finally:
-            if directory != self.kept_transport:
-                shutil.rmtree(directory, ignore_errors=True)
-
-    def keep_transport(self, ssh, target, directory):
-        if not self.unconfirmed:
-            return False
-        mux = [*ssh, "-o", "ProxyCommand=false", "-O"]
-        quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-
-        def cancel_bindings(remote, local):
-            # Some OpenSSH builds retain the requested port (zero) in the
-            # mux table; others match the allocated port on cancellation.
-            return [f"127.0.0.1:{port}:127.0.0.1:{local}" for port in (0, remote)]
-
-        def cancel(remote, local):
-            return any(subprocess.run([*mux, "cancel", "-R", binding, target], timeout=4, **quiet).returncode == 0
-                       for binding in cancel_bindings(remote, local))
-
-        leased = {}
-        try:
-            if subprocess.run([*mux, "check", target], timeout=2, **quiet).returncode:
-                return False
-            if self.forwarded_flush_port and not cancel(self.forwarded_flush_port, self.flush_port):
-                return False  # The in-process flush listener does not outlive oncolab.
-            for name, export in self.exports.items():
-                try:
-                    export.lease()
-                except OSError:
-                    if not cancel(self.forwarded_exports[name], export.port):
-                        return False
-                else:
-                    leased[name] = export
-            if not any(not ex.flushed and ex.cache is not None for ex in leased.values()):
-                return False
-
-            # A new recovery shell can reset the mux idle timer. Close it at
-            # the original deadline; cancel individual ports if an exporter dies.
-            bindings = [[ex.process.pid, cancel_bindings(self.forwarded_exports[name], ex.port)]
-                        for name, ex in leased.items()]
-            control = Path(directory) / "ssh"
-            command = shlex.join(["ssh", "-F", os.devnull, "-S", str(control),
-                                  "-o", "ProxyCommand=false", "root@colab-runtime"])
-            (self.state / "transport.json").write_text(json.dumps({
-                "ssh": command, "recovery_seconds": RECOVERY_SECONDS,
-                "rclone_sockets": {name: str(ex.rc_path) for name, ex in leased.items() if ex.cache is not None},
-            }, indent=2) + "\n")
-            subprocess.Popen([sys.executable, "-c", CLOSE_TRANSPORT, str(RECOVERY_SECONDS),
-                              json.dumps(bindings), target, *mux], start_new_session=True, **quiet)
-        except (OSError, subprocess.SubprocessError):
-            return False
-        self.kept_transport = Path(directory)
-        self.recovery_command = command
-        return True
-
     def __exit__(self, *exc):
         try:
-            if self.recovery_command is not None:
-                write_diagnostic(outcome("Volume recovery available",
-                                         f"Connection retained for up to {RECOVERY_SECONDS // 60} minutes. "
-                                         f"Reconnect with: {self.recovery_command}", color=self.color))
-            else:
-                for export in self.exports.values():
-                    export.leased = False
-                if self.state:
-                    (self.state / "transport.json").unlink(missing_ok=True)
+            self.stack.close()
         finally:
-            try:
-                self.stack.close()
-            finally:
-                if self.temporary and self.kept_transport is None:
-                    shutil.rmtree(self.temporary, ignore_errors=True)
-                if self.state:
-                    if self.unconfirmed:
-                        write_diagnostic(outcome("Volume writes unconfirmed", f"Kept the local cache at {self.state}.",
-                                                 color=self.color))
-                    else:
-                        shutil.rmtree(self.state, ignore_errors=True)
+            if self.temporary:
+                shutil.rmtree(self.temporary, ignore_errors=True)
+            if self.state:
+                if self.unconfirmed:
+                    write_diagnostic(outcome("Volume writes unconfirmed", f"Kept the local cache at {self.state}.",
+                                             color=self.color))
+                else:
+                    shutil.rmtree(self.state, ignore_errors=True)

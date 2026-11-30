@@ -42,7 +42,7 @@ config = "./rclone-colab.conf"
 # Before the main command starts, oncolab redirects rclone's config
 # writes to /dev/null and removes the staged config and control socket.
 # During teardown, mounts are unmounted before stopping the daemon.
-# Failed unmount leaves the daemon and VM running.
+# A failed unmount is reported; oncolab still requests VM release.
 
 [setup.work]
 description = "Mounting Google Drive…"

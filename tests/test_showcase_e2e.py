@@ -56,15 +56,7 @@ class Showcase(unittest.TestCase):
     def test_missing_uv_is_a_setup_failure_and_releases_the_vm(self):
         self.run_case(streamed=False, missing_uv=True)
 
-    def test_parallel_preflight_error_stops_even_if_setup_teardown_fails(self):
-        self.run_case(streamed=False, missing_command_env=True)
-
-    def test_exec_error_is_distinct_from_user_command_exit_127(self):
-        for missing in (False, True):
-            with self.subTest(missing=missing):
-                self.run_case(streamed=False, exec_result="missing" if missing else "exit-127")
-
-    def run_case(self, *, streamed, missing_uv=False, missing_command_env=False, exec_result=None):
+    def run_case(self, *, streamed, missing_uv=False):
         executable = shutil.which("oncolab")
         self.assertIsNotNone(executable)
         with tempfile.TemporaryDirectory(prefix="oc-e2e-", dir="/tmp") as directory:
@@ -86,13 +78,11 @@ class Showcase(unittest.TestCase):
             profile = root / "test.toml"
             prepare = ('copy = "prepare.sh:-"\nrun = ["bash", "-e", "-o", "pipefail", "-s"]' if streamed
                        else """run = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf setup > prepared'""")
-            teardown_exit = "; false" if missing_command_env or exec_result else ""
-            entrypoint = "" if exec_result else """entrypoint = ["sh", "-ec", 'test "$SHARED" = profile; test "$COMMAND_ONLY" = ssh-only; exec "$@"', "entrypoint"]"""
             profile.write_text(f'''workdir = "{work}"
 ports = ["18080:8765"]
 [launch]
 needs = []
-{entrypoint}
+entrypoint = ["sh", "-ec", 'test "$SHARED" = profile; test "$COMMAND_ONLY" = ssh-only; exec "$@"', "entrypoint"]
 [env]
 VALUE = "shared"
 SHARED = "profile"
@@ -106,41 +96,18 @@ COMMAND_ONLY = "${{TEST_COMMAND_VALUE}}"
 needs = ["prepare"]
 copy = [{{ source = "data.txt", target = "data", chmod = 0o640 }}]
 run = 'test "$(cat prepared)" = setup'
-teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf teardown > done{teardown_exit}'
+teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf teardown > done'
 [setup.prepare]
 {prepare}
 ''')
             env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FAKE_RAM": str(fake_ram),
-                   "XDG_CONFIG_HOME": str(root), "NO_COLOR": "1", "TEST_RELEASE_MARKER": str(root / "released")}
+                   "XDG_CONFIG_HOME": str(root), "NO_COLOR": "1"}
             env.pop("ONCOLAB_PARALLEL_SETUP", None)
             if missing_uv:
                 env.update(TEST_OWNER_UV_MISSING="1", TEST_RELEASE_MARKER=str(root / "released"))
-            override = [] if missing_command_env else ["-e", "VALUE=override"]
-            env.pop("NOT_DEFINED_ON_REMOTE", None)
-            if exec_result == "missing":
-                command = [str(root / "no-such-command")]
-            elif exec_result == "exit-127":
-                command = ["/bin/sh", "-c", "touch payload-ran; exit 127"]
-            else:
-                command = ["sh", "-ec", 'test "$VALUE" = override; test "$SHARED" = profile; test -z "$(find "$FAKE_RAM" -name "*env.json")"; cat']
-            result = subprocess.run([executable, "--config", str(profile), "--profile", "web", *override, "--", *command],
+            result = subprocess.run([executable, "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",
+                                     "sh", "-ec", 'test "$VALUE" = override; test "$SHARED" = profile; test -z "$(find "$FAKE_RAM" -name "*env.json")"; cat'],
                                     env=env, input="main stdin\n", text=True, capture_output=True, timeout=20)
-            if exec_result:
-                self.assertEqual(result.returncode, 125, result.stderr)
-                self.assertIn("[Cleanup incomplete]", result.stderr)
-                self.assertIs((root / "released").exists(), exec_result == "missing")
-                self.assertIs((work / "payload-ran").exists(), exec_result == "exit-127")
-                self.assertEqual("colab sessions" in result.stderr, exec_result == "exit-127")
-                return
-            if missing_command_env:
-                self.assertEqual(result.returncode, 125, result.stderr)
-                self.assertEqual(result.stdout, "")
-                self.assertIn("[Command could not start]", result.stderr)
-                self.assertIn("[Cleanup incomplete]", result.stderr)
-                self.assertNotIn("colab sessions", result.stderr)
-                self.assertEqual((work / "done").read_text(), "teardown")
-                self.assertEqual((root / "released").read_text(), "stop\n")
-                return
             if missing_uv:
                 self.assertEqual(result.returncode, 127, result.stderr)
                 self.assertIn("[Setup could not start] uv is not available on the Colab VM.", result.stderr)
@@ -152,5 +119,4 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
             self.assertEqual((work / "data").read_text(), "copied")
             self.assertEqual((work / "data").stat().st_mode & 0o777, 0o640)
             self.assertEqual((work / "done").read_text(), "teardown")
-            self.assertEqual((root / "released").read_text(), "stop\n")
             self.assertFalse((work / "prepare.sh").exists())

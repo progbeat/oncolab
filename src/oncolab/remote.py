@@ -4,22 +4,21 @@ import fcntl
 import json
 import os
 import shutil
-import socket
 import stat
 import subprocess as sp
 import sys
 import time
 from functools import partial
 from pathlib import Path
-from signal import SIGHUP, SIGINT, SIGKILL, SIGTERM, SIGUSR1, signal
+from signal import SIGHUP, SIGINT, SIGKILL, SIGTERM, signal
 from tempfile import TemporaryFile
 
 if __package__:
     from .diagnostics import outcome, safe_subprocess_details
     from .env import expand_profile_env
     from .progress import progress
-    from .ssh_pipeline import (COMMAND_GRANT, COMMAND_NOT_STARTED, SETUP_CANCEL, SETUP_LISTENING, SETUP_READY, TEARDOWN_COMPLETE,
-                               CommandStateUnknown, SetupGate, receive, stdin_packets, staging_directories)
+    from .ssh_pipeline import (SETUP_LISTENING, CommandStateUnknown, SetupGate,
+                               receive, stdin_packets, staging_directories)
 
 
 _ONCOLAB_COLOR = False
@@ -387,9 +386,6 @@ class Lifecycle:
         self.setup = None
         self.command = None
         self.interrupted = 0
-        self.targeted_interrupt_pending = False
-        self.interrupt_before_grant = False
-        self.spawning_command = False
         self.environment = None
         self.profile_environment = None
         self.nodes = {}
@@ -439,35 +435,11 @@ class Lifecycle:
                 # it can replace an already known exit code at shutdown.
                 pass
 
-    def signal_command(self):
-        command = self.command
-        if self.targeted_interrupt_pending and command is not None:
-            self.targeted_interrupt_pending = False
-            try:
-                if command.poll() is None:
-                    group = os.getpgid(command.pid)
-                    if sys.stdin.isatty():
-                        foreground = os.tcgetpgrp(sys.stdin.fileno())
-                        if foreground > 0:
-                            group = foreground
-                    os.killpg(group, self.interrupted)
-            except ProcessLookupError:
-                pass
-
-    def interrupt(self, number, _, *, targeted=False):
-        if number == SIGINT and self.command is not None and not targeted:
-            # The foreground command already received the terminal signal.
-            # This must not consume a later SIGINT sent to the launcher.
-            return
+    def interrupt(self, number, _):
         if not self.interrupted:
             self.interrupted = number
-            self.targeted_interrupt_pending = targeted
             if self.setup is not None:
                 self.setup.get_loop().call_soon_threadsafe(self.setup.cancel)
-            elif targeted:
-                self.signal_command()
-            elif number == SIGINT and (self.interrupt_before_grant or self.spawning_command):
-                raise KeyboardInterrupt
             elif self.command is not None and number != SIGINT:
                 self.command.send_signal(number)
 
@@ -593,8 +565,8 @@ class Lifecycle:
             hold(name)
         preserve = {Path(step["mount_target"]) for name, (step, _) in self.nodes.items()
                     if name in held and "mount_target" in step}
-        released = drive.close(preserve, keep_daemon="rcd" in held) if drive else True
-        return released and not failed
+        drive_ok = drive.close(preserve, keep_daemon="rcd" in held) if drive else True
+        return drive_ok and not failed
 
 
 async def active_setup(setup, roots, environment):
@@ -895,16 +867,8 @@ async def pipeline_setup(run, lifecycle, plan, drive, gate):
             descriptor = gate.peer.fileno()
 
             def disconnected():
-                # Only a cancellation can arrive before setup hands off.
-                peek = gate.peer.recv(len(SETUP_CANCEL), socket.MSG_PEEK)
-                if peek and SETUP_CANCEL.startswith(peek) and peek != SETUP_CANCEL:
-                    return
                 loop.remove_reader(descriptor)
-                if peek == SETUP_CANCEL:
-                    gate.peer.recv(len(SETUP_CANCEL))
-                    lifecycle.interrupt(SIGINT, None)
-                else:
-                    lifecycle.interrupt(SIGTERM, None)
+                lifecycle.interrupt(SIGTERM, None)
 
             loop.add_reader(descriptor, disconnected)
 
@@ -936,13 +900,9 @@ def main():
     control_dir = Path(plan["pipeline_control"]).parent if owner else None
     gate = None
     owner_reports = None
-    lifecycle_peer = None
-    grant_input = None
     saved_stderr = None
     sent_result = False
     command_stopped = True
-    command_not_started = False
-    grant_requested = False
     live = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
     handoff = plan.get("terminal_handoff")
 
@@ -958,18 +918,9 @@ def main():
     jobdir = Path(plan["jobdir"]) if "jobdir" in plan else None
     setup_env, command_env, profile_command_env = {}, {}, {}
     lifecycle = Lifecycle()
-    lifecycle.interrupt_before_grant = bool(plan.get("lifecycle_socket"))
     status = 1
     previous = {n: signal(n, lifecycle.interrupt) for n in (SIGINT, SIGHUP, SIGTERM)}
-    identity_file = plan.get("signal_target_path")
-    if identity_file:
-        previous[SIGUSR1] = signal(SIGUSR1, lambda *_: lifecycle.interrupt(SIGINT, None, targeted=True))
     try:
-        if identity_file and sys.platform == "linux":
-            pid = os.getpid()
-            start = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-            with os.fdopen(os.open(identity_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as identity:
-                identity.write(f"{pid} {start}\n")
         if owner:
             staging_directories(plan["pipeline_dirs"])
             control_dir.mkdir(mode=0o700)
@@ -1014,10 +965,6 @@ def main():
         if live:
             lifecycle.setup_output = []
         if owner:
-            if plan.get("pipeline_local_grant"):
-                # The async staging reader owns its descriptor. Retain a
-                # separate handle for the later, synchronous grant handshake.
-                grant_input = os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0)
             # The command side must never connect to a setup gate whose
             # synchronous preflight already failed.
             sys.stdout.buffer.write(SETUP_LISTENING)
@@ -1042,25 +989,7 @@ def main():
                 if owner:
                     gate.send("run", os.getcwd(), runtime_env, command_env, profile_command_env)
                     sent_result = True
-                    def allow_command():
-                        nonlocal command_not_started, grant_requested
-                        os.set_blocking(grant_input.fileno(), True)
-                        grant_requested = command_not_started = True
-                        sys.stdout.buffer.write(SETUP_READY)
-                        sys.stdout.buffer.flush()
-                        if grant_input.readline(len(COMMAND_GRANT) + 1) != COMMAND_GRANT:
-                            raise ConnectionError("The local launcher did not grant command startup")
-                        plan["pipeline_granted"] = True
-                        command_not_started = False
-
-                    def note_not_started():
-                        nonlocal command_not_started
-                        command_not_started = True
-
-                    status = gate.receive_status(lambda: lifecycle.interrupted, native_signal=bool(identity_file),
-                                                 allow_command=allow_command if grant_input is not None else None,
-                                                 on_not_started=note_not_started,
-                                                 interrupt_grace=plan.get("native_interrupt_grace", 4))
+                    status = gate.receive_status(lambda: lifecycle.interrupted)
                 else:
                     takeover()
                     try:
@@ -1073,60 +1002,22 @@ def main():
                         environment = {name: value for name, value in
                                        (lifecycle.environment | expanded | command_env).items()
                                        if value is not None}
-                        if path := plan.get("lifecycle_socket"):
-                            lifecycle_peer = socket.socket(socket.AF_UNIX)
-                            lifecycle_peer.settimeout(10)
-                            lifecycle_peer.connect(path)
-                            grant_requested = command_not_started = True
-                            lifecycle_peer.sendall(SETUP_READY)
-                            with lifecycle_peer.makefile("rb") as reader:
-                                if reader.readline(len(COMMAND_GRANT) + 1) != COMMAND_GRANT:
-                                    raise ConnectionError("The local launcher did not grant command startup")
-                            plan["pipeline_granted"] = True
-                            lifecycle.interrupt_before_grant = False
-                        child = None
-                        lifecycle.spawning_command = True
-                        try:
-                            if lifecycle.interrupted:
-                                command_not_started = True
-                                status = 128 + lifecycle.interrupted
-                            else:
-                                group = {"process_group": 0} if lifecycle_peer is not None and not sys.stdin.isatty() else {}
-                                command_not_started = False
-                                child = sp.Popen(argv, env=environment, **group)
-                                lifecycle.command = child
-                        except KeyboardInterrupt:
-                            # If fork was in flight, don't guess whether the
-                            # child got the terminal SIGINT or ran at all.
-                            command_stopped = False
-                            status = 130
-                        except (OSError, ValueError):
-                            command_not_started = True
-                            raise
-                        finally:
-                            lifecycle.spawning_command = False
-                        if child is not None and command_stopped:
-                            with child as cmd:
-                                # A targeted signal can arrive while Popen
-                                # has started the child but not installed it.
-                                lifecycle.signal_command()
-                                code = cmd.wait()
-                            status = code if code >= 0 else 128 - code
-            except (OSError, ValueError) as exc:
+                        with sp.Popen(argv, env=environment) as cmd:
+                            lifecycle.command = cmd
+                            code = cmd.wait()
+                        status = code if code >= 0 else 128 - code
+            except OSError as exc:
                 if owner:
                     raise
-                reason = exc.strerror if isinstance(exc, OSError) else str(exc)
-                report("Command could not start", f"{argv[0]}: {reason}.")
+                report("Command could not start", f"{argv[0]}: {exc.strerror}.")
                 status = 127 if isinstance(exc, FileNotFoundError) else 126
-    except KeyboardInterrupt:
-        if not lifecycle.interrupt_before_grant:
-            raise
-        status = 130
     except (OSError, RuntimeError) as exc:
         takeover()
         if owner and isinstance(exc, CommandStateUnknown):
             command_stopped = False
             report("Cleanup incomplete", str(exc))
+        elif lifecycle.interrupted and isinstance(exc, OSError):
+            status = 128 + lifecycle.interrupted
         else:
             report("Remote preparation failed", str(exc))
         status = status or 1
@@ -1136,17 +1027,6 @@ def main():
         status = status or 1
     finally:
         lifecycle.command = None
-        if command_not_started and grant_requested:
-            try:
-                if lifecycle_peer is not None:
-                    lifecycle_peer.sendall(COMMAND_NOT_STARTED)
-                elif owner:
-                    sys.stdout.buffer.write(COMMAND_NOT_STARTED)
-                    sys.stdout.buffer.flush()
-            except OSError:
-                pass
-        if grant_input is not None:
-            grant_input.close()
         if gate is not None and gate.peer is not None and not sent_result:
             try:
                 if lifecycle.setup_output is not None:
@@ -1155,40 +1035,16 @@ def main():
             except (OSError, ValueError):
                 pass
         try:
-            cancelled_pre_grant = lifecycle.interrupt_before_grant and lifecycle.interrupted == SIGINT
-            released = cancelled_pre_grant or (command_stopped and lifecycle.cleanup(drive))
-            if cancelled_pre_grant:
-                status = 130
-            if jobdir and command_stopped and not cancelled_pre_grant:
+            cleanup_ok = command_stopped and lifecycle.cleanup(drive)
+            if jobdir and command_stopped:
                 shutil.rmtree(jobdir, ignore_errors=True)
-        except KeyboardInterrupt:
-            if not lifecycle.interrupt_before_grant:
-                raise
-            status, released = 130, True
         except OSError as exc:
             report("Cleanup incomplete", f"Cleanup failed: {exc.strerror}.")
-            released = False
+            cleanup_ok = False
         except Exception as exc:
-            internal_error("remote cleanup; leaving the VM running", exc, plan.get("debug"))
-            released = False
-    if plan.get("pipeline_granted") and released and not command_not_started:
-        # Report success privately only after teardown has completed.
-        frame = TEARDOWN_COMPLETE
-        try:
-            if lifecycle_peer is not None:
-                lifecycle_peer.sendall(frame)
-            elif owner:
-                sys.stdout.buffer.write(frame)
-                sys.stdout.buffer.flush()
-        except OSError:
-            pass
-    if lifecycle_peer is not None:
-        lifecycle_peer.close()
-
-    if released or (status == 130 and (command_not_started or not command_stopped)):
-        final_status = status if status >= 0 else 128 - status
-    else:
-        final_status = 125
+            internal_error("remote cleanup", exc, plan.get("debug"))
+            cleanup_ok = False
+    final_status = (status if status >= 0 else 128 - status) if cleanup_ok else 125
 
     if gate is not None:
         try:
@@ -1222,8 +1078,6 @@ def main():
                 owner_reports.close()
     if control_dir is not None:
         shutil.rmtree(control_dir, ignore_errors=True)
-    if identity_file:
-        Path(identity_file).unlink(missing_ok=True)
     for number, handler in previous.items():
         signal(number, handler)
     return final_status

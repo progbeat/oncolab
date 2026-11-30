@@ -24,7 +24,7 @@ class Terminal(unittest.TestCase):
         fake_colab(root)
         ssh = root / "ssh"
         ssh.write_text(f"#!{sys.executable}\n" + r'''
-import json, os, shlex, signal, socket, subprocess, sys, time
+import json, os, shlex, signal, subprocess, sys, time
 from pathlib import Path
 argv = sys.argv[1:]
 if "-O" in argv:
@@ -36,8 +36,6 @@ if "-M" in argv:
             local, remote = argv[i + 1].split(":", 1)
             if local.endswith("/summary.sock"):
                 Path(local).symlink_to(root / "remote-summary")
-        if arg == "-R" and argv[i + 1].endswith("/lifecycle.sock"):
-            (root / "lifecycle-path").write_text(argv[i + 1].split(":", 1)[1])
     if os.environ.get("TEST_SSH_HANG"):
         # Model a wedged client plus a proxy that inherited SSH's stderr.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -79,40 +77,39 @@ if "-M" in argv:
             (Path(os.environ["XDG_CONFIG_HOME"]) / "waiting-for-passphrase").touch()
             assert terminal.readline() == "fixture phrase\n"
     raise SystemExit(0)
+if retry_owner := os.environ.get("TEST_OWNER_REFUSE"):
+    root = Path(os.environ["XDG_CONFIG_HOME"])
+    log = Path(argv[argv.index("-E") + 1])
+    if log.name == "owner-ssh.log":
+        attempts = root / "owner-attempts"
+        count = int(attempts.read_text()) if attempts.exists() else 0
+        attempts.write_text(str(count + 1))
+        if count < int(retry_owner):
+            if "LogVerbose=*:mux_client_request_session():*" in argv:
+                log.write_text("mux_client_request_session: session request failed: Session open refused by peer")
+            raise SystemExit(255)
+        print("oncolab-setup-listening", flush=True)
+        while not (root / "payload-entered").exists():
+            time.sleep(.01)
+    else:
+        (root / "payload-entered").touch()
+        print("done")
+    raise SystemExit(0)
 if os.environ.get("TEST_SSH_DELAYED_OWNER"):
     root = Path(os.environ["XDG_CONFIG_HOME"])
     if "-T" in argv:
         time.sleep(.45)
         sys.stdout.write("oncolab-setup-listening\n")
         sys.stdout.flush()
-        sys.stdin.buffer.readline()
         while not (root / "payload-entered").exists():
             time.sleep(.02)
-        print("oncolab-command-ready", flush=True)
-        assert sys.stdin.buffer.readline() == b"oncolab-command-go\n"
-        print("oncolab-teardown-complete", flush=True)
-        (root / "payload-done").touch()
         raise SystemExit(0)
     assert "-t" in argv
     (root / "payload-entered").touch()
-    while not (root / "payload-done").exists():
-        time.sleep(.02)
     print("PAYLOAD_STARTED")
     raise SystemExit(0)
-def lifecycle(complete=True):
-    marker = Path(os.environ["XDG_CONFIG_HOME"]) / "lifecycle-path"
-    if marker.exists():
-        with socket.socket(socket.AF_UNIX) as peer:
-            peer.connect(marker.read_text())
-            peer.sendall(b"oncolab-command-ready\n")
-            with peer.makefile("rb") as reader:
-                assert reader.readline() == b"oncolab-command-go\n"
-            if complete:
-                peer.sendall(b"oncolab-teardown-complete\n")
-
 if "-T" in argv:
     if shlex.split(argv[-1])[-1] == "fail-with-traceback":
-        lifecycle()
         print("Traceback (most recent call last):\nRuntimeError: user failure", file=sys.stderr)
         raise SystemExit(19)
     if shlex.split(argv[-1])[-1] == "transport-255":
@@ -120,18 +117,15 @@ if "-T" in argv:
                                                      "read from master failed: Broken pipe")
         raise SystemExit(255)
     if shlex.split(argv[-1])[-1] == "transport-lost":
-        lifecycle(False)
         assert "LogLevel=ERROR" in argv and "LogVerbose=*:mux_client_request_session():*" in argv
         Path(argv[argv.index("-E") + 1]).write_text("debug2: mux_client_request_session: master session id: 2\n"
                                                      "debug2: Control master terminated unexpectedly")
         raise SystemExit(255)
     if shlex.split(argv[-1])[-1] == "exit-255":
-        lifecycle()
         Path(argv[argv.index("-E") + 1]).write_text("debug2: Received exit status from master 255")
         print("user output")
         print("mux_client_request_session: this is payload stderr", file=sys.stderr)
         raise SystemExit(255)
-    lifecycle()
     sys.stdout.buffer.write(sys.stdin.buffer.read())
     raise SystemExit(0)
 assert "-t" in argv and os.isatty(0)
@@ -143,7 +137,6 @@ if os.environ.get("TEST_TTY_START_FAILURE"):
     print("oops", file=sys.stderr)
     raise SystemExit(7)
 if os.environ.get("TEST_TTY_RAW_OUTPUT"):
-    lifecycle()
     import termios, tty
     original = termios.tcgetattr(0)
     try:
@@ -157,8 +150,6 @@ assert parts[-1] == "arg with $ and spaces"
 source, stage, color, plan, *_ = parts[5:]
 config = json.loads(plan)
 config["workdir"] = str(root)
-if config.get("lifecycle_socket"):
-    config["lifecycle_socket"] = (root / "lifecycle-path").read_text()
 if config.get("summary_path"):
     config["summary_path"] = str(root / "remote-summary")
 if os.environ.get("TEST_TTY_SETUP_FAILURE"):
@@ -170,7 +161,6 @@ if os.environ.get("TEST_TTY_SETUP_FAILURE"):
     }
 namespace = {"__name__": "fixture", "__package__": None}
 exec(source, namespace)
-namespace["unassign"] = lambda: None
 # Keep the fixture prompt on stdout. With fd 2 redirected, Python
 # can select a different input() path than it would on a real SSH PTY.
 script = ('print("READY_FOR_TEST: ", end="", flush=True); '
@@ -180,7 +170,7 @@ raise SystemExit(namespace["main"]())
 ''')
         ssh.chmod(0o755)
         env = dict(os.environ, ONCOLAB_PARALLEL_SETUP="0", PATH=f"{root}:{os.environ['PATH']}", NO_COLOR="1",
-                   TERM="xterm-256color", XDG_CONFIG_HOME=str(root), TEST_RELEASE_MARKER=str(root / "released"))
+                   TERM="xterm-256color", XDG_CONFIG_HOME=str(root))
         return oncolab, env
 
     def test_installed_cli_preserves_piped_stdin(self):
@@ -226,7 +216,7 @@ raise SystemExit(namespace["main"]())
                                         capture_output=True, timeout=20)
                 self.assertEqual(result.returncode, 0 if succeeded else 255, result.stderr)
                 self.assertEqual(result.stdout, b"hello\n" if succeeded else b"")
-                self.assertEqual(released.read_text(), "stop\n")
+                self.assertTrue(released.is_file())
                 stores = (root / "bootstrap-stores").read_text().splitlines()
                 self.assertEqual(len(stores), expected_calls)
                 self.assertEqual(len(set(stores)), 1)
@@ -235,6 +225,24 @@ raise SystemExit(namespace["main"]())
                 else:
                     self.assertIn(message, result.stderr)
                 self.assertNotIn(b"fixture-secret", result.stderr)
+
+    def test_owner_refusal_retries_and_timings_keeps_only_the_final_result(self):
+        for refusals, status, marker in (("2", 0, "✓"), ("3", 255, "✗")):
+            with self.subTest(refusals=refusals), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                oncolab, env = self.fake_commands(root)
+                env.update(TEST_OWNER_REFUSE=refusals, COLAB_CLI_RETRY_BACKOFF="0",
+                           ONCOLAB_PARALLEL_SETUP="1", TEST_RELEASE_MARKER=str(root / "released"))
+                result = subprocess.run([oncolab, "--timings", "--attempts", "3", "--", "true"],
+                                        env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual((root / "owner-attempts").read_text(), "3")
+                self.assertEqual((root / "payload-entered").exists(), status == 0)
+                self.assertTrue((root / "released").exists())
+                rows = [row for row in result.stderr.decode().splitlines() if "Connecting via SSH" in row]
+                self.assertEqual(len(rows), 1, result.stderr)
+                self.assertRegex(rows[0], rf"^{marker} Connecting via SSH…\s+\d+\.\ds$")
+                self.assertNotIn(b"colab sessions", result.stderr)
 
     def test_ctrl_c_during_unlimited_ssh_backoff_releases_vm(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -311,28 +319,17 @@ raise SystemExit(namespace["main"]())
                                     stdin=subprocess.DEVNULL, capture_output=True, timeout=12)
             self.assertEqual((result.returncode, result.stdout, result.stderr), (255, b"user output\n", b"mux_client_request_session: this is payload stderr\n"))
 
-    def test_ssh_failure_only_points_to_vm_when_it_was_not_released(self):
-        for name, release_confirmed, explanation in (
-            ("transport-255", True, "The SSH session could not be opened."),
-            ("transport-255", False, "The SSH session could not be opened."),
-            ("transport-lost", False, "The SSH connection closed before reporting an exit status."),
+    def test_ssh_exit_255_with_native_error_reports_recovery(self):
+        for name, explanation in (
+            ("transport-255", "The SSH session could not be opened."),
+            ("transport-lost", "The SSH connection closed before reporting an exit status."),
         ):
-            with self.subTest(name=name, release_confirmed=release_confirmed), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                oncolab, env = self.fake_commands(root)
-                env["TEST_STOP_UNCONFIRMED"] = str(int(not release_confirmed))
-                result = subprocess.run([oncolab, "--attempts", "1", "--", name], env=env,
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                oncolab, env = self.fake_commands(Path(tmp))
+                result = subprocess.run([oncolab, "--attempts", "0", "--", name], env=env,
                                         stdin=subprocess.DEVNULL, capture_output=True, timeout=12)
                 self.assertEqual((result.returncode, result.stdout), (255, b""))
-                expected = f"[SSH connection failed] {explanation}\n"
-                if name == "transport-lost":
-                    expected += "[VM left running] Check 'colab sessions' for VM 'fixture-vm'\n"
-                    self.assertFalse((root / "released").exists())
-                else:
-                    self.assertEqual((root / "released").read_text(), "stop\n")
-                    if not release_confirmed:
-                        expected += "[VM release unconfirmed] Check 'colab sessions' for VM 'fixture-vm'\n"
-                self.assertEqual(result.stderr, expected.encode())
+                self.assertEqual(result.stderr, f"[SSH connection failed] {explanation}\n".encode())
 
     def test_timings_ssh_finishes_before_the_remote_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -469,7 +466,7 @@ raise SystemExit(namespace["main"]())
                         self.assertNotIn(b"READY_FOR_TEST", output)
                     elif outcome == "raw":
                         self.assertIn("⠛ Waiting for remote setup to start…\r\n".encode(), output)
-                        self.assertTrue(output.endswith(b"RAW_FIRST\r\nRAW_LAST\r\n"), output)
+                        self.assertIn(b"RAW_FIRST\r\nRAW_LAST\r\n", output)
                     else:
                         self.assertIn(b"[cancelled]", output)
                 finally:

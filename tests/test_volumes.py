@@ -1,4 +1,5 @@
 import asyncio
+import io
 import os
 import subprocess
 import tempfile
@@ -10,7 +11,7 @@ from unittest.mock import Mock, call, patch
 from oncolab import cli, remote, volume_hook
 from oncolab.cli import CopyChannels, prepare_copies
 from oncolab.config import ConfigError, plan
-from oncolab.volumes import Export, LocalVolumes, reverse_port, state_filter
+from oncolab.volumes import Export, LocalVolumes, state_filter
 
 
 class VolumePlanTests(unittest.TestCase):
@@ -88,9 +89,9 @@ class VolumeLifecycleTests(unittest.TestCase):
         local.exports = {"data": export}
         local.tokens = {"one-run-token": export}
         steps = {"prepare": {"needs": []}, "data": {"needs": ["prepare"]}}
-        with patch("oncolab.volumes.reverse_port", side_effect=[8001, 9001]) as forward:
-            tasks = local.setup(["ssh"], "VM", steps, "/dev/shm/fixture")
-        self.assertEqual(forward.call_args_list, [call(["ssh"], "VM", 8000), call(["ssh"], "VM", 9000)])
+        forward = Mock(side_effect=[8001, 9001])
+        tasks = local.setup(forward, steps, "/dev/shm/fixture")
+        self.assertEqual(forward.call_args_list, [call(8000), call(9000)])
         self.assertEqual(tasks["data"]["needs"], ["local-volume-hooks", "prepare"])
         for step in (tasks["local-volume-hooks"], tasks["data"]):
             for hook in ("argv", "teardown"):
@@ -115,9 +116,8 @@ class VolumeLifecycleTests(unittest.TestCase):
                 export.volume["target"] = str(target)
 
                 def prepare():
-                    with patch("oncolab.volumes.reverse_port", side_effect=[local.flush_port, 9001]):
-                        return local.setup(["ssh"], "VM", {"data": {"needs": []}}, "/dev/shm/fixture",
-                                           conditional=True)
+                    forward = Mock(side_effect=[local.flush_port, 9001])
+                    return local.setup(forward, {"data": {"needs": []}}, "/dev/shm/fixture", conditional=True)
 
                 steps = prepare()
                 steps["skip"] = {"description": "skip", "needs": ["data"], "skip_if": ["true"]}
@@ -153,32 +153,6 @@ class VolumeLifecycleTests(unittest.TestCase):
                 export.drain.assert_not_called()
         finally:
             local.stack.close()
-
-    def test_nfs_port_comes_from_the_local_rc_response(self):
-        export = Export.__new__(Export)
-        export.process = Mock(poll=Mock(return_value=None))
-        export.cache = None
-        export.volume = {"source": "/test"}
-        export.rc = Mock(return_value={"addr": "127.0.0.1:2345", "id": "server"})
-        export.wait_ready()
-        self.assertEqual(export.port, 2345)
-        export.rc.assert_called_once_with("serve/start", {
-            "type": "nfs", "fs": "/test", "addr": "127.0.0.1:0", "read_only": True,
-        })
-        export.rc.side_effect = OSError("NFS not supported")
-        with self.assertRaisesRegex(OSError, "rclone 1.76.0 or newer"):
-            export.wait_ready()
-
-    def test_malformed_rc_writeback_data_never_confirms_flush(self):
-        disk = dict(uploadsQueued=0, uploadsInProgress=0, erroredFiles=0, outOfSpace=False)
-        for queue, stats in (("", disk), ([], {**disk, "uploadsQueued": None})):
-            with self.subTest(queue=queue, stats=stats):
-                export = Export.__new__(Export)
-                export.lock, export.flushed = Lock(), False
-                export.rc = Mock(side_effect=[{"queue": queue}, {"diskCache": stats}])
-                with self.assertRaises(OSError):
-                    export.drain()
-                self.assertFalse(export.flushed)
 
     def test_drain_waits_for_pending_and_active_writes(self):
         export = Export.__new__(Export)
@@ -225,9 +199,10 @@ class VolumeLifecycleTests(unittest.TestCase):
                 self.assertEqual(command.call_args.args[0][-1], target)
 
     def test_reverse_port_never_uses_non_numeric_output(self):
-        with patch("oncolab.volumes.subprocess.run", return_value=Mock(returncode=0, stdout="not a port")):
-            with self.assertRaisesRegex(OSError, "reverse port"):
-                reverse_port(["ssh"], "VM", 9998)
+        with patch("oncolab.cli.sp.run", return_value=Mock(returncode=0, stdout=b"not a port")):
+            with self.assertRaises(cli.SSHBootstrapError) as failure:
+                cli.reverse_port(["ssh"], "VM", 9998)
+        self.assertFalse(failure.exception.retry)
 
     def test_unconfirmed_writeback_keeps_cache(self):
         with tempfile.TemporaryDirectory() as name:
@@ -301,36 +276,24 @@ class VolumeLifecycleTests(unittest.TestCase):
                 with self.subTest(path=path), self.assertRaisesRegex(OSError, "private writeback"):
                     state_filter(state, path)
 
-    def test_keeps_transport_and_export_when_writes_unconfirmed(self):
+    def test_unconfirmed_writes_keep_only_the_local_cache(self):
         with tempfile.TemporaryDirectory() as name:
-            d = Path(name)
+            root = Path(name)
+            cache, temporary = root / "cache", root / "temporary"
+            cache.mkdir()
+            temporary.mkdir()
             local = LocalVolumes({}, False)
-            local.state = d
-            export = Mock(flushed=False, cache=d, rc_path=d / "rclone.sock", port=8100)
-            export.process.pid = 123
-            local.forwarded_exports = {"data": 9100}
-            local.exports = {"data": export}
-            local.tokens = {"token": export}
-            with local.transport_directory() as directory:
-                with (patch("oncolab.volumes.subprocess.run", return_value=Mock(returncode=0)) as probe,
-                      patch("oncolab.volumes.subprocess.Popen") as timer):
-                    self.assertFalse(local.keep_transport(["ssh"], "VM", directory))
-                    probe.assert_not_called()
-                    local.dispatched = True
-                    local.forwarded_flush_port = 9001
-                    local.flush_port = 8001
-                    self.assertTrue(local.keep_transport(["ssh"], "VM", directory))
-                    self.assertIn("127.0.0.1:0:127.0.0.1:8001", probe.call_args.args[0])
-                    self.assertEqual(timer.call_args.args[0][-1], "-O")
-            try:
-                with patch("oncolab.volumes.write_diagnostic"):
-                    local.__exit__(None, None, None)
-                export.lease.assert_called_once()
-                self.assertTrue(Path(directory).is_dir())
-                self.assertIn(str(Path(directory) / "ssh"), (d / "transport.json").read_text())
-            finally:
-                Path(directory).rmdir()
-
+            local.state, local.temporary = cache, temporary
+            local.tokens = {"token": Mock(flushed=False)}
+            local.dispatched = True
+            close = Mock()
+            local.stack.callback(close)
+            with patch("oncolab.volumes.write_diagnostic") as warn:
+                local.__exit__(None, None, None)
+            close.assert_called_once()
+            self.assertFalse(temporary.exists())
+            self.assertTrue(cache.exists())
+            self.assertIn(str(cache), warn.call_args.args[0])
 
     def test_cancelling_copies_stops_existing_and_late_channels(self):
         channels = CopyChannels()
@@ -342,20 +305,50 @@ class VolumeLifecycleTests(unittest.TestCase):
             late.assert_called_once()
         self.assertFalse(channels.stops)
 
-    def test_failed_volume_teardown_recovers_transport_only_when_command_may_have_run(self):
-        for granted in (False, True):
-            with self.subTest(granted=granted):
-                self.check_failed_volume_teardown(granted)
+    def test_lost_ssh_during_reverse_forward_retries_before_dispatch(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(attempts=2, retry_backoff=0, forward_agent=False, debug=False, timings=True)
+        config = {"setup": {"volume": {"needs": [], "description": "Volume"}}, "workdir": "/content",
+                  "entrypoint": [], "mounts": {}}
+        local = LocalVolumes({}, False)
+        local.exports = {"volume": Mock(port=9000, volume={"target": "/mnt/volume", "read_only": True})}
+        with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
+              patch.object(cli, "ssh_options", return_value=(["colab", "ssh"], [], None)),
+              patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)) as ssh,
+              patch.object(cli, "call_command_ssh", return_value=(0, b"", False)) as payload,
+              patch("sys.stderr", new_callable=io.StringIO) as summary,
+              patch.object(cli.sp, "run", side_effect=lambda argv, **options: (
+                  next(results) if "forward" in argv else subprocess.CompletedProcess(argv, 0))),
+              ):
+            results = iter((subprocess.CompletedProcess([], 255, b"", b"master closed"),
+                            subprocess.CompletedProcess([], 0, b"8000", b"")))
+            self.assertEqual(cli.retry_ssh("vm", args, config, None, None, ["true"], (), {}, False,
+                                          False, None, Event(), volumes=local), 0)
+        self.assertEqual(ssh.call_count, 2)
+        payload.assert_called_once()
+        self.assertEqual(summary.getvalue().count("✓ Connecting via SSH…"), 1)
+        self.assertNotIn("✗", summary.getvalue())
 
-    def check_failed_volume_teardown(self, granted):
+    def test_rc_writeback_schema_must_confirm_empty_queue_and_cache(self):
+        disk = {"uploadsQueued": 0, "uploadsInProgress": 0, "erroredFiles": 0, "outOfSpace": False}
+        for queue, stats, valid in (([], disk, True), ("", disk, False),
+                                    ([], {**disk, "uploadsInProgress": None}, False)):
+            with self.subTest(queue=queue, stats=stats):
+                export = object.__new__(Export)
+                export.lock, export.flushed = Lock(), False
+                export.rc = Mock(side_effect=[{"queue": queue}, {"diskCache": stats}])
+                if valid:
+                    export.drain()
+                else:
+                    with self.assertRaisesRegex(OSError, "returned invalid"):
+                        export.drain()
+                self.assertIs(export.flushed, valid)
+
+    def test_failed_volume_teardown_cancels_pending_copy_and_closes_master(self):
         started, stopped = Event(), Event()
         local = LocalVolumes({}, False)
-        lifecycle = cli.SessionLifecycle()
-        if granted:
-            lifecycle.grant(lambda: None)
         local.tokens = {"token": Mock(flushed=False)}
-        local.setup = Mock(side_effect=lambda _ssh, _target, steps, _private, *, conditional: steps)
-        local.keep_transport = Mock(return_value=True)
+        local.setup = Mock(side_effect=lambda _forward, steps, _private, *, conditional: steps)
 
         def pending_copy(*_args, channels=None, **_kwargs):
             with channels.track(stopped.set):
@@ -370,7 +363,6 @@ class VolumeLifecycleTests(unittest.TestCase):
         config = {"setup": {"reader": {"description": "Reader", "needs": []}},
                   "workdir": "/content", "entrypoint": [], "mounts": {}}
         with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
-              patch.object(cli, "LifecycleSocket"),
               patch.object(cli, "ssh_options", return_value=(["colab", "ssh"], [], None)),
               patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
               patch.object(cli, "upload_tasks", side_effect=pending_copy),
@@ -378,33 +370,8 @@ class VolumeLifecycleTests(unittest.TestCase):
               patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
             self.assertEqual(cli.run_session(
                 "vm", config, None, None, ["true"], False, False, False, Event(),
-                task_copies={"reader": [(Path("/fixture"), "-", 0o600)]}, volumes=local, lifecycle=lifecycle,
-            ), (125, False))
+                task_copies={"reader": [(Path("/fixture"), "-", 0o600)]}, volumes=local,
+            ), 125)
         self.assertTrue(local.unconfirmed)
         self.assertTrue(stopped.is_set())
-        self.assertEqual(local.keep_transport.call_count, int(granted))
-        self.assertIs(any("-O" in c.args[0] and "exit" in c.args[0] for c in run.call_args_list), not granted)
-
-    def test_recovery_keeps_writable_export_if_another_export_stopped(self):
-        with tempfile.TemporaryDirectory() as name:
-            root = Path(name)
-            local = LocalVolumes({}, False)
-            local.state = root
-            local.dispatched = True
-            dead = Mock(port=8001, cache=None)
-            dead.lease.side_effect = OSError("stopped")
-            live = Mock(port=8002, cache=root, flushed=False, rc_path=root / "live.sock")
-            live.process.pid = 234
-            local.exports = {"dead": dead, "live": live}
-            local.tokens = {"live-token": live}
-            local.forwarded_exports = {"dead": 9001, "live": 9002}
-            with (patch("oncolab.volumes.subprocess.run", side_effect=[
-                    Mock(returncode=0), Mock(returncode=1), Mock(returncode=0),
-                  ]) as mux,
-                  patch("oncolab.volumes.subprocess.Popen") as timer):
-                self.assertTrue(local.keep_transport(["ssh"], "VM", root))
-            self.assertIn("127.0.0.1:0:127.0.0.1:8001", mux.call_args_list[-2].args[0])
-            self.assertIn("127.0.0.1:9001:127.0.0.1:8001", mux.call_args.args[0])
-            live.lease.assert_called_once()
-            self.assertIn("127.0.0.1:0:127.0.0.1:8002", timer.call_args.args[0][4])
-            self.assertNotIn("dead", (root / "transport.json").read_text())
+        self.assertTrue(any("-O" in c.args[0] and "exit" in c.args[0] for c in run.call_args_list))

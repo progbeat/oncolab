@@ -6,7 +6,6 @@ import os
 import pty
 from pathlib import Path
 import select
-import shlex
 import signal
 import socket
 import subprocess
@@ -63,6 +62,7 @@ async def tracked_accept(self):
 remote.SetupGate.accept = tracked_accept
 remote.DriveMounts = FakeDrive
 remote.command_result = run
+
 raise SystemExit(remote.main())
 '''
 
@@ -89,78 +89,6 @@ class ParallelSSH(unittest.TestCase):
         finally:
             os.close(read_fd)
         self.assertEqual((result.returncode, result.stdout), (-signal.SIGPIPE, b""))
-
-    def test_trampoline_interrupted_before_admission_proves_no_start(self):
-        real_launch = subprocess.Popen
-        children = []
-
-        def launch(*args, **kwargs):
-            child = real_launch(*args, **kwargs, stderr=subprocess.DEVNULL)
-            children.append(child)
-            return child
-
-        def receive(*_):
-            child = children[0]
-            child.send_signal(signal.SIGINT)
-            child.wait(timeout=3)
-            return ["go"]
-
-        no_start = Mock()
-        with tempfile.TemporaryDirectory() as tmp:
-            marker = Path(tmp) / "would-run"
-            with (patch.object(ssh_pipeline.sp, "Popen", side_effect=launch),
-                  patch.object(ssh_pipeline, "receive", side_effect=receive)):
-                status = ssh_pipeline.gated_command(Mock(), bytearray(), tmp, dict(os.environ),
-                                                    ["/usr/bin/touch", str(marker)], note_not_started=no_start)
-            self.assertFalse(marker.exists())
-        self.assertEqual(status, 130)
-        no_start.assert_called_once_with()
-
-    def test_native_interrupt_respects_the_launchers_cleanup_window(self):
-        now = 0
-        admitted = False
-        gate = Mock(peer=object())
-
-        def send(kind):
-            nonlocal admitted
-            self.assertEqual(kind, "go")
-            admitted = True
-
-        gate.send.side_effect = send
-        responses = iter([["started", [42, False]], None, ["exit", 130]])
-
-        def receive(*_):
-            nonlocal now
-            message = next(responses)
-            if message is None:
-                now = 5
-            return message
-
-        with (patch.object(ssh_pipeline, "receive", side_effect=receive),
-              patch.object(ssh_pipeline.time, "monotonic", side_effect=lambda: now),
-              patch.object(ssh_pipeline, "CommandHandle") as command):
-            result = ssh_pipeline.SetupGate.receive_status(gate, lambda: signal.SIGINT if admitted else 0,
-                                                          native_signal=True, interrupt_grace=10)
-        self.assertEqual(result, 130)
-        command.return_value.send.assert_called_once_with(signal.SIGINT, foreground=False)
-        command.return_value.stop.assert_not_called()
-
-    def test_interrupt_while_waiting_for_local_grant_proves_no_go_was_sent(self):
-        gate = Mock(peer=object())
-        cancelled = False
-
-        def allow():
-            nonlocal cancelled
-            cancelled = True
-
-        not_started = Mock()
-        with (patch.object(ssh_pipeline, "receive", side_effect=[["started", [42, False]], ["exit", 130]]),
-              patch.object(ssh_pipeline, "CommandHandle")):
-            result = ssh_pipeline.SetupGate.receive_status(gate, lambda: signal.SIGINT if cancelled else 0,
-                                                          allow_command=allow, on_not_started=not_started)
-        self.assertEqual(result, 130)
-        not_started.assert_called_once_with()
-        gate.send.assert_called_once_with("cancel")
 
     def test_owner_sends_only_one_cancel_when_start_is_in_flight(self):
         gate = Mock()
@@ -286,13 +214,13 @@ class ParallelSSH(unittest.TestCase):
     def test_timings_retains_only_the_blocking_jobs_on_stderr(self):
         self.run_pipeline(timings=True)
 
-    def test_command_disconnect_cancels_setup_and_releases_vm(self):
+    def test_command_disconnect_cancels_setup(self):
         self.run_pipeline(disconnect=True)
 
     def test_sigint_during_setup_cancels_both_channels_with_status_130(self):
         self.run_pipeline(cancel_client=True)
 
-    def test_failed_setup_skips_command_and_unassigns(self):
+    def test_failed_setup_skips_command(self):
         self.run_pipeline(setup_fails=True)
 
     def test_sigterm_to_setup_owner_stops_running_piped_command(self):
@@ -310,24 +238,9 @@ class ParallelSSH(unittest.TestCase):
     def test_workdir_error_does_not_publish_the_setup_gate(self):
         self.run_pipeline(preflight_fails=True)
 
-    def test_parallel_command_waits_for_local_grant(self):
-        self.run_pipeline(local_grant=True)
-
-    def test_parallel_command_does_not_run_if_grant_channel_closes(self):
-        self.run_pipeline(local_grant=False)
-
-    def test_parallel_setup_sigint_leaves_stop_to_local_launcher(self):
-        self.run_pipeline(local_grant=False, cancel_client=True)
-
-    def test_lost_owner_after_local_grant_does_not_release_vm(self):
-        self.run_pipeline(local_grant=True, lost_after_grant=True)
-
-    def test_failed_teardown_never_sends_a_clean_receipt(self):
-        self.run_pipeline(local_grant=True, cleanup_fails=True, payload_status=0)
-
     def run_pipeline(self, *, disconnect=False, setup_fails=False, cancel_owner=False, cancel_client=False,
                      native_env=False, slow_stderr=False, payload_status=255,
-                     preflight_fails=False, timings=False, pruned_mount=False, local_grant=None, cleanup_fails=False, lost_after_grant=False):
+                     preflight_fails=False, timings=False, pruned_mount=False):
         with tempfile.TemporaryDirectory(prefix="ocp-", dir="/tmp") as directory:
             root = Path(directory)
             with socket.socket(socket.AF_UNIX) as probe:
@@ -349,16 +262,12 @@ class ParallelSSH(unittest.TestCase):
                 "setup": {"independent": {"description": "Independent setup", "needs": [],
                                            "argv": [sys.executable, "-c", mark]}},
             }
-            if local_grant is not None:
-                config["pipeline_local_grant"] = True
             if pruned_mount:
                 config["setup_roots"] = ["cached"]
                 config["setup"] = {
                     "work": {"description": "work", "needs": [], "mount": "mounts.work"},
                     "cached": {"description": "cached", "needs": ["work"], "skip_if": ["true"]},
                 }
-            if cleanup_fails:
-                config["setup"]["independent"]["teardown"] = ["/usr/bin/false"]
             if slow_stderr:
                 config["setup"]["independent"]["teardown"] = [
                     sys.executable, "-c",
@@ -368,17 +277,8 @@ class ParallelSSH(unittest.TestCase):
             if preflight_fails:
                 (root / "file").touch()
                 config["workdir"] = str(root / "file" / "child")
-            ssh = shlex.split(os.environ.get("ONCOLAB_TEST_SSH", "")) if local_grant is not None else []
-
-            def transport(argv, env=None):
-                if not ssh:
-                    return argv
-                if env:
-                    argv = ["env", "PATH=" + env["PATH"], *argv]
-                return [*ssh, shlex.join(argv)]
-
             owner = subprocess.Popen(
-                transport([sys.executable, "-c", DRIVE_FIXTURE, drive, "0", json.dumps(config), "unused"]),
+                [sys.executable, "-c", DRIVE_FIXTURE, drive, "0", json.dumps(config), "unused"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
             client = None
@@ -401,12 +301,6 @@ class ParallelSSH(unittest.TestCase):
                     'assert os.environ["PATH"].startswith("/content/tools:/opt/command-tools:"); '
                     f'print(sys.stdin.read(), end=""); raise SystemExit({payload_status})'
                 )
-                if local_grant is not None:
-                    spawn = 'from pathlib import Path; Path("command-granted").touch(); ' + spawn
-                if lost_after_grant:
-                    spawn = ('from pathlib import Path; import time; '
-                             'path = Path("command-granted"); '
-                             'assert not path.exists(); path.touch(); time.sleep(.7)')
                 if pruned_mount:
                     spawn = (
                         'import os; '
@@ -419,11 +313,10 @@ class ParallelSSH(unittest.TestCase):
                     sys.executable, "-c", spawn]
                 if cancel_owner:
                     command = ["/bin/sh", "-c", '(sleep .8; touch command-escaped) & touch command-active; wait']
-                client_env = os.environ | {"PATH": "/opt/command-tools:" + os.environ["PATH"]}
                 client = subprocess.Popen(
-                    transport([sys.executable, "-c", gate, control, "0", json.dumps({"timings": timings, "pipeline_local_grant": local_grant is not None}), *command],
-                              client_env),
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=client_env,
+                    [sys.executable, "-c", gate, control, "0", json.dumps({"timings": timings}), *command],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=os.environ | {"PATH": "/opt/command-tools:" + os.environ["PATH"]},
                 )
                 command_env = {"COMMAND_VALUE": "late"}
                 if native_env:
@@ -456,9 +349,7 @@ class ParallelSSH(unittest.TestCase):
                     client.send_signal(signal.SIGINT)
                     self.assertEqual(client.communicate(timeout=10), (b"", b"[cancelled]\n"))
                     owner.wait(timeout=10)
-                    self.assertEqual(client.returncode, 130)
-                    if local_grant is None:
-                        self.assertEqual(owner.returncode, 130)
+                    self.assertEqual((client.returncode, owner.returncode), (130, 130))
                     self.assertFalse((root / "mount-started").exists())
                     return
                 if disconnect:
@@ -474,32 +365,6 @@ class ParallelSSH(unittest.TestCase):
                     wait_file(root / "independent-finished")
                 owner.stdin.write(b'"cHJpdmF0ZSBjb25maWd1cmF0aW9u"\n')
                 owner.stdin.flush()
-                if local_grant is not None:
-                    self.assertTrue(select.select([owner.stdout], [], [], 5)[0])
-                    self.assertEqual(owner.stdout.readline(), ssh_pipeline.SETUP_READY)
-                    self.assertFalse((root / "command-granted").exists())
-                    if local_grant:
-                        owner.stdin.write(ssh_pipeline.COMMAND_GRANT)
-                        owner.stdin.flush()
-                        if lost_after_grant:
-                            wait_file(root / "command-granted")
-                            owner.kill()
-                            output, _ = owner.communicate(timeout=5)
-                            self.assertNotIn(ssh_pipeline.TEARDOWN_COMPLETE, output)
-                            client.communicate(timeout=8)
-                            self.assertTrue((root / "command-granted").exists())
-                            self.assertFalse((root / "unassigned").exists())
-                            return
-                    else:
-                        owner.stdin.close()
-                        owner.stdin = None
-                        client.communicate(timeout=8)
-                        output, _ = owner.communicate(timeout=8)
-                        self.assertNotIn(ssh_pipeline.TEARDOWN_COMPLETE, output)
-                        self.assertFalse((root / "unassigned").exists())
-                        self.assertFalse((root / "command-granted").exists())
-                        self.assertNotEqual(owner.returncode, 0)
-                        return
                 if cancel_owner:
                     wait_file(root / "command-active")
                     owner.terminate()
@@ -516,26 +381,16 @@ class ParallelSSH(unittest.TestCase):
                     client.stdin = None
                     wait_file(root / "teardown")
                     time.sleep(3.2)
-                    self.assertFalse((root / "unassigned").exists())
                     out, err = client.communicate(timeout=15)
                     self.assertEqual(err, b"x" * (1024 * 1024))
                     err = b""
                 else:
                     out, err = client.communicate(b"untouched stdin\n", timeout=15)
-                if cleanup_fails:
-                    self.assertEqual((client.returncode, out), (125, b"untouched stdin\n"))
-                    self.assertIn(b"[Cleanup incomplete] Teardown of Independent setup failed.", err)
-                    output, _ = owner.communicate(timeout=10)
-                    self.assertNotIn(ssh_pipeline.TEARDOWN_COMPLETE, output)
-                    self.assertFalse((root / "unassigned").exists())
-                    return
                 if setup_fails:
                     self.assertEqual((client.returncode, out), (7, b""))
                     self.assertEqual(early_error + err, b"[Setup failed] Independent setup (exit 7).\n")
                 else:
                     self.assertEqual((client.returncode, out), (payload_status, b"untouched stdin\n"))
-                    if local_grant:
-                        self.assertTrue((root / "command-granted").exists())
                     if timings:
                         for label in ("Setting up…", "Receiving Drive config…", "Starting Drive mounts…",
                                       "Mounting work…"):
@@ -543,9 +398,7 @@ class ParallelSSH(unittest.TestCase):
                         self.assertNotIn(b"Independent setup", err)
                     else:
                         self.assertEqual(err, b"")
-                output, err = owner.communicate(timeout=10)
-                if local_grant:
-                    self.assertEqual(output, ssh_pipeline.TEARDOWN_COMPLETE)
+                _, err = owner.communicate(timeout=10)
                 expected = 7 if setup_fails else payload_status
                 self.assertEqual((owner.returncode, err), (expected, b""))
                 self.assertTrue((root / "owner-cleaned").exists())

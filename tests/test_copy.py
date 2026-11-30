@@ -2,16 +2,13 @@ import asyncio
 import errno
 import io
 import os
-import pty
 import shlex
-from select import select
 import stat
 import subprocess
 import tarfile
 import sys
 from concurrent.futures import Future
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -210,76 +207,6 @@ class Copy(unittest.TestCase):
         future = Future()
         future.set_result(("transfer failed", False))
         self.assertEqual(call_with_upload([sys.executable, "-c", "import time; time.sleep(30)"], future), 255)
-
-    def test_tty_stdin_with_piped_stdout_keeps_ssh_alive_through_ctrl_c(self):
-        import signal
-        from oncolab import cli
-
-        with tempfile.TemporaryDirectory(prefix="oc-mixed-tty-") as directory:
-            release = Path(directory) / "released"
-            output, writer = os.pipe()
-            child, terminal = pty.fork()
-            if child == 0:
-                os.close(output)
-                os.dup2(writer, 1)
-                os.close(writer)
-                ready = cli.Event()
-                ready.set()
-                payload = """
-from pathlib import Path
-import signal, sys, time
-def early_interrupt(*_):
-    print("SSH was signaled", flush=True)
-    raise SystemExit(70)
-signal.signal(signal.SIGINT, early_interrupt)
-print("ready", flush=True)
-assert input() == "terminal input"
-print("input received", flush=True)
-while not Path(sys.argv[1]).exists():
-    time.sleep(.01)
-print("SSH completed", flush=True)
-"""
-                def interrupt():
-                    print("launcher handled Ctrl+C", flush=True)
-                    release.touch()
-                    return 2
-
-                status = cli.call_with_upload([sys.executable, "-c", payload, str(release), "-T"], None,
-                                              on_interrupt=interrupt, terminal_ready=ready)
-                os._exit(status)
-            os.close(writer)
-            seen = bytearray()
-
-            def wait_for(marker):
-                deadline = time.monotonic() + 4
-                while marker not in seen and time.monotonic() < deadline:
-                    if select([output], [], [], .1)[0]:
-                        chunk = os.read(output, 4096)
-                        if not chunk:
-                            break
-                        seen.extend(chunk)
-                self.assertIn(marker, seen)
-
-            try:
-                wait_for(b"ready")
-                os.write(terminal, b"terminal input\n")
-                wait_for(b"input received")
-                os.write(terminal, b"\x03")
-                wait_for(b"SSH completed")
-                self.assertIn(b"launcher handled Ctrl+C", seen)
-                self.assertNotIn(b"SSH was signaled", seen)
-                _, status = os.waitpid(child, 0)
-                child = None
-                self.assertEqual(os.waitstatus_to_exitcode(status), 130)
-            finally:
-                if child is not None:
-                    try:
-                        os.kill(child, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    os.waitpid(child, 0)
-                os.close(output)
-                os.close(terminal)
 
     def test_copy_dependencies_name_setup_tasks(self):
         with tempfile.TemporaryDirectory() as tmp:
