@@ -1,4 +1,4 @@
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import asyncio
 import base64
 import io
@@ -1021,14 +1021,17 @@ target = "/mnt/work"
                 self.assertIn("original-vm", diagnose.call_args.args[0])
 
     def test_local_stop_does_not_release_owner_staging_frame(self):
-        read_fd, write_fd = os.pipe()
-        dispatch = cli.Dispatch()
-        dispatch.local_stop_requested = True
-        ready = Event()
-        ready.set()
-        with os.fdopen(read_fd, "rb") as incoming:
-            cli.feed_staging(os.fdopen(write_fd, "wb"), b"plan", b"handoff", ready, dispatch)
-            self.assertEqual(incoming.read(), b"plan")
+        for ready_owner in (False, True):
+            with self.subTest(ready_owner=ready_owner):
+                read_fd, write_fd = os.pipe()
+                dispatch = cli.Dispatch()
+                dispatch.owner_stop = ready_owner
+                dispatch.local_stop_requested = True
+                ready = Event()
+                ready.set()
+                with os.fdopen(read_fd, "rb") as incoming:
+                    cli.feed_staging(os.fdopen(write_fd, "wb"), b"plan", b"handoff", ready, dispatch)
+                    self.assertEqual(incoming.read(), b"plan")
 
     def test_local_interrupt_stops_vm_if_only_setup_was_dispatched(self):
         for phase, status, owner in ((cli.Phase.SETUP, 130, False), (cli.Phase.SETUP, 130, True),
@@ -1230,24 +1233,30 @@ target = "/mnt/work"
                 } else b""
             with (self.subTest(stage=stage, writable=writable, interrupted=interrupted,
                                cancel_status=cancel_status, late_mount=late_mount),
-                  patch.object(cli, "log_tail", side_effect=ssh_log),
-                  patch.object(cli, "sleep", side_effect=KeyboardInterrupt),
-                  patch.object(cli.LocalVolumes, "setup", return_value={}),
-                  patch.object(cli.LocalVolumes, "keep_transport", return_value=False),
-                  patch.object(cli, "write_diagnostic") as diagnostic,
-                  patch.object(cli, "show_ssh_error") as transport_diagnostic,
-                  patch.object(cli, "monotonic", side_effect=lambda: clock),
-                  patch.object(cli, "owner_reports_cancelled_setup", return_value=stage in {"setup-proof-interrupt", "setup-proof-255"}),
-                  patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
-                  patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
-                  patch.object(cli, "wait_setup_listener", return_value=stage != "startup-wait",
-                               side_effect=KeyboardInterrupt if stage in {"setup", "setup-term", "owner-refused"} else None),
-                  patch.object(cli.secrets, "token_hex", side_effect=lambda n: "f" * (2 * n)),
-                  patch.object(cli, "release", side_effect=release),
-                  patch.object(cli, "upload", side_effect=upload),
-                  patch.object(cli, "upload_tasks", side_effect=upload),
-                  patch.object(cli.sp, "Popen", side_effect=processes),
-                  patch.object(cli.sp, "run", side_effect=ssh)):
+                  ExitStack() as stack):
+                diagnostic = stack.enter_context(patch.object(cli, "write_diagnostic"))
+                transport_diagnostic = stack.enter_context(patch.object(cli, "show_ssh_error"))
+                for stub in (
+                    patch.object(cli, "log_tail", side_effect=ssh_log),
+                    patch.object(cli, "sleep", side_effect=KeyboardInterrupt),
+                    patch.object(cli.LocalVolumes, "setup", return_value={}),
+                    patch.object(cli.LocalVolumes, "keep_transport", return_value=False),
+                    patch.object(cli, "monotonic", side_effect=lambda: clock),
+                    patch.object(cli, "owner_reports_cancelled_setup",
+                                 return_value=stage in {"setup-proof-interrupt", "setup-proof-255"}),
+                    patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+                    patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+                    patch.object(cli, "wait_setup_listener", return_value=stage != "startup-wait",
+                                 side_effect=KeyboardInterrupt if stage in {"setup", "setup-term", "owner-refused"} else None),
+                    patch.object(cli.secrets, "token_hex", side_effect=lambda n: "f" * (2 * n)),
+                    patch.object(cli, "release", side_effect=release),
+                    patch.object(cli, "upload", side_effect=upload),
+                    patch.object(cli, "upload_tasks", side_effect=upload),
+                    patch.object(cli.sp, "Popen", side_effect=processes),
+                    patch.object(cli.sp, "run", side_effect=ssh),
+                ):
+                    stack.enter_context(stub)
+
                 def run():
                     entries = [(Path("/fixture"), "/content/fixture")]
                     groups = {}

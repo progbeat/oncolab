@@ -567,8 +567,10 @@ except KeyboardInterrupt:
     def test_setup_interrupt_requests_stop_with_backpressured_diagnostics(self):
         self.run_pipeline(setup_fails=True, cancel_diagnostics=True)
 
-    def test_sigterm_to_setup_owner_stops_running_piped_command(self):
-        self.run_pipeline(cancel_owner=True)
+    def test_signal_to_setup_owner_reaches_running_piped_command(self):
+        for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            with self.subTest(signum=signum):
+                self.run_pipeline(cancel_owner=signum)
 
     def test_vm_release_start_failure_is_reported_to_command_client(self):
         self.run_pipeline(release_fails=True)
@@ -685,7 +687,20 @@ raise SystemExit(command_gate_main(tracked_progress))
                 command = ["/bin/sh", "-c", 'test "$PYTHONHOME" = /nonexistent && cat; exit 255'] if native_env else [
                     sys.executable, "-c", spawn]
                 if cancel_owner:
-                    command = ["/bin/sh", "-c", '(sleep .8; touch command-escaped) & touch command-active; wait']
+                    command = [sys.executable, "-c", """
+import signal, subprocess, time
+from pathlib import Path
+
+def interrupted(signum, _):
+    Path("command-signal").write_text(str(signum))
+    raise SystemExit(0)
+
+for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+    signal.signal(signum, interrupted)
+subprocess.Popen(["/bin/sh", "-c", "sleep .8; touch command-escaped"])
+Path("command-active").touch()
+time.sleep(10)
+"""]
                 client = subprocess.Popen(
                     [sys.executable, "-c", gate, control, "0", json.dumps({"timings": timings}), *command],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -786,11 +801,12 @@ raise SystemExit(command_gate_main(tracked_progress))
                     return
                 if cancel_owner:
                     wait_file(root / "command-active")
-                    owner.terminate()
+                    owner.send_signal(cancel_owner)
                     _, err = client.communicate(timeout=8)
-                    self.assertEqual((client.returncode, err), (143, b""))
+                    self.assertEqual((client.returncode, err), (128 + cancel_owner, b""))
                     owner.wait(timeout=8)
-                    self.assertEqual(owner.returncode, 143)
+                    self.assertEqual(owner.returncode, 128 + cancel_owner)
+                    self.assertEqual((root / "command-signal").read_text(), str(cancel_owner))
                     self.assertTrue((root / "unassigned").exists())
                     time.sleep(.9)
                     self.assertFalse((root / "command-escaped").exists())

@@ -119,11 +119,14 @@ class SetupGate:
         cancel_at = None
         try:
             while True:
-                if interrupted() and cancel_at is None:
+                if (signum := interrupted()) and cancel_at is None:
                     if on_cancel is not None:
                         on_cancel()
                     cancel_at = time.monotonic()
-                    self.send("cancel")
+                    if self.command_admitted:
+                        self.send("cancel", signum)
+                    else:
+                        self.send("cancel")
                 if cancel_at is not None and time.monotonic() - cancel_at >= 4:
                     raise ConnectionError("SSH command did not acknowledge cancellation")
                 data = receive(self.peer, buffer, .1)
@@ -381,7 +384,9 @@ def receive_cleanup(peer, buffer, *, cancelling=False, interrupt_timeout=None, i
                         pass
             elif kind == "end-diagnostics":
                 peer.sendall(packet("drained"))
-            elif kind == "cancel" and not fields:
+            elif kind == "cancel":
+                if fields:
+                    command_signum(fields)
                 if cancelling:  # The gate was interrupted before it could send an exit status.
                     peer.sendall(packet("exit", 130))
             elif not cancelling:
@@ -423,13 +428,20 @@ def signal_command_group(pid, signum):
         pass
 
 
-def stop_gate_command(child):
-    signal_command_group(child.pid, signals.SIGTERM)
+def command_signum(fields):
+    if (len(fields) != 1 or type(fields[0]) is not int
+            or fields[0] not in (signals.SIGINT, signals.SIGHUP, signals.SIGTERM)):
+        raise ValueError("Invalid command cancellation signal")
+    return fields[0]
+
+
+def stop_gate_command(child, signum):
+    signal_command_group(child.pid, signum)
     try:
         child.wait(timeout=1)
     except sp.TimeoutExpired:
         pass
-    # Even if the group leader exited, a child could still have ignored TERM.
+    # Even if the group leader exited, a child could still have ignored the signal.
     signal_command_group(child.pid, signals.SIGKILL)
     try:
         child.wait(timeout=2)
@@ -453,6 +465,7 @@ def gated_command(peer, buffer, workdir, environment, command, *, color=False, o
     terminal = None
     terminal_state = None
     finished = False
+    stop_signal = signals.SIGTERM
     try:
         # Python and its loader must not see user variables or cwd until
         # admission; PYTHONHOME can otherwise break non-Python commands.
@@ -482,8 +495,11 @@ def gated_command(peer, buffer, workdir, environment, command, *, color=False, o
         while child.poll() is None:
             try:
                 event = receive(peer, buffer, .1)
-                if event == ["cancel"]:
-                    return 130
+                if event and event[0] == "cancel":
+                    # Deliver the original OS signal to the process group,
+                    # rather than substituting TERM or emulating a keypress.
+                    stop_signal = command_signum(event[1:])
+                    return 128 + stop_signal
                 if event is not None:
                     raise ValueError("Invalid command control request")
             except KeyboardInterrupt:
@@ -501,7 +517,7 @@ def gated_command(peer, buffer, workdir, environment, command, *, color=False, o
             os.close(write_fd)
         try:
             if child is not None and not finished:
-                stop_gate_command(child)
+                stop_gate_command(child, stop_signal)
                 if terminal_state is not None:
                     # Interactive shells can move jobs into other process
                     # groups. Do not tear down mounts on an external abort

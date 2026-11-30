@@ -667,7 +667,7 @@ def feed_staging(stream, plan, data, ready, dispatch):
             stream.write(plan)
             stream.flush()
             ready.wait()
-            if dispatch.owner_stop:
+            if dispatch.owner_stop and not dispatch.local_stop_requested:
                 stream.write(data)
         except BrokenPipeError:
             pass
