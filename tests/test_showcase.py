@@ -421,10 +421,12 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
             patch.object(remote, "enter_workdir"),
             patch.object(remote, "progress", return_value=0, create=True),
             patch.object(remote.Lifecycle, "check_services", side_effect=RuntimeError("service exited")),
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
             patch.object(remote.sp, "Popen") as payload,
         ):
             self.assertEqual(remote.main(), 1)
             payload.assert_not_called()
+            self.assertIn("service exited", stderr.getvalue())
 
     async def test_early_service_exit_cannot_pass_ready_or_start_dependent_task(self):
         lifecycle = remote.Lifecycle()

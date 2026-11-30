@@ -217,7 +217,8 @@ def setup_summary_socket(path):
 def progress(work, live, color, *, capture=False, labels=(), timed=True, idle=None, takeover=None,
              setup=False, timings=False, summary_path=None):
     import asyncio
-    from contextlib import ExitStack, contextmanager
+    import os
+    from contextlib import ExitStack, contextmanager, suppress
     from inspect import iscoroutinefunction
     from os import killpg
     from signal import SIGKILL
@@ -377,8 +378,36 @@ def progress(work, live, color, *, capture=False, labels=(), timed=True, idle=No
                     # Window can wrap a single word longer than the terminal.
                     return spans
 
+            class ProgressOutput:
+                # Reopen the TTY so a busy progress display cannot block
+                # cleanup, without making the caller's stdout nonblocking.
+                encoding = sys.stdout.encoding or "utf-8"
+
+                def __init__(self):
+                    self.source = sys.stdout.fileno()
+                    self.writer = None
+                    with suppress(OSError, ValueError):
+                        self.writer = os.open(os.ttyname(self.source),
+                                              os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+                        stack.callback(os.close, self.writer)
+
+                def fileno(self):
+                    return self.source
+
+                def isatty(self):
+                    return True
+
+                def write(self, value):
+                    if self.writer is not None:
+                        with suppress(OSError):
+                            os.write(self.writer, value.encode(self.encoding, "replace"))
+                    return len(value)
+
+                def flush(self):
+                    pass
+
             keys = stack.enter_context(create_pipe_input())
-            output = Vt100_Output.from_pty(sys.stdout)
+            output = Vt100_Output.from_pty(ProgressOutput())
             output.enable_cpr = False
             bar = PreparationBar(
                 formatters=[*([SetupLabel()] if setup else [Dots(), Text(" "), active_label]),
@@ -419,8 +448,6 @@ def progress(work, live, color, *, capture=False, labels=(), timed=True, idle=No
             try:
                 if iscoroutinefunction(command):
                     return await command()
-                if callable(command):
-                    return await asyncio.to_thread(command)
                 output = sp.PIPE if capture or live else None
                 proc = await asyncio.create_subprocess_exec(
                     *command, stdin=sp.DEVNULL, stdout=output, stderr=output, start_new_session=True,
@@ -474,4 +501,13 @@ def progress(work, live, color, *, capture=False, labels=(), timed=True, idle=No
 
 
 def run_step(label, command, live, color, *, labels=(), timed=True, started_at=None):
-    return progress(lambda run: run(label, command, started_at=started_at), live, color, labels=labels, timed=timed)
+    import asyncio
+    from .async_scope import run_interruptible
+
+    async def step(run):
+        return await run_interruptible(lambda: run(label, command, started_at=started_at))
+
+    try:
+        return progress(step, live, color, labels=labels, timed=timed)
+    except asyncio.CancelledError:
+        raise KeyboardInterrupt from None

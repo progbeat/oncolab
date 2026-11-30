@@ -109,6 +109,9 @@ if os.environ.get("TEST_SSH_DELAYED_OWNER"):
     print("PAYLOAD_STARTED")
     raise SystemExit(0)
 if "-T" in argv:
+    if os.environ.get("TEST_PAYLOAD_HANG"):
+        (Path(os.environ["XDG_CONFIG_HOME"]) / "payload-entered").touch()
+        time.sleep(30)
     if shlex.split(argv[-1])[-1] == "fail-with-traceback":
         print("Traceback (most recent call last):\nRuntimeError: user failure", file=sys.stderr)
         raise SystemExit(19)
@@ -251,7 +254,7 @@ raise SystemExit(namespace["main"]())
             released = root / "released"
             env.update(TEST_SSH_RETRY="unknown", TEST_SSH_FAILURE="1", COLAB_CLI_RETRY_BACKOFF="120",
                        TEST_RELEASE_MARKER=str(released))
-            with subprocess.Popen([oncolab, "--attempts", "0", "--", "true"], env=env,
+            with subprocess.Popen([oncolab, "--timings", "--attempts", "0", "--", "true"], env=env,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
                 try:
                     log = root / "bootstrap-stores"
@@ -262,12 +265,103 @@ raise SystemExit(namespace["main"]())
                     time.sleep(.3)  # Let the fake SSH exit and the retry backoff begin.
                     proc.send_signal(signal.SIGINT)
                     output, errors = proc.communicate(timeout=5)
-                    self.assertEqual((proc.returncode, output, errors), (130, b"", b"[cancelled]\n"))
+                    self.assertEqual((proc.returncode, output), (130, b""))
+                    rows = errors.decode().splitlines()
+                    self.assertTrue(rows[0].startswith("✓ Creating Colab VM…"))
+                    self.assertEqual(len(rows), 3)
+                    self.assertTrue(rows[1].startswith("✗ Connecting via SSH…"))
+                    self.assertEqual(rows[2], "[cancelled]")
                     self.assertTrue(released.is_file())
                     self.assertEqual(len(log.read_text().splitlines()), 1)
                 finally:
                     if proc.poll() is None:
                         proc.kill()
+
+    def test_full_terminal_does_not_prevent_vm_release(self):
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                oncolab, env = self.fake_commands(root)
+                env.pop("NO_COLOR")
+                env["TEST_RELEASE_MARKER"] = str(root / "released")
+                if stream == "stdout":
+                    env.update(TEST_SSH_RETRY="unknown", TEST_SSH_FAILURE="1", COLAB_CLI_RETRY_BACKOFF="120")
+                    marker = root / "bootstrap-stores"
+                else:
+                    env["TEST_PAYLOAD_HANG"] = "1"
+                    marker = root / "payload-entered"
+                master, slave = pty.openpty()
+                writer = os.open(os.ttyname(slave), os.O_WRONLY | os.O_NONBLOCK)
+                try:
+                    with subprocess.Popen(
+                        [oncolab, "--attempts", "0", "--", "true"], env=env, stdin=subprocess.DEVNULL,
+                        stdout=slave if stream == "stdout" else subprocess.DEVNULL,
+                        stderr=slave if stream == "stderr" else subprocess.DEVNULL,
+                    ) as proc:
+                        try:
+                            deadline = time.monotonic() + 5
+                            while not marker.exists() and time.monotonic() < deadline:
+                                time.sleep(.02)
+                            self.assertTrue(marker.exists())
+                            with self.assertRaises(BlockingIOError):
+                                while True:
+                                    os.write(writer, b"x" * 1024)
+                            proc.send_signal(signal.SIGTERM)
+                            self.assertEqual(proc.wait(timeout=6), 143)
+                            self.assertTrue((root / "released").exists())
+                        finally:
+                            if proc.poll() is None:
+                                proc.kill()
+                finally:
+                    for fd in (writer, slave, master):
+                        os.close(fd)
+
+    def test_launcher_releases_owned_vm_on_soft_termination(self):
+        for number, closed in ((signal.SIGTERM, False), (signal.SIGHUP, False), (signal.SIGTERM, True)):
+            with self.subTest(number=number, closed_stderr=closed), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                oncolab, env = self.fake_commands(root)
+                released = root / "released"
+                env.update(TEST_PAYLOAD_HANG="1", TEST_RELEASE_MARKER=str(released))
+                command = [oncolab, "--", "true"]
+                if closed:
+                    command = ["/bin/sh", "-c", 'exec "$@" 2>&-', "fixture", *command]
+                with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+                    try:
+                        deadline = time.monotonic() + 8
+                        while not (root / "payload-entered").exists() and time.monotonic() < deadline:
+                            time.sleep(.02)
+                        self.assertTrue((root / "payload-entered").exists())
+                        proc.send_signal(number)
+                        code = proc.wait(timeout=6)
+                        self.assertTrue(released.is_file())
+                        self.assertEqual(code, 128 + number)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+
+    def test_process_group_termination_does_not_interrupt_release(self):
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(number=number), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                oncolab, env = self.fake_commands(root)
+                ready, done = root / "releasing", root / "released"
+                env.update(TEST_RELEASE_READY=str(ready), TEST_RELEASE_MARKER=str(done))
+                with subprocess.Popen([oncolab, "--", "true"], env=env, start_new_session=True,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL) as proc:
+                    try:
+                        deadline = time.monotonic() + 5
+                        while not ready.exists() and time.monotonic() < deadline:
+                            time.sleep(.01)
+                        self.assertTrue(ready.exists())
+                        os.killpg(proc.pid, number)
+                        self.assertEqual(proc.wait(timeout=5), 128 + number)
+                        self.assertTrue(done.exists())
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
 
     def test_targeted_sigint_during_inflight_ssh_reaps_client_and_releases_vm(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -466,7 +560,7 @@ raise SystemExit(namespace["main"]())
                         self.assertNotIn(b"READY_FOR_TEST", output)
                     elif outcome == "raw":
                         self.assertIn("⠛ Waiting for remote setup to start…\r\n".encode(), output)
-                        self.assertIn(b"RAW_FIRST\r\nRAW_LAST\r\n", output)
+                        self.assertTrue(output.endswith(b"RAW_FIRST\r\nRAW_LAST\r\n"), output)
                     else:
                         self.assertIn(b"[cancelled]", output)
                 finally:

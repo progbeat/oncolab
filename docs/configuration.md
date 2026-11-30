@@ -34,6 +34,8 @@ Use `--timings` to retain completed phases on stderr. The setup summary
 keeps only the jobs on the dependency chain that determined when setup ended.
 Command output is unchanged. Setup commands show captured output on failure,
 service and readiness output stays quiet, and teardown output goes to stderr.
+Setup and teardown diagnostics may be truncated if stderr cannot keep up.
+For normal completion, SSH can still wait for output it has already accepted.
 
 ## Local volumes
 
@@ -73,7 +75,8 @@ read/write; request read-only explicitly for inputs. Copies cannot target
 a mounted directory. Setup jobs without a dependency can run concurrently
 with mounting; the command starts after setup succeeds.
 
-Writable volumes use a local rclone cache. On orderly teardown, oncolab
+Local volumes require rclone 1.76.0 or newer with NFS support. Writable
+volumes use a local rclone cache. On orderly teardown, oncolab
 syncs and unmounts the VM's filesystem, then drains the host's pending writes
 before releasing the VM. A command-side `fsync` is not a confirmation of
 host writeback. If oncolab cannot confirm the flush, it reports a failure and
@@ -279,8 +282,8 @@ can keep receiving its input after the main command starts; it may need the
 main command to connect before consuming the rest. Late failures are reported
 without interrupting the command or its cleanup.
 
-An optional `teardown` runs for a task that began execution, even if its
-setup stopped partway through. It runs before releasing direct or transitive
+During orderly cleanup, an optional `teardown` runs for a task that began
+execution, even if its setup stopped partway through. It runs before releasing direct or transitive
 dependencies. If teardown fails, oncolab reports the failure and still
 attempts to stop the VM.
 Use `needs` for dependencies and `run` for commands. Older `depends` and
@@ -449,8 +452,9 @@ Changing only `HOME` does not change the UID.
 - SSH normally trusts the authenticated Colab bridge. If you have independently
   verified host keys, set `[ssh].known_hosts` to a local file that pins
   `colab-runtime`. Do not use a key copied from an unverified connection.
-- oncolab retries recoverable SSH failures before launching the command.
-  Once the command may have started, oncolab never launches it again.
+- oncolab retries recoverable SSH failures when it knows the connection
+  failed before remote work started. Once the command may have started,
+  oncolab never launches it again.
   If SSH cannot continue, oncolab requests that Colab stop the VM and
   checks that it is no longer assigned.
 - Setup prepares a disposable VM. Do not rely on setup for durable external

@@ -119,6 +119,7 @@ class Allocation:
     def request(self, method, path, *, params=None, token=None, timeout=None):
         from google.auth.exceptions import RefreshError, TransportError
         from requests.exceptions import ChunkedEncodingError, ConnectTimeout, ConnectionError, ProxyError, SSLError, Timeout
+        from urllib3.exceptions import MaxRetryError, NewConnectionError
 
         timeout = self.request_timeout if timeout is None else timeout
         headers = {"Accept": "application/json", "X-Colab-Client-Agent": "colab-cli"}
@@ -144,7 +145,11 @@ class Allocation:
             if isinstance(exc, ProxyError) and "407" in str(exc):
                 raise Failure("Your network proxy requires authentication; check its configuration.") from None
             message = "Colab request timed out" if isinstance(exc, Timeout) else "Could not reach Google Colab"
-            raise Failure(message, retry=True, uncertain=method == "POST",
+            cause = exc.args[0] if exc.args else None
+            if isinstance(cause, MaxRetryError):
+                cause = cause.reason
+            unsent = isinstance(cause, NewConnectionError)
+            raise Failure(message, retry=True, uncertain=method == "POST" and not unsent,
                           detail="time out" if isinstance(exc, Timeout) else "network error") from None
         code = response.status_code
         if not 200 <= code < 300:
@@ -167,7 +172,9 @@ class Allocation:
                 reason += "; wait before trying again"
             # Respect a long server holdoff without making a normal command
             # wait for hours, and never start another request before it ends.
-            raise Failure(f"HTTP {code}: {reason}", retry=code in retry_details,
+            release_read = method == "GET" and (path == "/assignments" or path.startswith("/unassign/"))
+            can_retry = code in retry_details or (code == 429 and release_read)
+            raise Failure(f"HTTP {code}: {reason}", retry=can_retry,
                           delay=delay, retry_after_hint=show_holdoff and bool(delay),
                           uncertain=method == "POST" and code >= 500, detail=retry_details.get(code))
         raw = response.text.removeprefix(")]}'\n")
@@ -262,37 +269,50 @@ class Allocation:
             return
         self.stop(self.endpoint, timeout=4)
 
+    def assignments(self, *, timeout):
+        rows = self.request("GET", "/assignments", timeout=timeout).get("assignments")
+        if not isinstance(rows, list) or any(not isinstance(row, dict) or
+                not valid_endpoint(row.get("endpoint")) for row in rows):
+            raise Failure("Google Colab returned an invalid assignment list")
+        return {row["endpoint"] for row in rows}
+
     def stop(self, endpoint, *, timeout=10):
         """Request release once, then confirm this exact endpoint is absent."""
         deadline = monotonic() + timeout
         path = "/unassign/" + endpoint
+        holdoff = 0
         # Read failures and connection timeouts before a POST was sent
         # can be retried. After an ambiguous POST, only verify the result.
         for attempt in range(2):
+            if (remaining := deadline - monotonic()) <= 0:
+                break
             try:
-                token = self.request("GET", path, timeout=1).get("token")
-                if isinstance(token, str) and token:
-                    self.request("POST", path, token=token, timeout=1)
+                token = self.request("GET", path, timeout=min(3, remaining / 3)).get("token")
+                if isinstance(token, str) and token and (remaining := deadline - monotonic()) > 0:
+                    self.request("POST", path, token=token, timeout=min(3, remaining / 2))
             except Failure as exc:
                 if attempt or exc.uncertain or not exc.retry or exc.delay + 2 >= deadline - monotonic():
+                    holdoff = exc.delay
                     break
                 sleep(max(.25, exc.delay))
             else:
                 break
         while (remaining := deadline - monotonic()) > 0:
+            if holdoff >= remaining:
+                break
+            if holdoff:
+                sleep(holdoff)
+                holdoff = 0
+                continue
             delay = .35
             try:
-                data = self.request("GET", "/assignments", timeout=min(2, remaining))
+                assignments = self.assignments(timeout=min(2, remaining))
             except Failure as exc:
                 if not exc.retry:
                     raise
                 delay = max(delay, exc.delay)
             else:
-                rows = data.get("assignments")
-                if not isinstance(rows, list) or any(not isinstance(row, dict) or
-                        not valid_endpoint(row.get("endpoint")) for row in rows):
-                    raise Failure("Google Colab returned an invalid assignment list")
-                if all(row["endpoint"] != endpoint for row in rows):
+                if endpoint not in assignments:
                     return
             if delay >= deadline - monotonic():
                 break
@@ -348,9 +368,12 @@ def main():
             return 1
         try:
             session, writer = connect()
-            if release_grant(session) != grant:
+            backend = Allocation(session, "NONE", "DEFAULT", False, write_session=writer)
+            # Reauthentication can rotate the grant for the same account.
+            # With a changed grant, absence alone does not confirm release.
+            if release_grant(session) != grant and endpoint not in backend.assignments(timeout=2):
                 return 1
-            Allocation(session, "NONE", "DEFAULT", False, write_session=writer).stop(endpoint)
+            backend.stop(endpoint)
             return 0
         except (Failure, OSError):
             return 1

@@ -3,13 +3,54 @@ import os
 import sys
 import re
 
+DIAGNOSTIC_SECONDS = 5
+
+def diagnostic_bytes(data, stream=None, *, deadline=None):
+    """Best-effort output without changing the caller's descriptor flags."""
+    from io import UnsupportedOperation
+    from subprocess import DEVNULL, TimeoutExpired, run
+    from time import monotonic
+
+    stream = sys.stderr if stream is None else stream
+    if stream is None:
+        return False
+    try:
+        try:
+            fd = stream.fileno()
+        except (AttributeError, UnsupportedOperation):
+            stream.write(data.decode("utf-8", "replace"))
+            stream.flush()
+            return True
+        timeout = .2 if deadline is None else deadline - monotonic()
+        if timeout <= 0:
+            return False
+        return run(["/bin/cat"], input=data, stdout=fd, stderr=DEVNULL, timeout=timeout).returncode == 0
+    except (OSError, ValueError, TimeoutExpired):
+        return False
+
+
+class Diagnostics:
+    """Display a transcript only while its sink accepts it within the budget."""
+    def __init__(self):
+        self.remaining = DIAGNOSTIC_SECONDS
+
+    def write(self, data):
+        from time import monotonic
+
+        if self.remaining > 0:
+            started = monotonic()
+            if diagnostic_bytes(data, deadline=started + self.remaining):
+                self.remaining -= monotonic() - started
+            else:
+                self.remaining = 0
+
 
 def outcome(label, message, *, color=None, terminal=None):
     if color is None:
         color = not os.environ.get("NO_COLOR")
     heading = f"[{label}]"
     if terminal is None:
-        terminal = sys.stderr.isatty() and os.environ.get("TERM", "dumb") != "dumb"
+        terminal = sys.stderr is not None and sys.stderr.isatty() and os.environ.get("TERM", "dumb") != "dumb"
     if color and terminal:
         heading = f"\x1b[31m{heading}\x1b[0m"
     return f"{heading} {message}"

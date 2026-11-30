@@ -65,9 +65,10 @@ class Progress(unittest.TestCase):
     def test_deferred_setup_output_tolerates_a_closed_terminal(self):
         lifecycle = Lifecycle()
         lifecycle.setup_output = [b"fixture\n"]
-        with patch("sys.stderr.fileno", return_value=2), patch("oncolab.remote.os.write", side_effect=BrokenPipeError) as write:
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "w") as closed, patch("sys.stderr", closed):
             lifecycle.flush_setup_output()
-        write.assert_called_once_with(2, b"fixture\n")
         self.assertIsNone(lifecycle.setup_output)
 
     def test_closed_summary_destination_does_not_replace_command_exit(self):

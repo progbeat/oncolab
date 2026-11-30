@@ -303,7 +303,7 @@ class LocalVolumes:
         self.stack.callback(thread.join)
         self.stack.callback(server.shutdown)
 
-    def setup(self, forward_port, steps, private_dir, *, conditional=False):
+    async def setup(self, forward_port, steps, private_dir, *, conditional=False):
         if not self.exports:
             return steps
         setup_name = "local-volume-hooks"
@@ -318,11 +318,11 @@ class LocalVolumes:
             "argv": [SYSTEM_PYTHON, "-I", "-c", create, helper, source],
             "teardown": [SYSTEM_PYTHON, "-I", "-c", "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", private_dir],
         }}
-        flush_port = forward_port(self.flush_port) if self.tokens else 0
+        flush_port = await forward_port(self.flush_port) if self.tokens else 0
         tokens = {export: token for token, export in self.tokens.items()}
         for name, step in steps.items():
             if export := self.exports.get(name):
-                port = forward_port(export.port)
+                port = await forward_port(export.port)
                 volume = export.volume
                 args = [volume["target"], str(port), "ro" if volume["read_only"] else "rw",
                         str(flush_port), tokens.get(export, "")]

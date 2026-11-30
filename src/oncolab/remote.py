@@ -14,7 +14,7 @@ from signal import SIGHUP, SIGINT, SIGKILL, SIGTERM, signal
 from tempfile import TemporaryFile
 
 if __package__:
-    from .diagnostics import outcome, safe_subprocess_details
+    from .diagnostics import Diagnostics, diagnostic_bytes, outcome, safe_subprocess_details
     from .env import expand_profile_env
     from .progress import progress
     from .ssh_pipeline import (SETUP_LISTENING, CommandStateUnknown, SetupGate,
@@ -30,7 +30,7 @@ def remote_outcome(label, message):
 
 
 def report(label, message):
-    print(remote_outcome(label, message), file=sys.stderr)
+    diagnostic_bytes((remote_outcome(label, message) + "\n").encode())
 
 
 # On Ubuntu 24.04 x86-64, rclone only needs the mount helper, not an apt upgrade.
@@ -392,6 +392,7 @@ class Lifecycle:
         self.began = set()
         self.services = {}
         self.setup_output = None
+        self.diagnostics = Diagnostics()
         self.setup_sink = None
 
     def configure_environment(self, mounts, profile):
@@ -410,30 +411,13 @@ class Lifecycle:
             self.setup_sink(data)
         elif self.setup_output is not None:
             self.setup_output.append(data)
-        elif isinstance(data, bytes):
-            sys.stderr.buffer.write(data)
         else:
-            print(data, file=sys.stderr, flush=True)
+            self.diagnostics.write(data if isinstance(data, bytes) else (data + "\n").encode())
 
     def flush_setup_output(self):
         deferred, self.setup_output = self.setup_output, None
-        if deferred:
-            try:
-                fd = sys.stderr.fileno()
-                for data in deferred:
-                    if isinstance(data, str):
-                        data = (data + "\n").encode(sys.stderr.encoding or "utf-8",
-                                                     sys.stderr.errors or "backslashreplace")
-                    pending = memoryview(data)
-                    while pending:
-                        written = os.write(fd, pending)
-                        if not written:
-                            return
-                        pending = pending[written:]
-            except (OSError, ValueError):
-                # Do not poison Python's buffered stderr on a closed sink:
-                # it can replace an already known exit code at shutdown.
-                pass
+        for data in deferred or ():
+            self.diagnostics.write(data if isinstance(data, bytes) else (data + "\n").encode())
 
     def interrupt(self, number, _):
         if not self.interrupted:
@@ -910,7 +894,7 @@ def main():
         nonlocal handoff
         if handoff:
             handoff = None
-            print("\x1b[A\r" + ("\x1b[K" if erase else ""), end="", flush=True)
+            diagnostic_bytes(b"\x1b[A\r" + (b"\x1b[K" if erase else b""), sys.stdout)
 
     ssh_path = os.environ["PATH"]
     os.environ["PATH"] = str(Path.home() / ".local/bin") + ":" + ssh_path
@@ -1087,9 +1071,9 @@ def internal_error(operation, exc, debug):
     report("oncolab failed", f"Unexpected internal error during {operation}. Use --debug for details.")
     if debug:
         from traceback import extract_tb
-        print(type(exc).__name__, file=sys.stderr)
+        diagnostic_bytes((type(exc).__name__ + "\n").encode())
         for frame in extract_tb(exc.__traceback__):
-            print(f"  {Path(frame.filename).name}:{frame.lineno} in {frame.name}", file=sys.stderr)
+            diagnostic_bytes(f"  {Path(frame.filename).name}:{frame.lineno} in {frame.name}\n".encode())
 
 
 if __name__ == "__main__":

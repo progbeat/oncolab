@@ -15,6 +15,7 @@ import sys
 import time
 
 if __package__:
+    from .diagnostics import Diagnostics, diagnostic_bytes
     from .env import expand_profile_env
 
 
@@ -194,6 +195,7 @@ async def observe_setup(run, peer, buffer, live):
         del buffer[:i + 1]
         return json.loads(line)
 
+    diagnostics = Diagnostics()
     while True:
         kind, *fields = await read()
         if kind == "setup-finish":
@@ -204,7 +206,7 @@ async def observe_setup(run, peer, buffer, live):
             if live:
                 output.append(fields[0])
             else:
-                pipeline_stderr(base64.b64decode(fields[0]))
+                diagnostics.write(base64.b64decode(fields[0]))
         elif kind == "end-output":
             result = await read()
             if finished is not None:
@@ -215,28 +217,15 @@ async def observe_setup(run, peer, buffer, live):
             raise ValueError("Invalid setup event")
 
 
-def pipeline_stderr(data, *, best_effort=False):
-    try:
-        pending = memoryview(data)
-        fd = sys.stderr.fileno()
-        if best_effort and not select.select([], [fd], [], 0)[1]:
-            return
-        while pending:
-            written = os.write(fd, pending)
-            if not written:
-                break
-            pending = pending[written:]
-    except (OSError, ValueError):
-        pass
-
 
 def receive_cleanup(peer, buffer):
+    diagnostics = Diagnostics()
     while True:
         kind, *fields = receive(peer, buffer)
         if kind == "status":
             return fields[0]
         if kind == "diag":
-            pipeline_stderr(base64.b64decode(fields[0]))
+            diagnostics.write(base64.b64decode(fields[0]))
         elif kind == "end-diagnostics":
             peer.sendall(packet("drained"))
         else:
@@ -364,18 +353,25 @@ def gated_command(peer, buffer, workdir, environment, command, *, color=False):
 def setup_interrupt(peer):
     # Ask the kernel for the peer of this private socket, not the protocol.
     # On Colab (Linux), pin the process so a reused PID cannot be signalled.
-    if sys.platform == "linux":
-        pid, _, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        fd = os.pidfd_open(pid)
-        try:
-            yield lambda: signals.pidfd_send_signal(fd, signals.SIGINT)
-        finally:
+    fd = None
+    interrupt = lambda: None
+    try:
+        if sys.platform == "linux":
+            pid, _, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            send = signals.pidfd_send_signal
+            fd = os.pidfd_open(pid)
+            interrupt = lambda: send(fd, signals.SIGINT)
+        elif sys.platform == "darwin":
+            pid, = struct.unpack("i", peer.getsockopt(0, 2, 4))  # SOL_LOCAL, LOCAL_PEERPID
+            interrupt = lambda: os.kill(pid, signals.SIGINT)
+    except (AttributeError, OSError):
+        # Older/restricted kernels can still stop setup by closing the gate.
+        pass
+    try:
+        yield interrupt
+    finally:
+        if fd is not None:
             os.close(fd)
-    elif sys.platform == "darwin":
-        pid, = struct.unpack("i", peer.getsockopt(0, 2, 4))  # SOL_LOCAL, LOCAL_PEERPID
-        yield lambda: os.kill(pid, signals.SIGINT)
-    else:
-        yield lambda: None   # Closing the setup channel still interrupts preparation.
 
 
 def command_gate(path, plan, color, command, render, takeover):
@@ -408,11 +404,12 @@ def command_gate(path, plan, color, command, render, takeover):
                     interrupt()
                 except OSError:
                     pass
-                pipeline_stderr(b"[cancelled]\n", best_effort=True)
+                diagnostic_bytes(b"[cancelled]\n")
                 return 130
         peer.setblocking(True)
+        diagnostics = Diagnostics()
         for data in output:
-            pipeline_stderr(base64.b64decode(data))
+            diagnostics.write(base64.b64decode(data))
         kind, *args = result
         if kind == "run":
             workdir, runtime_env, env, profile_env = args
@@ -423,7 +420,7 @@ def command_gate(path, plan, color, command, render, takeover):
                 expanded = expand_profile_env(profile_env, references, "launch.env")
             except RuntimeError as exc:
                 takeover()
-                pipeline_stderr(f"[Command could not start] {exc}\n".encode())
+                diagnostic_bytes(f"[Command could not start] {exc}\n".encode())
                 peer.sendall(packet("exit", 1))
                 return receive_cleanup(peer, buffer)
             environment = {k: v for k, v in (references | runtime_env | env | expanded).items() if v is not None}
@@ -448,17 +445,17 @@ def command_gate_main(render):
         nonlocal handoff
         if handoff:
             handoff = False
-            print("\x1b[A\r" + ("\x1b[K" if erase else ""), end="", flush=True)
+            diagnostic_bytes(b"\x1b[A\r" + (b"\x1b[K" if erase else b""), sys.stdout)
 
     try:
         return command_gate(path, plan, color == "1", command, render, takeover)
     except KeyboardInterrupt:
         takeover()
-        pipeline_stderr(b"[cancelled]\n", best_effort=True)
+        diagnostic_bytes(b"[cancelled]\n")
         return 130
     except (OSError, ValueError):
         takeover()
-        pipeline_stderr(b"[Setup channel closed] Setup runner disconnected.\n")
+        diagnostic_bytes(b"[Setup channel closed] Setup runner disconnected.\n")
         return 1
 
 

@@ -1,12 +1,13 @@
 import asyncio
 import io
+import json
 import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from threading import Event, Lock
-from unittest.mock import Mock, call, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from oncolab import cli, remote, volume_hook
 from oncolab.cli import CopyChannels, prepare_copies
@@ -89,8 +90,8 @@ class VolumeLifecycleTests(unittest.TestCase):
         local.exports = {"data": export}
         local.tokens = {"one-run-token": export}
         steps = {"prepare": {"needs": []}, "data": {"needs": ["prepare"]}}
-        forward = Mock(side_effect=[8001, 9001])
-        tasks = local.setup(forward, steps, "/dev/shm/fixture")
+        forward = AsyncMock(side_effect=[8001, 9001])
+        tasks = asyncio.run(local.setup(forward, steps, "/dev/shm/fixture"))
         self.assertEqual(forward.call_args_list, [call(8000), call(9000)])
         self.assertEqual(tasks["data"]["needs"], ["local-volume-hooks", "prepare"])
         for step in (tasks["local-volume-hooks"], tasks["data"]):
@@ -116,8 +117,8 @@ class VolumeLifecycleTests(unittest.TestCase):
                 export.volume["target"] = str(target)
 
                 def prepare():
-                    forward = Mock(side_effect=[local.flush_port, 9001])
-                    return local.setup(forward, {"data": {"needs": []}}, "/dev/shm/fixture", conditional=True)
+                    forward = AsyncMock(side_effect=[local.flush_port, 9001])
+                    return asyncio.run(local.setup(forward, {"data": {"needs": []}}, "/dev/shm/fixture", conditional=True))
 
                 steps = prepare()
                 steps["skip"] = {"description": "skip", "needs": ["data"], "skip_if": ["true"]}
@@ -199,9 +200,9 @@ class VolumeLifecycleTests(unittest.TestCase):
                 self.assertEqual(command.call_args.args[0][-1], target)
 
     def test_reverse_port_never_uses_non_numeric_output(self):
-        with patch("oncolab.cli.sp.run", return_value=Mock(returncode=0, stdout=b"not a port")):
+        with patch.object(cli, "bootstrap_ssh", return_value=Mock(returncode=0, stdout=b"not a port")):
             with self.assertRaises(cli.SSHBootstrapError) as failure:
-                cli.reverse_port(["ssh"], "VM", 9998)
+                asyncio.run(cli.reverse_port(["ssh"], "VM", 9998))
         self.assertFalse(failure.exception.retry)
 
     def test_unconfirmed_writeback_keeps_cache(self):
@@ -309,25 +310,50 @@ class VolumeLifecycleTests(unittest.TestCase):
         from types import SimpleNamespace
         args = SimpleNamespace(attempts=2, retry_backoff=0, forward_agent=False, debug=False, timings=True)
         config = {"setup": {"volume": {"needs": [], "description": "Volume"}}, "workdir": "/content",
-                  "entrypoint": [], "mounts": {}}
+                  "entrypoint": [], "mounts": {}, "env": {"TEST_SECRET": "fixture"}}
         local = LocalVolumes({}, False)
         local.exports = {"volume": Mock(port=9000, volume={"target": "/mnt/volume", "read_only": True})}
+        def exchange(argv, data):
+            return next(results) if "forward" in argv else subprocess.CompletedProcess(argv, 0)
+
         with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
               patch.object(cli, "ssh_options", return_value=(["colab", "ssh"], [], None)),
-              patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)) as ssh,
+              patch.object(cli, "bootstrap_ssh", side_effect=exchange) as ssh,
               patch.object(cli, "call_command_ssh", return_value=(0, b"", False)) as payload,
               patch("sys.stderr", new_callable=io.StringIO) as summary,
               patch.object(cli.sp, "run", side_effect=lambda argv, **options: (
-                  next(results) if "forward" in argv else subprocess.CompletedProcess(argv, 0))),
+                  subprocess.CompletedProcess(argv, int(argv[-1].startswith("rm "))))),
               ):
             results = iter((subprocess.CompletedProcess([], 255, b"", b"master closed"),
                             subprocess.CompletedProcess([], 0, b"8000", b"")))
             self.assertEqual(cli.retry_ssh("vm", args, config, None, None, ["true"], (), {}, False,
                                           False, None, Event(), volumes=local), 0)
-        self.assertEqual(ssh.call_count, 2)
+        first, second = [json.loads(attempt.args[1]) for attempt in ssh.call_args_list if "-M" in attempt.args[0]]
+        self.assertEqual(second[0], [directory + "/env.json" for directory in first])
         payload.assert_called_once()
         self.assertEqual(summary.getvalue().count("✓ Connecting via SSH…"), 1)
         self.assertNotIn("✗", summary.getvalue())
+
+    def test_cancelled_reverse_forward_does_not_open_later_ports(self):
+        local = LocalVolumes({}, False)
+        local.exports = {name: Mock(port=port) for name, port in (("one", 9001), ("two", 9002))}
+
+        async def check():
+            started = asyncio.Event()
+
+            async def slow_forward(_):
+                started.set()
+                await asyncio.Future()
+
+            forward = AsyncMock(side_effect=slow_forward)
+            wiring = asyncio.create_task(local.setup(forward, {"one": {}, "two": {}}, "/fixture"))
+            await asyncio.wait_for(started.wait(), 1)
+            wiring.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await wiring
+            forward.assert_awaited_once_with(9001)
+
+        asyncio.run(check())
 
     def test_rc_writeback_schema_must_confirm_empty_queue_and_cache(self):
         disk = {"uploadsQueued": 0, "uploadsInProgress": 0, "erroredFiles": 0, "outOfSpace": False}
@@ -348,7 +374,7 @@ class VolumeLifecycleTests(unittest.TestCase):
         started, stopped = Event(), Event()
         local = LocalVolumes({}, False)
         local.tokens = {"token": Mock(flushed=False)}
-        local.setup = Mock(side_effect=lambda _forward, steps, _private, *, conditional: steps)
+        local.setup = AsyncMock(side_effect=lambda _forward, steps, _private, *, conditional: steps)
 
         def pending_copy(*_args, channels=None, **_kwargs):
             with channels.track(stopped.set):

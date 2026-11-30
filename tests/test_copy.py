@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from oncolab.cli import call_with_upload, upload
 from oncolab.config import ConfigError, plan
@@ -223,6 +223,18 @@ class Copy(unittest.TestCase):
             config.write_text(task + '[[copy]]\nlocal = "train:today.py"\n')
             with self.assertRaisesRegex(ConfigError, "Top-level copy is not supported"):
                 plan(config)
+
+
+    def test_cancel_escalates_if_the_ssh_copy_client_ignores_term(self):
+        future = Future()
+        ssh = Mock()
+        ssh.poll.return_value = None
+        ssh.wait.side_effect = [KeyboardInterrupt, subprocess.TimeoutExpired("ssh", 1), 0]
+        with patch("oncolab.cli.sp.Popen", return_value=ssh), self.assertRaises(KeyboardInterrupt):
+            call_with_upload(["ssh"], future)
+        ssh.terminate.assert_called_once()
+        ssh.kill.assert_called_once()
+        self.assertEqual(ssh.wait.call_args_list[-1].kwargs["timeout"], 1)
 
 
 class CopySetup(unittest.IsolatedAsyncioTestCase):

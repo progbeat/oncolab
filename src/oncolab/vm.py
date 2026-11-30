@@ -1,23 +1,55 @@
 """The local launcher owns release; neither SSH nor remote setup owns the VM."""
+import asyncio
 import json
 import re
 import subprocess as sp
+from contextlib import suppress
 from importlib.resources import files
-from signal import SIGINT, SIG_IGN, signal
+from signal import SIGHUP, SIGINT, SIGTERM, SIG_IGN, getsignal, signal
 
 from .allocation import AllocationError, colab_python, write_diagnostic
+from .async_scope import cancel_active
 from .diagnostics import outcome
-from .progress import run_step
+
+
+async def stop_vm(endpoint, grant):
+    script = str(files("oncolab").joinpath("allocation_worker.py"))
+    proc = await asyncio.create_subprocess_exec(
+        *colab_python(), "-I", script, "--stop", endpoint, stdin=sp.PIPE,
+        stdout=sp.DEVNULL, stderr=sp.DEVNULL, start_new_session=True,
+    )
+    try:
+        await asyncio.wait_for(proc.communicate(grant.encode()), timeout=14)
+    except (TimeoutError, asyncio.CancelledError):
+        with suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        raise
+    return proc.returncode
 
 
 class VMSession:
-    def __init__(self, store, terminal, color):
-        self.store, self.terminal, self.color = store, terminal, color
+    def __init__(self, store, color):
+        self.store, self.color = store, color
         self.record = None
         self.unconfirmed = False
+        self.termination_signal = None
+        self.closing = False
+        self.handlers = {}
 
     def __enter__(self):
+        # Preserve an inherited ignore (e.g. nohup). Otherwise use the
+        # same unwind path as Ctrl+C, even for a signal sent only to us.
+        for number in (SIGINT, SIGTERM, SIGHUP):
+            if getsignal(number) != SIG_IGN:
+                self.handlers[number] = signal(number, self.interrupt)
         return self
+
+    def interrupt(self, number, _):
+        if self.termination_signal is None:
+            self.termination_signal = number
+            if not self.closing and not cancel_active():
+                raise KeyboardInterrupt
 
     def capture(self):
         # Snapshot before handing the file to colab ssh, which can update it.
@@ -31,7 +63,7 @@ class VMSession:
             pass
 
     def __exit__(self, *_):
-        previous = signal(SIGINT, SIG_IGN)
+        self.closing = True
         try:
             if self.record is None:
                 self.capture()  # SIGINT can race the allocator's atomic handoff.
@@ -40,17 +72,14 @@ class VMSession:
             endpoint, grant = self.record
             self.unconfirmed = True
             if isinstance(grant, str) and re.fullmatch(r"[0-9a-f]{64}", grant):
-                script = str(files("oncolab").joinpath("allocation_worker.py"))
                 try:
-                    result = run_step("Releasing Colab VM…", lambda: sp.run(
-                        [*colab_python(), "-I", script, "--stop", endpoint], input=grant.encode(),
-                        stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=14,
-                    ), self.terminal, self.color, timed=False)
-                    self.unconfirmed = result.returncode != 0
-                except (AllocationError, OSError, sp.TimeoutExpired):
+                    status = asyncio.run(stop_vm(endpoint, grant))
+                    self.unconfirmed = status != 0
+                except (AllocationError, OSError):
                     pass
             if self.unconfirmed:
                 write_diagnostic(outcome("VM release unconfirmed",
                                          f"Could not verify that VM {endpoint!r} stopped.", color=self.color))
         finally:
-            signal(SIGINT, previous)
+            for number, handler in self.handlers.items():
+                signal(number, handler)

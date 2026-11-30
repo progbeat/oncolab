@@ -76,6 +76,19 @@ def wait_file(path):
 
 
 class ParallelSSH(unittest.TestCase):
+    def test_missing_pidfd_leaves_the_setup_connection_usable(self):
+        import struct
+
+        peer = Mock()
+        peer.getsockopt.return_value = struct.pack("3i", 123, 0, 0)
+        with (patch.object(ssh_pipeline.sys, "platform", "linux"),
+              patch.object(ssh_pipeline.socket, "SO_PEERCRED", 17, create=True),
+              patch.object(ssh_pipeline.signals, "pidfd_send_signal", create=True) as send,
+              patch.object(ssh_pipeline.os, "pidfd_open", side_effect=PermissionError, create=True)):
+            with ssh_pipeline.setup_interrupt(peer) as interrupt:
+                interrupt()
+        send.assert_not_called()
+
     def test_command_trampoline_restores_default_sigpipe(self):
         read_fd, write_fd = os.pipe()
         with os.fdopen(write_fd, "wb") as admission:
@@ -151,17 +164,53 @@ class ParallelSSH(unittest.TestCase):
                         args[-1](erase=False)
                     raise OSError("connection closed")
 
-                def diagnostic(data):
+                def diagnostic(data, stream=None, **_):
                     terminal.write(data.decode())
 
                 with (patch.object(sys, "argv", ["gate", "/socket", "0", '{"terminal_handoff":"waiting"}', "cmd"]),
                       patch.object(sys, "stdout", terminal),
                       patch.object(ssh_pipeline, "command_gate", side_effect=fail),
-                      patch.object(ssh_pipeline, "pipeline_stderr", side_effect=diagnostic)):
+                      patch.object(ssh_pipeline, "diagnostic_bytes", side_effect=diagnostic)):
                     self.assertEqual(ssh_pipeline.command_gate_main(None), 1)
                 prefix = "\x1b[A\r" if took_over else "\x1b[A\r\x1b[K"
                 self.assertTrue(terminal.getvalue().startswith(prefix + "[Setup channel closed]"))
                 self.assertEqual(terminal.getvalue().count("\x1b[A"), 1)
+
+    def test_idle_time_between_diagnostics_does_not_drop_later_output(self):
+        from oncolab import diagnostics
+
+        output = diagnostics.Diagnostics()
+        with (patch("time.monotonic", side_effect=[10, 11, 25, 26]),
+              patch.object(diagnostics, "diagnostic_bytes", return_value=True) as write):
+            output.write(b"first")
+            output.write(b"second")
+        self.assertEqual([(item.args[0], item.kwargs["deadline"]) for item in write.call_args_list],
+                         [(b"first", 15), (b"second", 29)])
+
+    def test_unread_setup_diagnostics_do_not_hold_failure(self):
+        import asyncio
+        import base64
+        from oncolab import diagnostics
+
+        read, write = os.pipe()
+        owner, gate = socket.socketpair()
+        try:
+            with os.fdopen(write, "w") as stderr:
+                os.set_blocking(stderr.fileno(), False)
+                with self.assertRaises(BlockingIOError):
+                    while True:
+                        os.write(stderr.fileno(), b"x" * 1024)
+                os.set_blocking(stderr.fileno(), True)
+                gate.setblocking(False)
+                owner.sendall(packet("diag", base64.b64encode(b"setup diagnostic").decode()) +
+                              packet("end-output") + packet("failed"))
+                with patch.object(diagnostics, "DIAGNOSTIC_SECONDS", .05), patch("sys.stderr", stderr):
+                    result = asyncio.run(ssh_pipeline.observe_setup(Mock(), gate, bytearray(), False))
+            self.assertEqual(result, ([], ["failed"]))
+        finally:
+            owner.close()
+            gate.close()
+            os.close(read)
 
     def test_native_pty_delivers_ctrl_c_to_admitted_foreground_group(self):
         owner, gate = socket.socketpair()
@@ -235,11 +284,14 @@ class ParallelSSH(unittest.TestCase):
     def test_teardown_output_survives_backpressure(self):
         self.run_pipeline(slow_stderr=True, payload_status=0)
 
+    def test_unread_teardown_diagnostics_do_not_hold_status(self):
+        self.run_pipeline(slow_stderr=True, discard_diagnostics=True, payload_status=0)
+
     def test_workdir_error_does_not_publish_the_setup_gate(self):
         self.run_pipeline(preflight_fails=True)
 
     def run_pipeline(self, *, disconnect=False, setup_fails=False, cancel_owner=False, cancel_client=False,
-                     native_env=False, slow_stderr=False, payload_status=255,
+                     native_env=False, slow_stderr=False, discard_diagnostics=False, payload_status=255,
                      preflight_fails=False, timings=False, pruned_mount=False):
         with tempfile.TemporaryDirectory(prefix="ocp-", dir="/tmp") as directory:
             root = Path(directory)
@@ -380,9 +432,15 @@ class ParallelSSH(unittest.TestCase):
                     client.stdin.close()
                     client.stdin = None
                     wait_file(root / "teardown")
-                    time.sleep(3.2)
+                    if discard_diagnostics:
+                        client.wait(timeout=8)
+                    else:
+                        time.sleep(3.2)
                     out, err = client.communicate(timeout=15)
-                    self.assertEqual(err, b"x" * (1024 * 1024))
+                    if discard_diagnostics:
+                        self.assertLess(len(err), 1024 * 1024)
+                    else:
+                        self.assertEqual(err, b"x" * (1024 * 1024))
                     err = b""
                 else:
                     out, err = client.communicate(b"untouched stdin\n", timeout=15)

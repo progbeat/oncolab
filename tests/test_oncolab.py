@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from threading import Thread
 import asyncio
 import base64
 import io
@@ -857,14 +858,112 @@ target = "/mnt/work"
 
             with (patch.object(cli, "allocate", side_effect=allocate),
                   patch.object(cli, "run_session", side_effect=session) as launch,
-                  patch("oncolab.vm.colab_python", return_value=["python"]),
-                  patch("oncolab.vm.sp.run", return_value=subprocess.CompletedProcess([], 0)) as stop):
+                  patch("oncolab.vm.stop_vm", return_value=0) as stop):
                 self.assertEqual(cli.execute(SimpleNamespace(debug=False, timings=False, attempts=4, forward_agent=False),
                                              ["test", "spaces and $metacharacters"], {}, None, None, (), {},
                                              False, False, store), 255)
             launch.assert_called_once()
             stop.assert_called_once()
-            self.assertEqual(stop.call_args.args[0][-2:], ["--stop", "original-vm"])
+            stop.assert_awaited_once_with("original-vm", "a" * 64)
+
+    def test_signal_at_vm_scope_exit_does_not_skip_release(self):
+        import signal
+
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(number=number), tempfile.TemporaryDirectory() as tmp:
+                store = Path(tmp) / "sessions.json"
+                store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
+                delivered = False
+
+                def signal_at_exit(frame, event, _):
+                    nonlocal delivered
+                    if event == "call" and frame.f_code is cli.VMSession.__exit__.__code__ and not delivered:
+                        delivered = True
+                        signal.raise_signal(number)
+                    return None
+
+                previous = sys.gettrace()
+                with (patch.object(cli, "allocate", return_value=("test", 0)),
+                      patch.object(cli, "retry_ssh", return_value=0),
+                      patch("oncolab.vm.stop_vm", return_value=0) as stop):
+                    sys.settrace(signal_at_exit)
+                    try:
+                        result = cli.execute(SimpleNamespace(debug=False), ["true"], {},
+                                             None, None, (), {}, False, False, store)
+                    finally:
+                        sys.settrace(previous)
+                self.assertTrue(delivered)
+                self.assertEqual(result, 128 + number)
+                stop.assert_awaited_once_with("own-vm", "a" * 64)
+
+    def test_interrupted_ssh_restores_the_local_terminal_mode(self):
+        import pty
+        import termios
+        import tty
+
+        master, slave = pty.openpty()
+        try:
+            with os.fdopen(slave) as stream, patch("sys.stdin", stream):
+                original = termios.tcgetattr(stream)
+                with self.assertRaises(KeyboardInterrupt), cli.terminal_settings(True):
+                    tty.setraw(stream.fileno())
+                    raise KeyboardInterrupt
+                restored = termios.tcgetattr(stream)
+                local_mode = termios.ECHO | termios.ICANON | termios.ISIG
+                self.assertEqual(restored[:3], original[:3])
+                self.assertEqual(restored[3] & local_mode, original[3] & local_mode)
+        finally:
+            os.close(master)
+
+    def test_disconnect_releases_vm_before_waiting_for_a_stalled_local_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "sessions.json"
+            started, stop_called, unblock = Event(), Event(), Event()
+            stop_before_unblock = []
+
+            def allocate(*args):
+                store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
+                return "test", 0
+
+            def upload(*args, **kwargs):
+                started.set()
+                unblock.wait(5)
+                return "destination exists", False
+
+            def lose_connection(*args, **kwargs):
+                self.assertTrue(started.wait(1))
+                return 255, b"Control master terminated unexpectedly", False
+
+            def stop_vm(*_):
+                stop_called.set()
+                return 0
+
+            def unblock_after_stop():
+                stop_before_unblock.append(stop_called.wait(2))
+                unblock.set()
+
+            probe = Thread(target=unblock_after_stop)
+            probe.start()
+            try:
+                config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
+                args = SimpleNamespace(debug=False, timings=False, attempts=2, forward_agent=False)
+                with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
+                      patch.object(cli, "allocate", side_effect=allocate),
+                      patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+                      patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+                      patch.object(cli, "upload", side_effect=upload),
+                      patch.object(cli, "call_command_ssh", side_effect=lose_connection),
+                      patch("oncolab.vm.stop_vm", side_effect=stop_vm),
+                      patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)),
+                      patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                    status = cli.execute(args, ["true"], config, None, None, [(Path("/fixture"), "/content/file")],
+                                         {}, False, False, store)
+                self.assertEqual(status, 255)
+                self.assertIn("[Copy failed] destination exists", stderr.getvalue())
+            finally:
+                unblock.set()
+                probe.join()
+            self.assertEqual(stop_before_unblock, [True])
 
     def test_entrypoint_inherits_env_and_keeps_exact_argv(self):
         with tempfile.TemporaryDirectory() as tmp:

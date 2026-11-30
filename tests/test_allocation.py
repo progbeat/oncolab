@@ -1,3 +1,5 @@
+import asyncio
+import io
 import json
 import os
 import signal
@@ -100,7 +102,14 @@ class Protocol(unittest.TestCase):
         requests = SimpleNamespace(ConnectTimeout=ConnectTimeout, Timeout=TimeoutError, ConnectionError=ConnectionError,
                                    ChunkedEncodingError=TruncatedResponse, ProxyError=ProxyError,
                                    SSLError=CertificateError)
-        with patch.dict(sys.modules, {"google.auth.exceptions": exceptions, "requests.exceptions": requests}):
+        class NewConnectionError(Exception):
+            pass
+        class MaxRetryError(Exception):
+            def __init__(self, reason):
+                self.reason = reason
+        urllib3 = SimpleNamespace(MaxRetryError=MaxRetryError, NewConnectionError=NewConnectionError)
+        with patch.dict(sys.modules, {"google.auth.exceptions": exceptions, "requests.exceptions": requests,
+                                      "urllib3.exceptions": urllib3}):
             session = Mock()
             session.request.side_effect = [
                 SimpleNamespace(status_code=503, headers={"Retry-After": "9"}),
@@ -110,6 +119,9 @@ class Protocol(unittest.TestCase):
                 CertificateError("certificate verify failed"),
                 ProxyError("Tunnel connection failed: 407 Proxy Authentication Required"),
                 RefreshError("temporary identity backend error"),
+                SimpleNamespace(status_code=429, headers={"Retry-After": "1"}),
+                SimpleNamespace(status_code=429, headers={"Retry-After": "1"}),
+                ConnectionError(MaxRetryError(NewConnectionError())),
             ]
             backend = worker.Allocation(session, "T4", "GPU", True)
             with self.assertRaises(worker.Failure) as refusal:
@@ -138,6 +150,15 @@ class Protocol(unittest.TestCase):
             with self.assertRaisesRegex(worker.Failure, "sign-in service is temporarily unavailable") as refusal:
                 backend.request("GET", "/assign")
             self.assertTrue(refusal.exception.retry)
+
+            for path in ("/assignments", "/unassign/own-vm"):
+                with self.assertRaises(worker.Failure) as refusal:
+                    backend.request("GET", path)
+                self.assertEqual((refusal.exception.retry, refusal.exception.delay), (True, 1))
+
+            with self.assertRaises(worker.Failure) as refusal:
+                backend.request("POST", "/assign")
+            self.assertEqual((refusal.exception.retry, refusal.exception.uncertain), (True, False))
 
     def test_uncertain_post_reconciles_same_id_before_retry(self):
         backend = worker.Allocation(None, "A100", "GPU", True)
@@ -231,7 +252,7 @@ class Protocol(unittest.TestCase):
         for uncertain in (False, True):
             with self.subTest(uncertain=uncertain):
                 backend = worker.Allocation(None, "NONE", "DEFAULT", False)
-                failure = worker.Failure("timed out", retry=True, uncertain=uncertain)
+                failure = worker.Failure("timed out", retry=True, uncertain=uncertain, delay=.75 if uncertain else 0)
                 requests = [{"token": "release"}, failure]
                 calls = [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm")]
                 if not uncertain:
@@ -244,7 +265,26 @@ class Protocol(unittest.TestCase):
                     backend.stop("own-vm")
                 self.assertEqual([c.args for c in request.call_args_list],
                                  calls + [("GET", "/assignments")] * 2)
-                self.assertEqual(sleep.call_args_list[-1].args, (1,))
+                self.assertGreater(request.call_args_list[0].kwargs["timeout"], 1.2)
+                self.assertGreater(request.call_args_list[1].kwargs["timeout"], 1.2)
+                self.assertEqual([item.args[0] for item in sleep.call_args_list],
+                                 [.75 if uncertain else .25, 1])
+
+    def test_changed_grant_must_still_see_the_exact_vm_before_stopping(self):
+        for visible in (True, False):
+            with self.subTest(visible=visible):
+                backend = Mock()
+                backend.assignments.return_value = {"own-vm" if visible else "unrelated-vm"}
+                with (patch.object(worker.sys, "argv", ["worker", "--stop", "own-vm"]),
+                      patch.object(worker.sys, "stdin", io.StringIO("a" * 64)),
+                      patch.object(worker, "connect", return_value=(None, None)),
+                      patch.object(worker, "release_grant", return_value="b" * 64),
+                      patch.object(worker, "Allocation", return_value=backend)):
+                    self.assertEqual(worker.main(), 0 if visible else 1)
+                if visible:
+                    backend.stop.assert_called_once_with("own-vm")
+                else:
+                    backend.stop.assert_not_called()
 
     def test_cancellation_does_not_reconcile_before_server_holdoff(self):
         backend = worker.Allocation(None, "NONE", "DEFAULT", False)
@@ -287,24 +327,23 @@ class Protocol(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "sessions.json"
             store.write_text(json.dumps({"oncolab-000000000000": {"endpoint": "fixture-vm", "_release_grant": "a" * 64}}))
-            installed = []
+            installed = {}
 
             def change_handler(number, handler):
-                installed.append(handler)
-                if len(installed) == 2:
+                if number in installed and number == signal.SIGINT:
                     # The last signal delivered to the allocator's handler
                     # arrives just before restoring the previous handler.
-                    installed[0]()
+                    installed[number]()
+                installed[number] = handler
                 return signal.default_int_handler
 
             with (patch.object(cli, "signal", side_effect=change_handler),
                   patch.object(cli, "run_allocator", return_value=0),
-                  patch("oncolab.vm.colab_python", return_value=["python"]),
-                  patch("oncolab.vm.sp.run", return_value=SimpleNamespace(returncode=0)) as stop,
+                  patch("oncolab.vm.stop_vm", return_value=0) as stop,
                   patch.object(cli, "cancel_footer")):
                 self.assertEqual(cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None,
                                              (), {}, False, False, store), 130)
-            self.assertEqual(stop.call_args.args[0][-2:], ["--stop", "fixture-vm"])
+            stop.assert_awaited_once_with("fixture-vm", "a" * 64)
             stop.assert_called_once()
 
 
@@ -351,22 +390,55 @@ class InstalledCLI(unittest.TestCase):
             self.assertEqual(out, "")
             self.assertEqual(err, "[VM creation failed] HTTP 429: Colab is rate limiting requests; retry after 1.1d\n")
 
-    def test_sigint_during_backoff_exits_promptly(self):
-        with tempfile.TemporaryDirectory() as tmp, self.run_cli("cancel", tmp) as proc:
-            try:
-                ready = Path(tmp) / "ready"
-                deadline = time.monotonic() + 8
-                while not ready.exists() and time.monotonic() < deadline:
-                    time.sleep(.02)
-                self.assertTrue(ready.is_file())
-                proc.send_signal(signal.SIGINT)
-                out, err = proc.communicate(timeout=5)
-                self.assertEqual(proc.returncode, 130)
-                self.assertEqual(out, "")
-                self.assertEqual(err, "[cancelled]\n")
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
+    def test_hard_cancel_does_not_wait_for_inherited_allocator_stdout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ready = Path(tmp) / "helper"
+            worker_script = (
+                "import signal, subprocess, sys, time; from pathlib import Path; "
+                "signal.signal(signal.SIGINT, signal.SIG_IGN); "
+                "helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+                "start_new_session=True); Path(sys.argv[1]).write_text(str(helper.pid)); time.sleep(30)"
+            )
+
+            async def exercise():
+                cancellation = allocation.Cancellation()
+                launch = asyncio.create_task(allocation.launch(
+                    [sys.executable, "-c", worker_script, str(ready)], allocation.AllocationLabel(),
+                    cancellation, [], debug=False, budget=15,
+                ))
+                try:
+                    async with asyncio.timeout(4):
+                        while not ready.exists() or not ready.read_text():
+                            await asyncio.sleep(.02)
+                    cancellation.request()
+                    return await asyncio.wait_for(launch, 2)
+                finally:
+                    if ready.is_file() and ready.read_text():
+                        try:
+                            os.kill(int(ready.read_text()), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+            with patch.object(allocation, "CANCEL_GRACE", .15):
+                self.assertEqual(asyncio.run(exercise()), 130)
+
+    def test_catchable_signals_during_backoff_exit_promptly(self):
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(number=number), tempfile.TemporaryDirectory() as tmp, self.run_cli("cancel", tmp) as proc:
+                try:
+                    ready = Path(tmp) / "ready"
+                    deadline = time.monotonic() + 8
+                    while not ready.exists() and time.monotonic() < deadline:
+                        time.sleep(.02)
+                    self.assertTrue(ready.is_file())
+                    proc.send_signal(number)
+                    out, err = proc.communicate(timeout=5)
+                    self.assertEqual(proc.returncode, 128 + number)
+                    self.assertEqual(out, "")
+                    self.assertEqual(err, "[cancelled]\n")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
 
 
     def test_closed_diagnostic_pipe_does_not_strand_allocator(self):
