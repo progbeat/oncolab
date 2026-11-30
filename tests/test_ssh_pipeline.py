@@ -274,7 +274,7 @@ from oncolab.ssh_pipeline import gated_command, packet, receive_cleanup
 gate = socket.socket(fileno=int(sys.argv[1]))
 buffer = bytearray()
 with ExitStack() as foreground:
-    status = gated_command(gate, buffer, '/', {'PATH': '/usr/bin:/bin'}, ['true'], foreground)
+    status = gated_command(gate, buffer, '/', {'PATH': '/usr/bin:/bin'}, ['stty', 'tostop'], foreground)
     gate.sendall(packet('exit', status))
     raise SystemExit(receive_cleanup(gate, buffer))
 """
@@ -286,9 +286,16 @@ with ExitStack() as foreground:
             owner.sendall(packet("go"))
             self.assertEqual(ssh_pipeline.receive(owner, bytearray()), ["exit", 0])
             os.write(fd, b"\x03")
-            # A second exchange proves that the same gate still owns cleanup.
-            owner.sendall(packet("end-diagnostics"))
+            # The gate must remain functional AND be able to write to a
+            # terminal on which the command enabled background job control.
+            owner.sendall(packet("diag", "dGVhcmRvd24gZXJyb3IK") + packet("end-diagnostics"))
             self.assertEqual(ssh_pipeline.receive(owner, bytearray()), ["drained"])
+            output = bytearray()
+            deadline = time.monotonic() + 3
+            while b"teardown error" not in output and time.monotonic() < deadline:
+                if select.select([fd], [], [], .1)[0]:
+                    output.extend(os.read(fd, 65536))
+            self.assertIn(b"teardown error", output)
             owner.sendall(packet("status", 0))
             _, status = os.waitpid(pid, 0)
             pid = None

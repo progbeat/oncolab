@@ -422,8 +422,11 @@ class Lifecycle:
     def interrupt(self, number, _):
         if not self.interrupted:
             self.interrupted = number
-            if self.setup is not None:
-                self.setup.get_loop().call_soon_threadsafe(self.setup.cancel)
+            if (task := self.setup) is not None:
+                def cancel_setup():
+                    if self.setup is task:
+                        task.cancel()
+                task.get_loop().call_soon_threadsafe(cancel_setup)
             elif self.command is not None and number != SIGINT:
                 self.command.send_signal(number)
 
@@ -437,7 +440,9 @@ class Lifecycle:
             if self.interrupted:
                 return 128 + self.interrupted
             result = await setup_all(run, plan, drive, self, drive_config)
-            if result == 0:
+            if self.interrupted:
+                result = 128 + self.interrupted
+            elif result == 0:
                 self.check_services()
             status = result
             return status

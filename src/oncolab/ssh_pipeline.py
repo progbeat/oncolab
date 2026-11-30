@@ -286,11 +286,6 @@ def foreground_group(fd, group):
         signals.signal(signals.SIGTTOU, handler)
 
 
-def restore_foreground(fd, group):
-    with suppress(OSError):
-        foreground_group(fd, group)
-
-
 def gated_command(peer, buffer, workdir, environment, command, terminal_scope, *, color=False):
     read_fd, write_fd = os.pipe()
     child = None
@@ -315,9 +310,6 @@ def gated_command(peer, buffer, workdir, environment, command, terminal_scope, *
             try:
                 old_group = os.tcgetpgrp(terminal)
                 foreground_group(terminal, child.pid)
-                # Do not hand Ctrl+C to the gate while the owner is waiting
-                # to finish teardown after the foreground command exits.
-                terminal_scope.callback(restore_foreground, terminal, old_group)
             except OSError:
                 old_group = None
         admission = os.fdopen(write_fd, "wb")
@@ -341,13 +333,23 @@ def gated_command(peer, buffer, workdir, environment, command, terminal_scope, *
             os.close(read_fd)
         if write_fd >= 0:
             os.close(write_fd)
-        if child is not None and not finished:
-            stop_gate_command(child)
+        try:
+            if child is not None and not finished:
+                stop_gate_command(child)
+                if old_group is not None:
+                    # Interactive shells can move jobs into other process
+                    # groups. Do not tear down mounts on an external abort
+                    # unless we can prove the whole terminal session is idle.
+                    raise CommandStateUnknown("Could not confirm that the interactive command stopped")
+        finally:
             if old_group is not None:
-                # Interactive shells can move jobs into other process
-                # groups. Do not tear down mounts on an external abort
-                # unless we can prove the whole terminal session is idle.
-                raise CommandStateUnknown("Could not confirm that the interactive command stopped")
+                if finished:
+                    # Teardown diagnostics need a foreground terminal even
+                    # with TOSTOP. Install the guard before restoring it.
+                    previous = signals.signal(signals.SIGINT, signals.SIG_IGN)
+                    terminal_scope.callback(signals.signal, signals.SIGINT, previous)
+                with suppress(OSError):
+                    foreground_group(terminal, old_group)
 
 
 @contextmanager

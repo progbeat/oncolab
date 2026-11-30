@@ -529,6 +529,21 @@ run = "true"
         drive.attach.assert_awaited_once_with(config["mounts"]["mounts.work"])
         self.assertEqual(lifecycle.environment["OUTPUT"], "/mnt/work")
 
+    async def test_signal_at_setup_completion_does_not_cancel_its_caller(self):
+        lifecycle = remote.Lifecycle()
+        loop = asyncio.get_running_loop()
+
+        async def setup(*args):
+            completed = loop.create_future()
+            loop.call_soon(completed.set_result, 0)
+            loop.call_soon(lifecycle.interrupt, remote.SIGTERM, None)
+            return await completed
+
+        with patch.object(remote, "setup_all", side_effect=setup):
+            status = await lifecycle.prepare(None, {}, None)
+            await asyncio.sleep(0)
+        self.assertEqual(status, 143)
+
     async def test_bad_probe_does_not_run_setup(self):
         for check, diagnostic in (
             ([sys.executable, "-c", "raise SystemExit(2)"], "exit 2"),
