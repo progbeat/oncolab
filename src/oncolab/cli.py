@@ -306,9 +306,9 @@ def call_with_upload(argv, transfer, *, cancel=None):
         # Otherwise the remote runner could wait for a marker that cannot arrive.
         return 255 if not notified and process.poll() is None else process.wait()
     except KeyboardInterrupt:
-        if cancel is not None and cancel():
+        if cancel is not None and (remaining := cancel()) is not None:
             with suppress(sp.TimeoutExpired):
-                process.wait(timeout=CANCEL_CLEANUP_SECONDS)
+                process.wait(timeout=remaining)
         raise
     finally:
         if process.poll() is None:
@@ -886,20 +886,28 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             return await bootstrap_ssh([*ssh, *connect_options, target, stage], staged_input)
 
         owner_log = Path(tmp) / "owner-ssh.log"
-        cancel_sent = False
+        cancel_attempted = False
 
         def cancel_owner():
-            nonlocal cancel_sent
-            if not cancel_sent:
-                command = shlex.join(["python3", "-I", "-c", ssh_pipeline.CANCEL_OWNER, control])
-                try:
-                    result = sp.run([*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no",
-                                     target, command], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
-                                    stderr=sp.DEVNULL, timeout=4)
-                    cancel_sent = result.returncode == 0
-                except (OSError, sp.TimeoutExpired):
-                    pass
-            return cancel_sent
+            nonlocal cancel_attempted
+            if cancel_attempted:
+                return None
+            cancel_attempted = True
+            command = shlex.join(["python3", "-I", "-c", ssh_pipeline.CANCEL_OWNER, control])
+            try:
+                sent = sp.run([*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no",
+                               target, command], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
+                              stderr=sp.DEVNULL, timeout=4)
+            except (OSError, sp.TimeoutExpired):
+                return None
+            if sent.returncode:
+                return None
+            # A payload channel can disappear independently. Wait for the
+            # owner while the shared transport and remaining forwards live.
+            deadline = monotonic() + CANCEL_CLEANUP_SECONDS
+            with suppress(sp.TimeoutExpired):
+                owner.wait(timeout=CANCEL_CLEANUP_SECONDS)
+            return max(0, deadline - monotonic())
 
         async def start_owner():
             nonlocal owner
@@ -1060,10 +1068,9 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 status = status or 125
             return status
         except KeyboardInterrupt:
-            if owner is not None and owner.poll() is None and not cancel_sent and cancel_owner():
+            if owner is not None and owner.poll() is None:
                 # Also cover an interruption before the payload channel opens.
-                with suppress(sp.TimeoutExpired):
-                    owner.wait(timeout=CANCEL_CLEANUP_SECONDS)
+                cancel_owner()
             raise
         finally:
             summary_stop.set()

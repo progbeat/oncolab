@@ -911,24 +911,28 @@ target = "/mnt/work"
                 self.assertIn("original-vm", diagnose.call_args.args[0])
 
     @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})
-    def test_cancelling_setup_uses_the_same_cleanup_budget_as_cancelling_payload(self):
-        config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
-        owner = Mock(poll=Mock(return_value=None))
-        order = []
+    def test_cancellation_waits_for_setup_owner_before_closing_transport(self):
+        for payload_started in (False, True):
+            config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
+            owner, client = Mock(poll=Mock(return_value=None)), Mock(poll=Mock(return_value=255))
+            order = []
 
-        def ssh(argv, **kwargs):
-            order.append("close" if "-O" in argv else "cancel")
-            return subprocess.CompletedProcess([], 0)
+            def ssh(argv, **kwargs):
+                order.append("close" if "-O" in argv else "cancel")
+                return subprocess.CompletedProcess([], 0)
 
-        owner.wait.side_effect = lambda timeout: order.append(timeout) or 143
-        with (patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
-              patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
-              patch.object(cli, "wait_setup_listener", side_effect=KeyboardInterrupt),
-              patch.object(cli.sp, "Popen", return_value=owner),
-              patch.object(cli.sp, "run", side_effect=ssh)):
-            with self.assertRaises(KeyboardInterrupt):
-                cli.run_session("vm", config, None, None, ["true"], False, False, False, cli.Dispatch())
-        self.assertEqual(order[:3], ["cancel", cli.CANCEL_CLEANUP_SECONDS, "close"])
+            owner.wait.side_effect = lambda timeout: order.append(timeout) or 143
+            client.wait.side_effect = [KeyboardInterrupt, 255]
+            with (self.subTest(payload_started=payload_started),
+                  patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+                  patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+                  patch.object(cli, "wait_setup_listener", return_value=True,
+                               side_effect=None if payload_started else KeyboardInterrupt),
+                  patch.object(cli.sp, "Popen", side_effect=[owner, client]),
+                  patch.object(cli.sp, "run", side_effect=ssh)):
+                with self.assertRaises(KeyboardInterrupt):
+                    cli.run_session("vm", config, None, None, ["true"], False, False, False, cli.Dispatch())
+            self.assertEqual(order[:3], ["cancel", cli.CANCEL_CLEANUP_SECONDS, "close"])
 
     @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})
     def test_sigterm_closing_ssh_preserves_checked_status(self):

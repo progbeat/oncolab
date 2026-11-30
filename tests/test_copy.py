@@ -37,7 +37,7 @@ class Copy(unittest.TestCase):
         process.poll.return_value = 130
         with patch.object(cli.sp, "Popen", return_value=process):
             with self.assertRaises(KeyboardInterrupt):
-                cli.call_with_upload(["ssh", "-T"], None, cancel=lambda: events.append("cancel") or True)
+                cli.call_with_upload(["ssh", "-T"], None, cancel=lambda: events.append("cancel") or 120)
         self.assertEqual(events, [("wait", None), "cancel", ("wait", 120)])
         process.terminate.assert_not_called()
 
