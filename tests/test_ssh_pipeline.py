@@ -373,6 +373,16 @@ class ParallelSSH(unittest.TestCase):
             socket_factory.return_value.__enter__.return_value.connect.side_effect = KeyboardInterrupt
             self.assertEqual(ssh_pipeline.command_gate_main(None), 130)
 
+    def test_gate_interrupt_after_connect_stays_130_if_setup_owner_is_gone(self):
+        for error in (FileNotFoundError, ProcessLookupError):
+            with (self.subTest(error=error),
+                  patch.object(sys, "argv", ["gate", "/socket", "0", "{}", "cmd"]),
+                  patch.object(ssh_pipeline.socket, "socket"),
+                  patch.object(ssh_pipeline, "signal_owner", side_effect=error),
+                  patch.object(ssh_pipeline, "pipeline_stderr") as diagnostic):
+                self.assertEqual(ssh_pipeline.command_gate_main(Mock(side_effect=KeyboardInterrupt)), 130)
+                self.assertEqual(diagnostic.call_args.args[0], b"[cancelled]\n")
+
     def test_completed_exit_status_does_not_mark_abandoned_cleanup(self):
         with (patch.object(sys, "argv", ["gate", "/socket", "0", "{}", "cmd"]),
               patch.object(ssh_pipeline, "command_gate", return_value=254),

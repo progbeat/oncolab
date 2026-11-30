@@ -18,13 +18,15 @@ LOGIN = "No usable Colab credentials. Run 'colab sessions' in a terminal to sign
 
 
 class Failure(Exception):
-    def __init__(self, message, *, retry=False, delay=0, uncertain=False, detail=None, retry_after_hint=False):
+    def __init__(self, message, *, retry=False, delay=0, uncertain=False, detail=None,
+                 retry_after_hint=False, http_status=None):
         super().__init__(message)
         self.retry = retry
         self.delay = delay
         self.uncertain = uncertain
         self.detail = detail or message
         self.retry_after_hint = retry_after_hint
+        self.http_status = http_status
 
 
 def emit(**event):
@@ -214,7 +216,7 @@ class Allocation:
                 self.reconcile_after = max(self.reconcile_after, monotonic() + delay)
             if not math.isfinite(delay):
                 raise Failure(f"HTTP {code}: {reason}; server holdoff is too large to schedule",
-                              uncertain=method == "POST" and code >= 500)
+                              uncertain=method == "POST" and code >= 500, http_status=code)
             show_holdoff = code == 429 or delay > 120
             if show_holdoff and not delay:
                 reason += "; wait before trying again"
@@ -223,7 +225,8 @@ class Allocation:
             retry = code in retry_details or (code == 429 and method == "GET" and path == "/assignments")
             raise Failure(f"HTTP {code}: {reason}", retry=retry,
                           delay=delay, retry_after_hint=show_holdoff and bool(delay),
-                          uncertain=method == "POST" and code >= 500, detail=retry_details.get(code))
+                          uncertain=method == "POST" and code >= 500, detail=retry_details.get(code),
+                          http_status=code)
         raw = response.text.removeprefix(")]}'\n")
         try:
             data = json.loads(raw) if raw.strip() else {}
@@ -353,16 +356,22 @@ class Allocation:
             emit(error="Could not confirm allocation; check 'colab sessions'.", unconfirmed=True)
             return
         path = "/unassign/" + self.endpoint
-        release = self.request("GET", path, timeout=2)
-        token = release.get("token")
-        if not isinstance(token, str) or not token:
-            raise Failure("Google Colab did not return a release token")
         try:
-            self.request("POST", path, token=token, timeout=2)
+            release = self.request("GET", path, timeout=2)
         except Failure as exc:
-            if not exc.uncertain:
+            if exc.http_status != 404:
                 raise
-            # Colab may already have released the VM. Verify; never resend.
+            # A missing release endpoint is not proof the VM is gone.
+        else:
+            token = release.get("token")
+            if not isinstance(token, str) or not token:
+                raise Failure("Google Colab did not return a release token")
+            try:
+                self.request("POST", path, token=token, timeout=2)
+            except Failure as exc:
+                if not exc.uncertain:
+                    raise
+                # Colab may already have released the VM. Verify; never resend.
         if not self.wait_for_release(self.endpoint, cleanup_deadline - monotonic()):
             raise Failure("VM release could not be confirmed")
 

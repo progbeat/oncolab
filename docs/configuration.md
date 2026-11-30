@@ -476,6 +476,13 @@ Changing only `HOME` does not change the UID.
   guaranteed, and changes already made are not rolled back. Once the command
   may have started, oncolab gives teardown time to finish. If an outstanding
   volume write cannot be confirmed, its local cache is retained.
+- **Signal delivery.** Ctrl+C in an interactive remote terminal goes to its
+  foreground process group. A signal sent to the local launcher reaches the
+  admitted command only if an authenticated SSH path can carry it. If both
+  the shared SSH channel and a non-interactive reconnect are unavailable,
+  oncolab falls back to disconnect cleanup instead of prompting or sending
+  control bytes. The launcher's status records its own interruption, not
+  proof that the remote command received the signal.
 - If the allocation request may have reached Colab but did not return a clear
   result, retries look for that allocation instead of sending another create
   request. With `--attempts 0`, Ctrl+C stops that wait.

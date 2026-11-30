@@ -316,6 +316,23 @@ class Protocol(unittest.TestCase):
                          [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm"), ("GET", "/assignments")])
 
     @patch.dict(sys.modules, TRANSPORT_MODULES)
+    def test_cleanup_checks_assignments_after_404_without_posting_stop(self):
+        for headers in ({}, {"Retry-After": "9999999999999"}):
+            with self.subTest(headers=headers):
+                session = Mock()
+                session.request.side_effect = [
+                    SimpleNamespace(status_code=404, headers=headers),
+                    SimpleNamespace(status_code=200, text='{"assignments":[]}'),
+                ]
+                backend = worker.Allocation(session, "NONE", "DEFAULT", False)
+                backend.endpoint = "own-vm"
+                with patch.object(worker, "emit"):
+                    backend.cleanup()
+                self.assertEqual([c.args for c in session.request.call_args_list],
+                                 [("GET", worker.API + "/unassign/own-vm"),
+                                  ("GET", worker.API + "/assignments")])
+
+    @patch.dict(sys.modules, TRANSPORT_MODULES)
     def test_release_verification_retries_within_deadline(self):
         for status, delay in ((500, 1), (503, 2), (429, 1), (429, 9)):
             with self.subTest(status=status, retry_after=delay):

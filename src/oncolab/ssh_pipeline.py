@@ -610,8 +610,8 @@ def command_gate(path, plan, color, command, render, takeover):
             try:
                 try:
                     signal_owner(path, signals.SIGINT)
-                except OSError:
-                    if connected:
+                except OSError as exc:
+                    if connected and not (setup_only and isinstance(exc, (FileNotFoundError, ProcessLookupError))):
                         raise
                 takeover()
                 cancellation_notice("[cancelled]")
