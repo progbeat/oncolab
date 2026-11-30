@@ -19,10 +19,12 @@ if sys.argv[1:2] == ["--config"] and sys.argv[3:4] == ["stop"]:
     print("[colab] Session terminated.")
     sys.exit(0)
 assert sys.argv[1] == "-I" and sys.argv[2].endswith("/allocation_worker.py")
-if sys.argv[3:4] == ["--confirm-release"]:
+if sys.argv[3:4] == ["--stop"]:
     assert sys.argv[4] == "fixture-vm"
     assert sys.stdin.read() == "a" * 64
-    sys.exit(0)
+    with Path(os.environ["TEST_RELEASE_MARKER"]).open("a") as marker:
+        print("stop", file=marker)
+    sys.exit(int(os.environ.get("TEST_STOP_UNCONFIRMED") == "1"))
 mode = os.environ.get("TEST_ALLOCATION", "success")
 if mode == "crash":
     print("Traceback (most recent call last):", file=sys.stderr)
@@ -34,7 +36,7 @@ if mode == "login":
     sys.exit(1)
 if mode == "unconfirmed":
     print(json.dumps({"error": "HTTP 503: Colab service unavailable"}), flush=True)
-    print(json.dumps({"error": "Could not confirm allocation; check 'colab sessions'.", "unconfirmed": True}), flush=True)
+    print(json.dumps({"error": "Colab did not confirm a VM ID after reconciliation. No identified VM could be stopped.", "unconfirmed": True}), flush=True)
     sys.exit(1)
 if mode == "holdoff":
     print(json.dumps({"error": "HTTP 429: Colab is rate limiting requests", "retry_after": 90000}), flush=True)

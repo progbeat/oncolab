@@ -1,22 +1,21 @@
 import asyncio
 import errno
-import fcntl
 import io
 import os
 import pty
-from select import select
 import shlex
+from select import select
 import stat
 import subprocess
 import tarfile
-import time
 import sys
 from concurrent.futures import Future
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from oncolab.cli import call_with_upload, upload
 from oncolab.config import ConfigError, plan
@@ -25,204 +24,6 @@ from oncolab.remote import setup_all, wait_copy
 
 
 class Copy(unittest.TestCase):
-    def test_ssh_cancellation_waits_for_remote_cleanup_before_closing_channel(self):
-        from oncolab import cli
-
-        process = Mock()
-        events = []
-
-        def wait(timeout=None):
-            events.append(("wait", timeout))
-            if len(events) == 1:
-                raise KeyboardInterrupt
-            return 130
-
-        process.wait.side_effect = wait
-        process.poll.side_effect = [None, 130]
-        with patch.object(cli.sp, "Popen", return_value=process):
-            with self.assertRaises(KeyboardInterrupt):
-                cli.call_with_upload(["ssh", "-T"], None, cancel=lambda _: events.append("cancel") or 120)
-        self.assertEqual(events, [("wait", None), "cancel", ("wait", 120)])
-        process.terminate.assert_not_called()
-
-    def test_ssh_that_ignores_term_does_not_hold_cancellation(self):
-        from oncolab import cli
-
-        for wait_interruption in (subprocess.TimeoutExpired("ssh", 2), KeyboardInterrupt()):
-            with self.subTest(interruption=type(wait_interruption)):
-                process = Mock()
-                process.poll.return_value = None
-                process.wait.side_effect = [KeyboardInterrupt, wait_interruption, -9]
-                process.kill.side_effect = lambda: setattr(process.poll, "return_value", -9)
-                with (patch.object(cli.sp, "Popen", return_value=process), self.assertRaises(KeyboardInterrupt)):
-                    cli.call_with_upload(["ssh", "-t"], None, cancel=lambda close: close())
-                self.assertEqual(process.wait.call_args_list[1].kwargs, {"timeout": 2})
-                process.kill.assert_called_once_with()
-
-    def test_detached_ssh_does_not_inherit_terminal_stdin_when_stdout_is_piped(self):
-        from oncolab import cli
-
-        argv = ["ssh", "-T"]
-        for terminal_input in (True, False):
-            with (self.subTest(terminal_input=terminal_input),
-                  patch.object(cli.sys, "stdin",
-                               Mock(isatty=Mock(return_value=terminal_input), fileno=Mock(return_value=7))),
-                  patch.object(cli, "Thread") as relay,
-                  patch.object(cli.sp, "Popen", return_value=Mock(wait=Mock(return_value=0))) as launch):
-                ready = Mock()
-                self.assertEqual(call_with_upload(argv, None, cancel=Mock(), terminal_ready=ready), 0)
-                expected = {"start_new_session": True}
-                if terminal_input:
-                    expected.update(stdin=subprocess.PIPE, bufsize=0)
-                    relay.return_value.start.assert_called_once()
-                    self.assertEqual(relay.call_args.kwargs["args"][:2], (7, launch.return_value.stdin))
-                    self.assertIs(relay.call_args.kwargs["args"][-1], ready)
-                else:
-                    relay.assert_not_called()
-                launch.assert_called_once_with(argv, **expected)
-
-    def test_relay_terminal_input_forwards_bytes_and_eof_on_a_high_fd(self):
-        from oncolab import cli
-
-        source, input_writer = os.pipe()
-        output_reader, sink = os.pipe()
-        try:
-            try:
-                output = fcntl.fcntl(sink, fcntl.F_DUPFD, 1024)
-            except OSError as exc:
-                self.skipTest(f"cannot allocate high file descriptor: {exc}")
-            os.close(sink)
-            sink = None
-            os.write(input_writer, b"command\n")
-            os.close(input_writer)
-            input_writer = None
-            with os.fdopen(output, "wb", buffering=0) as stream:
-                cli.relay_terminal_input(source, stream, cli.Event())
-            self.assertEqual(os.read(output_reader, 64), b"command\n")
-            self.assertEqual(os.read(output_reader, 64), b"")
-        finally:
-            if input_writer is not None:
-                os.close(input_writer)
-            if sink is not None:
-                os.close(sink)
-            os.close(source)
-            os.close(output_reader)
-
-    def test_terminal_relay_does_not_read_if_ssh_has_closed_its_input(self):
-        from oncolab import cli
-
-        source, input_writer = os.pipe()
-        output_reader, sink = os.pipe()
-        os.close(output_reader)
-        try:
-            os.write(input_writer, b"next command\n")
-            with os.fdopen(sink, "wb", buffering=0) as stream:
-                cli.relay_terminal_input(source, stream, cli.Event())
-            self.assertTrue(select([source], [], [], 0)[0])
-            self.assertEqual(os.read(source, 128), b"next command\n")
-        finally:
-            os.close(source)
-            os.close(input_writer)
-
-    def test_finished_ssh_does_not_consume_the_next_terminal_line(self):
-        from oncolab import cli
-
-        master, slave = pty.openpty()
-        try:
-            argv = [sys.executable, "-c", "import time; time.sleep(.02)", "-T"]
-            with (os.fdopen(slave, "rb", buffering=0) as stdin,
-                  tempfile.TemporaryFile() as ready, patch.object(cli.sys, "stdin", stdin)):
-                ready.write(cli.ssh_pipeline.COMMAND_GATE_READY)
-                ready.seek(0)
-                self.assertEqual(call_with_upload(argv, None, cancel=lambda _: None, terminal_ready=ready), 0)
-                os.write(master, b"next command\n")
-                time.sleep(.15)
-                self.assertTrue(select([stdin], [], [], .3)[0])
-                self.assertEqual(os.read(stdin.fileno(), 128), b"next command\n")
-        finally:
-            os.close(master)
-
-    def test_cancel_leaves_new_input_for_shell_without_sending_eof(self):
-        from oncolab import cli
-
-        child = """
-import os, select, signal, sys, time
-from pathlib import Path
-os.kill(os.getppid(), signal.SIGINT)
-ready = bool(select.select([0], [], [], 1)[0])
-Path(sys.argv[1]).write_text("readable" if ready else "idle")
-time.sleep(5)
-"""
-        with tempfile.TemporaryDirectory() as tmp:
-            result = Path(tmp) / "stdin-state"
-            master, slave = pty.openpty()
-            line = b"next command\n"
-            try:
-                with (os.fdopen(slave, "rb", buffering=0) as stdin, tempfile.TemporaryFile() as ready,
-                      patch.object(cli.sys, "stdin", stdin)):
-                    ready.write(cli.ssh_pipeline.COMMAND_GATE_READY)
-                    ready.seek(0)
-                    def cancel(close):
-                        os.write(master, line)
-                        deadline = time.monotonic() + 3
-                        while not result.exists() and time.monotonic() < deadline:
-                            time.sleep(.01)
-                        close()
-
-                    argv = [sys.executable, "-c", child, str(result), "-T"]
-                    with self.assertRaises(KeyboardInterrupt):
-                        call_with_upload(argv, None, cancel=cancel, terminal_ready=ready)
-                    self.assertEqual(result.read_text(), "idle")
-                    self.assertTrue(select([stdin], [], [], .3)[0])
-                    self.assertEqual(os.read(stdin.fileno(), 128), line)
-            finally:
-                os.close(master)
-
-    def test_terminal_input_survives_definite_ssh_refusal(self):
-        from oncolab import cli
-
-        script = """
-import os, select, sys
-from pathlib import Path
-log, attempt, output = map(Path, sys.argv[1:4])
-if not attempt.exists():
-    assert not select.select([0], [], [], .2)[0], "input read before command gate opened"
-    attempt.touch()
-    log.write_text("mux_client_request_session: session request failed: Session open refused by peer\\n")
-    raise SystemExit(255)
-ready = select.select([0], [], [], 2)[0]
-output.write_bytes(os.read(0, 100) if ready else b"")
-"""
-        for interrupt in (False, True):
-            with self.subTest(interrupt=interrupt), tempfile.TemporaryDirectory() as tmp:
-                log, attempt, output = (Path(tmp) / name for name in ("ssh.log", "attempt", "input"))
-                master, slave = pty.openpty()
-                ready_fd, writer_fd = os.pipe()
-                try:
-                    os.write(master, b"one user line\n")
-                    argv = [sys.executable, "-c", script, str(log), str(attempt), str(output), "-T"]
-
-                    def backoff(_):
-                        if interrupt:
-                            raise KeyboardInterrupt
-                        os.write(writer_fd, cli.ssh_pipeline.COMMAND_GATE_READY)
-
-                    with (os.fdopen(slave, "rb", buffering=0) as stdin, os.fdopen(ready_fd, "rb", buffering=0) as ready,
-                          patch.object(cli.sys, "stdin", stdin), patch.object(cli, "sleep", side_effect=backoff)):
-                        owner = Mock(poll=Mock(return_value=None), stdout=ready)
-                        if interrupt:
-                            with self.assertRaises(KeyboardInterrupt):
-                                cli.call_command_ssh(argv, log, None, owner, cancel=Mock())
-                            self.assertTrue(select([stdin], [], [], .3)[0])
-                            self.assertEqual(os.read(stdin.fileno(), 128), b"one user line\n")
-                            self.assertFalse(output.exists())
-                        else:
-                            self.assertEqual(cli.call_command_ssh(argv, log, None, owner, cancel=Mock()), (0, b"", False))
-                            self.assertEqual(output.read_bytes(), b"one user line\n")
-                finally:
-                    os.close(writer_fd)
-                    os.close(master)
-
     def test_destinations_and_overlaps(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "train with spaces.py"
@@ -409,6 +210,76 @@ output.write_bytes(os.read(0, 100) if ready else b"")
         future = Future()
         future.set_result(("transfer failed", False))
         self.assertEqual(call_with_upload([sys.executable, "-c", "import time; time.sleep(30)"], future), 255)
+
+    def test_tty_stdin_with_piped_stdout_keeps_ssh_alive_through_ctrl_c(self):
+        import signal
+        from oncolab import cli
+
+        with tempfile.TemporaryDirectory(prefix="oc-mixed-tty-") as directory:
+            release = Path(directory) / "released"
+            output, writer = os.pipe()
+            child, terminal = pty.fork()
+            if child == 0:
+                os.close(output)
+                os.dup2(writer, 1)
+                os.close(writer)
+                ready = cli.Event()
+                ready.set()
+                payload = """
+from pathlib import Path
+import signal, sys, time
+def early_interrupt(*_):
+    print("SSH was signaled", flush=True)
+    raise SystemExit(70)
+signal.signal(signal.SIGINT, early_interrupt)
+print("ready", flush=True)
+assert input() == "terminal input"
+print("input received", flush=True)
+while not Path(sys.argv[1]).exists():
+    time.sleep(.01)
+print("SSH completed", flush=True)
+"""
+                def interrupt():
+                    print("launcher handled Ctrl+C", flush=True)
+                    release.touch()
+                    return 2
+
+                status = cli.call_with_upload([sys.executable, "-c", payload, str(release), "-T"], None,
+                                              on_interrupt=interrupt, terminal_ready=ready)
+                os._exit(status)
+            os.close(writer)
+            seen = bytearray()
+
+            def wait_for(marker):
+                deadline = time.monotonic() + 4
+                while marker not in seen and time.monotonic() < deadline:
+                    if select([output], [], [], .1)[0]:
+                        chunk = os.read(output, 4096)
+                        if not chunk:
+                            break
+                        seen.extend(chunk)
+                self.assertIn(marker, seen)
+
+            try:
+                wait_for(b"ready")
+                os.write(terminal, b"terminal input\n")
+                wait_for(b"input received")
+                os.write(terminal, b"\x03")
+                wait_for(b"SSH completed")
+                self.assertIn(b"launcher handled Ctrl+C", seen)
+                self.assertNotIn(b"SSH was signaled", seen)
+                _, status = os.waitpid(child, 0)
+                child = None
+                self.assertEqual(os.waitstatus_to_exitcode(status), 130)
+            finally:
+                if child is not None:
+                    try:
+                        os.kill(child, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    os.waitpid(child, 0)
+                os.close(output)
+                os.close(terminal)
 
     def test_copy_dependencies_name_setup_tasks(self):
         with tempfile.TemporaryDirectory() as tmp:

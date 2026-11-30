@@ -66,8 +66,8 @@ Save a profile in `~/.config/oncolab/config.toml` or select one with `--config`.
 ## Troubleshooting
 
 - **Command not found:** run `uv tool update-shell` and reopen your terminal.
-- **Can't sign in or connect:** run `colab sessions` and check your
-  [SSH key](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#ssh).
+- **Colab asks you to sign in:** run `colab sessions` and complete Google sign-in.
+- **SSH rejects your key:** check your [SSH key](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#ssh).
 - **GPU unavailable:** try another model or omit `--gpu` to use a CPU VM.
 - **Setup failed or cleanup was unconfirmed:** see the relevant symptom in the guide below.
 

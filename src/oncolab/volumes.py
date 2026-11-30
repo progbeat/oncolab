@@ -13,18 +13,16 @@ import subprocess
 import sys
 import time
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from importlib.resources import files
 from math import isfinite
 from pathlib import Path
 from tempfile import mkdtemp
-from threading import Event, Lock, Thread
+from threading import Lock, Thread
 
 from .allocation import write_diagnostic
 from .config import directory_span
 from .diagnostics import outcome
-from .volume_hook import HOST_WRITEBACK_TIMEOUT, KERNEL_TEARDOWN_TIMEOUT
 
 
 # Internal hooks run on the Colab VM, independently of the user's PATH.
@@ -281,13 +279,8 @@ class LocalVolumes:
         self.dispatched = False
         self.state = None
         self.temporary = None
-        self.pending_transport = None
-        self.vm_released = False
         self.kept_transport = None
         self.forwarded_flush_port = None
-        self.cleanup_notice_token = secrets.token_urlsafe(24)
-        self.gate_handles_cleanup = Event()
-        self.abandoned_cleanup = Event()
         self.forwarded_exports = {}
         self.recovery_command = None
         self.stack = ExitStack()
@@ -320,13 +313,8 @@ class LocalVolumes:
                     name: {**export.volume, "cache": export.cache.name}
                     for name, export in self.exports.items() if export.cache is not None
                 }, indent=2) + "\n")
-            # serve/start waits for readiness; overlap independent exports.
-            with ThreadPoolExecutor(max_workers=min(8, len(self.exports))) as pool:
-                try:
-                    list(pool.map(Export.wait_ready, self.exports.values()))
-                except BaseException:
-                    self.stack.close()  # Close RC servers before joining their waiters.
-                    raise
+            for export in self.exports.values():
+                export.wait_ready()
             if self.state:
                 for ex in self.exports.values():
                     if not ex.volume["read_only"]:
@@ -343,15 +331,6 @@ class LocalVolumes:
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 path = self.path.removeprefix("/")
-                action, _, notice_token = path.partition("/")
-                if action in {"gate-ready", "gate-abandoned"}:
-                    if not secrets.compare_digest(notice_token.encode(), volumes.cleanup_notice_token.encode()):
-                        self.send_error(404)
-                        return
-                    (volumes.abandoned_cleanup if action == "gate-abandoned" else volumes.gate_handles_cleanup).set()
-                    self.send_response(204)
-                    self.end_headers()
-                    return
                 arm, token = path.startswith("arm/"), path.removeprefix("arm/")
                 export = volumes.tokens.get(token)
                 if export is None:
@@ -431,14 +410,6 @@ class LocalVolumes:
                     self.conditional_mounts[token] = "unused"
 
     @property
-    def teardown_budget(self):
-        # The owner tears down mounts serially. Include exports that might
-        # still be mounting when cancellation arrives.
-        return sum(KERNEL_TEARDOWN_TIMEOUT if export.volume["read_only"]
-                   else 2 * KERNEL_TEARDOWN_TIMEOUT + HOST_WRITEBACK_TIMEOUT
-                   for export in self.exports.values())
-
-    @property
     def has_unflushed_writes(self):
         return any(not ex.flushed for ex in self.tokens.values())
 
@@ -452,31 +423,8 @@ class LocalVolumes:
         try:
             yield str(directory)
         finally:
-            if self.pending_transport is None and directory != self.kept_transport:
+            if directory != self.kept_transport:
                 shutil.rmtree(directory, ignore_errors=True)
-
-    def defer_transport(self, ssh, target, directory, close):
-        if not self.unconfirmed:
-            return False
-        # Keep the mux path and the host exports until the launcher checks
-        # whether this VM was released. Do not publish a recovery lease yet.
-        self.pending_transport = (ssh, target, directory, close)
-        return True
-
-    def _finish_transport(self):
-        if self.pending_transport is None:
-            return
-        ssh, target, directory, close = self.pending_transport
-        self.pending_transport = None
-        try:
-            if not self.vm_released:
-                self.keep_transport(ssh, target, directory)
-        finally:
-            if self.kept_transport != Path(directory):
-                try:
-                    close(released=self.vm_released)
-                finally:
-                    shutil.rmtree(directory, ignore_errors=True)
 
     def keep_transport(self, ssh, target, directory):
         if not self.unconfirmed:
@@ -530,12 +478,6 @@ class LocalVolumes:
         return True
 
     def __exit__(self, *exc):
-        try:
-            self._finish_transport()
-        finally:
-            self._close_exports()
-
-    def _close_exports(self):
         try:
             if self.recovery_command is not None:
                 write_diagnostic(outcome("Volume recovery available",

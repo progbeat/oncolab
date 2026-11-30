@@ -18,7 +18,7 @@ from .diagnostics import outcome, safe_subprocess_details
 from .duration import format_duration
 from .progress import CHECKING_LOGIN, WAITING, run_step
 
-CHECK = "Check 'colab sessions' for an unconfirmed VM."
+CHECK = "The allocator could not confirm a VM ID."
 
 
 class AllocationError(Exception):
@@ -135,6 +135,7 @@ def supervise(proc, label, cancellation, diagnostics, *, debug, budget):
         hard_deadline = monotonic() + budget
         interrupt_at = None
         explained = False
+        released = False
         data = b""
         while selector.get_map():
             now = monotonic()
@@ -171,6 +172,8 @@ def supervise(proc, label, cancellation, diagnostics, *, debug, budget):
                     continue
                 if not isinstance(event, dict):
                     continue
+                if event.get("released") is True:
+                    released = True
                 if message := event.get("label"):
                     deadline = event.get("deadline")
                     label.state = (message, event.get("detail", ""), deadline, event.get("prefix"))
@@ -200,7 +203,8 @@ def supervise(proc, label, cancellation, diagnostics, *, debug, budget):
             diagnostics.append(("VM status unconfirmed", CHECK))
             return 130 if cancellation.requested else 1
         if interrupt_at is not None and not cancellation.requested:
-            diagnostics.append(("VM creation timed out", CHECK))
+            message = "Colab confirmed that the allocated VM was stopped." if released else CHECK
+            diagnostics.append(("VM creation timed out", message))
             return 124
         elif status < 0 and cancellation.requested:
             diagnostics.append(("VM status unconfirmed", CHECK))

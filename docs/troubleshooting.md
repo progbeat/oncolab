@@ -17,8 +17,9 @@ read a sign-in response from the command's stdin.
 
 - **The accelerator was rejected:** try a different GPU or TPU, or remove
   `--gpu` / `--tpu` for a CPU VM.
-- **Colab reports a session limit:** run `colab sessions` and end an idle
-  session if you no longer need it. First check that it has no pending writes.
+- **Colab reports a session limit:** stop an idle session you no longer need
+  once its writes have finished, then retry. oncolab does not stop VMs from other
+  runs to make room.
 - **Colab reports a rate limit:** wait before starting another run.
 - **The progress says `Waiting to retry…`:** read the reason and countdown.
   For transient failures, `--attempts N` sets the number of attempts

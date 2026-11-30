@@ -202,7 +202,7 @@ class Allocation:
         if not 200 <= code < 300:
             reason = {400: "invalid request or accelerator not available to this account",
                       401: LOGIN, 403: "Access denied; check the signed-in account",
-                      412: "Allocation refused (session, usage or capacity limit); check 'colab sessions'",
+                      412: "Colab refused to allocate a new VM (session, usage or capacity limit)",
                       429: "Colab is rate limiting requests", 502: "Colab gateway error",
                       503: "Colab service unavailable", 504: "Colab gateway timed out"}.get(code, "unexpected response")
             if code == 400 and path == "/assign" and self.params["variant"] != "DEFAULT":
@@ -353,27 +353,35 @@ class Allocation:
                     break
                 sleep(max(0, min(.45, deadline - monotonic())))
         if not self.endpoint:
-            emit(error="Could not confirm allocation; check 'colab sessions'.", unconfirmed=True)
+            emit(error="Colab did not confirm a VM ID after reconciliation. No identified VM could be stopped.",
+                 unconfirmed=True)
             return
         path = "/unassign/" + self.endpoint
-        try:
-            release = self.request("GET", path, timeout=2)
-        except Failure as exc:
-            if exc.http_status != 404:
-                raise
-            # A missing release endpoint is not proof the VM is gone.
-        else:
-            token = release.get("token")
-            if not isinstance(token, str) or not token:
-                raise Failure("Google Colab did not return a release token")
+        # Fetching a token is read-only. A ConnectTimeout is known not to
+        # deliver the POST; other POST failures may already have stopped it.
+        for attempt in range(2):
             try:
-                self.request("POST", path, token=token, timeout=2)
+                release = self.request("GET", path, timeout=2)
             except Failure as exc:
-                if not exc.uncertain:
-                    raise
-                # Colab may already have released the VM. Verify; never resend.
+                retry, delay = exc.retry, exc.delay
+            else:
+                token = release.get("token")
+                if not isinstance(token, str) or not token:
+                    break
+                try:
+                    self.request("POST", path, token=token, timeout=2)
+                except Failure as exc:
+                    retry = exc.retry and not exc.uncertain and exc.http_status is None
+                    delay = exc.delay
+                else:
+                    break
+            delay = max(.25, delay)
+            if attempt or not retry or monotonic() + delay + 2 >= cleanup_deadline:
+                break
+            sleep(delay)
         if not self.wait_for_release(self.endpoint, cleanup_deadline - monotonic()):
             raise Failure("VM release could not be confirmed")
+        return True
 
 
 def save_session(store, name, result, allocation):
@@ -409,18 +417,19 @@ def debug_error(exc, debug):
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--confirm-release":
+    if len(sys.argv) == 3 and sys.argv[1] == "--stop":
+        endpoint = sys.argv[2]
         grant = sys.stdin.read(65)
-        if not re.fullmatch(r"[0-9a-f]{64}", grant):
+        if not valid_endpoint(endpoint) or not re.fullmatch(r"[0-9a-f]{64}", grant):
             return 1
         try:
-            session, _ = connect()
+            session, write_session = connect()
             if release_grant(session) != grant:
                 return 1
-            state = Allocation(session, "NONE", "DEFAULT", False).wait_for_release(
-                sys.argv[2], 6, distinguish_active=True,
-            )
-            return {True: 0, False: 3, None: 1}[state]
+            backend = Allocation(session, "NONE", "DEFAULT", False, write_session=write_session)
+            backend.endpoint = endpoint
+            backend.cleanup()
+            return 0
         except (Failure, OSError):
             return 1
     store, name, accelerator, variant, high_mem, attempts, debug, timeout, backoff = sys.argv[1:]
@@ -453,9 +462,15 @@ def main():
         # After atomic publication, only the launcher may stop this VM.
         if backend and status != 0 and not Path(store).is_file():
             try:
-                backend.cleanup()
+                if backend.cleanup() is True:
+                    emit(released=True)
             except Exception as exc:
-                emit(error=f"Could not verify release of VM {backend.endpoint!r}; check 'colab sessions'.", unconfirmed=True)
+                if backend.endpoint:
+                    emit(error=f"Could not verify release of VM {backend.endpoint!r}; check 'colab sessions'.",
+                         unconfirmed=True)
+                else:
+                    emit(error="Colab did not confirm a VM ID; no identified VM could be stopped.",
+                         unconfirmed=True)
                 debug_error(exc, debug == "1")
     return status
 

@@ -420,7 +420,6 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
             patch.object(remote.sys, "argv", args),
             patch.object(remote, "enter_workdir"),
             patch.object(remote, "progress", return_value=0, create=True),
-            patch.object(remote, "unassign"),
             patch.object(remote.Lifecycle, "check_services", side_effect=RuntimeError("service exited")),
             patch.object(remote.sp, "Popen") as payload,
         ):

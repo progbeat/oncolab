@@ -301,6 +301,27 @@ class Protocol(unittest.TestCase):
                 self.assertFalse(backend.uncertain)
 
     @patch.dict(sys.modules, TRANSPORT_MODULES)
+    def test_cleanup_recovers_transient_stop_failures_without_replaying_unknown_post(self):
+        token = SimpleNamespace(status_code=200, text='{"token":"release"}')
+        stopped = SimpleNamespace(status_code=200, text='{}')
+        absent = SimpleNamespace(status_code=200, text='{"assignments":[]}')
+        unavailable = SimpleNamespace(status_code=503, headers={"Retry-After": "1"})
+        for initial, methods in (
+            ([unavailable, token, stopped], ["GET", "GET", "POST"]),
+            ([token, ConnectTimeout(), token, stopped], ["GET", "POST", "GET", "POST"]),
+            ([token, unavailable], ["GET", "POST"]),
+        ):
+            with self.subTest(methods=methods):
+                session = Mock()
+                session.request.side_effect = [*initial, absent]
+                backend = worker.Allocation(session, "NONE", "DEFAULT", False)
+                backend.endpoint = "own-vm"
+                with patch.object(worker, "emit"), patch.object(worker, "sleep"):
+                    backend.cleanup()
+                self.assertEqual([call.args[0] for call in session.request.call_args_list], [*methods, "GET"])
+                self.assertTrue(session.request.call_args.args[1].endswith("/assignments"))
+
+    @patch.dict(sys.modules, TRANSPORT_MODULES)
     def test_cleanup_checks_assignments_after_unassign_read_timeout(self):
         session = Mock()
         session.request.side_effect = [
@@ -316,12 +337,18 @@ class Protocol(unittest.TestCase):
                          [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm"), ("GET", "/assignments")])
 
     @patch.dict(sys.modules, TRANSPORT_MODULES)
-    def test_cleanup_checks_assignments_after_404_without_posting_stop(self):
-        for headers in ({}, {"Retry-After": "9999999999999"}):
-            with self.subTest(headers=headers):
+    def test_cleanup_checks_assignments_after_404_without_retrying_stop(self):
+        for phase, headers in (("GET", {}), ("GET", {"Retry-After": "9999999999999"}), ("POST", {})):
+            with self.subTest(phase=phase, headers=headers):
                 session = Mock()
+                path = worker.API + "/unassign/own-vm"
+                calls = [("GET", path)]
+                responses = []
+                if phase == "POST":
+                    responses.append(SimpleNamespace(status_code=200, text='{"token":"release"}'))
+                    calls.append(("POST", path))
                 session.request.side_effect = [
-                    SimpleNamespace(status_code=404, headers=headers),
+                    *responses, SimpleNamespace(status_code=404, headers=headers),
                     SimpleNamespace(status_code=200, text='{"assignments":[]}'),
                 ]
                 backend = worker.Allocation(session, "NONE", "DEFAULT", False)
@@ -329,8 +356,7 @@ class Protocol(unittest.TestCase):
                 with patch.object(worker, "emit"):
                     backend.cleanup()
                 self.assertEqual([c.args for c in session.request.call_args_list],
-                                 [("GET", worker.API + "/unassign/own-vm"),
-                                  ("GET", worker.API + "/assignments")])
+                                 [*calls, ("GET", worker.API + "/assignments")])
 
     @patch.dict(sys.modules, TRANSPORT_MODULES)
     def test_release_verification_retries_within_deadline(self):
@@ -454,7 +480,7 @@ class Protocol(unittest.TestCase):
                          + [("GET", "/assignments")] * 2)
 
 
-    def test_confirmation_rejects_wrong_login_or_invalid_assignment_list(self):
+    def test_stop_rejects_wrong_login_and_verifies_the_assignment_list(self):
         from io import StringIO
 
         session = SimpleNamespace(credentials=SimpleNamespace(refresh_token="fixture grant"))
@@ -466,12 +492,15 @@ class Protocol(unittest.TestCase):
             (grant, {"assignments": [{"endpoint": "different-vm"}]}, 0),
         ):
             with (self.subTest(supplied=supplied, response=response),
-                  patch.object(sys, "argv", ["worker", "--confirm-release", "vm"]),
+                  patch.object(sys, "argv", ["worker", "--stop", "vm"]),
                   patch.object(sys, "stdin", StringIO(supplied)),
                   patch.object(worker, "connect", return_value=(session, None)),
-                  patch.object(worker.Allocation, "request", return_value=response) as request):
+                  patch.object(worker.Allocation, "request", side_effect=[{"token": "stop"}, {}, response]) as request,
+                  patch.object(worker, "emit")):
                 self.assertEqual(worker.main(), expected)
-                self.assertEqual(request.call_count, int(supplied == grant))
+                self.assertEqual([call.args for call in request.call_args_list],
+                                 [("GET", "/unassign/vm"), ("POST", "/unassign/vm"), ("GET", "/assignments")]
+                                 if supplied == grant else [])
 
     def test_cancellation_does_not_reconcile_before_server_holdoff(self):
         backend = worker.Allocation(None, "NONE", "DEFAULT", False)
@@ -481,7 +510,7 @@ class Protocol(unittest.TestCase):
               patch.object(backend, "lookup") as lookup, patch.object(worker, "emit") as emit):
             backend.cleanup()
         lookup.assert_not_called()
-        self.assertIn("check 'colab sessions'", emit.call_args.kwargs["error"])
+        self.assertIn("did not confirm a VM ID", emit.call_args.kwargs["error"])
 
     def test_cleanup_is_armed_before_reporting_a_failed_post(self):
         backend = Mock()
@@ -510,30 +539,32 @@ class Protocol(unittest.TestCase):
             self.assertEqual(store.stat().st_mode & 0o777, 0o600)
             self.assertEqual(json.loads(store.read_text())["only-test-session"]["endpoint"], "only-test-vm")
 
-    def test_sigint_at_successful_handoff_releases_vm(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = Path(tmp) / "sessions.json"
-            store.write_text("{}")
-            installed = []
-
-            def change_handler(number, handler):
-                installed.append(handler)
-                if len(installed) == 2:
-                    # The last signal delivered to the allocator's handler
-                    # arrives just before restoring the previous handler.
-                    installed[0]()
-                return signal.default_int_handler
-
-            with (patch.object(cli, "signal", side_effect=change_handler),
-                  patch.object(cli, "run_allocator", return_value=0),
-                  patch.object(cli, "release") as release,
-                  patch.object(cli, "run_session") as session,
-                  patch.object(cli, "cancel_footer"), patch.object(cli, "confirm_release", return_value=True)):
-                args = SimpleNamespace(debug=False)
-                self.assertEqual(cli.execute(args, ["true"], {"setup": {}}, None, None, [], {},
-                                             False, False, store, lambda: 130), 130)
-            release.assert_called_once()
-            session.assert_not_called()
+    def test_allocator_timeout_after_confirmed_stop_does_not_imply_unknown_vm(self):
+        code = """
+import signal, time
+def stop(*args):
+    print('{"released": true}', flush=True)
+    raise SystemExit(130)
+signal.signal(signal.SIGINT, stop)
+print("ready", flush=True)
+time.sleep(10)
+"""
+        with subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE,
+                              start_new_session=True) as process:
+            self.assertEqual(process.stdout.readline(), b"ready\n")
+            diagnostics = []
+            cancellation = allocation.Cancellation()
+            try:
+                status = allocation.supervise(process, allocation.AllocationLabel(), cancellation, diagnostics,
+                                              debug=False, budget=.4)
+            finally:
+                cancellation.close()
+                if process.poll() is None:
+                    process.kill()
+        self.assertEqual(status, 124)
+        self.assertEqual(diagnostics, [
+            ("VM creation timed out", "Colab confirmed that the allocated VM was stopped."),
+        ])
 
 
 class InstalledCLI(unittest.TestCase):
@@ -570,7 +601,7 @@ class InstalledCLI(unittest.TestCase):
             self.assertEqual(proc.returncode, 1)
             self.assertEqual(out, "")
             self.assertEqual(err, "[VM creation unconfirmed] HTTP 503: Colab service unavailable. "
-                                  "Could not confirm allocation; check 'colab sessions'.\n")
+                                  "Colab did not confirm a VM ID after reconciliation. No identified VM could be stopped.\n")
 
     def test_server_holdoff_uses_compact_duration_in_final_error(self):
         with tempfile.TemporaryDirectory() as tmp, self.run_cli("holdoff", tmp) as proc:
