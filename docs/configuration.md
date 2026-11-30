@@ -289,9 +289,10 @@ can keep receiving its input after the main command starts; it may need the
 main command to connect before consuming the rest. Late failures are reported
 without interrupting the command or its cleanup.
 
-An optional `teardown` runs for a task that began execution, even if its
-setup stopped partway through. It runs before releasing direct or transitive
-dependencies. If teardown fails, its dependencies and the VM stay running.
+On orderly cleanup, an optional `teardown` runs for a task that began,
+even if it only partially completed, before releasing its dependencies.
+If teardown fails, its dependencies and the VM stay running. On
+[Ctrl+C during setup](#security-and-cleanup), teardown is not guaranteed.
 Use `needs` for dependencies and `run` for commands. Older `depends` and
 `script` fields are not supported. To run a local script, stream it into the
 step with `copy = "prepare.sh:-"` and run `["bash", "-s"]`.

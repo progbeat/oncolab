@@ -1,5 +1,10 @@
 # Feature showcase for the proposed oncolab configuration format.
 # The local files referenced here are example fixtures, not bundled inputs.
+# Setup renders to the VM only. To publish to Drive, use the main command:
+# oncolab --config examples/showcase.toml -- bash -ec '
+#   mkdir -p "$COLAB_DRIVE/oncolab-example"
+#   cp -- .oncolab-example/public/index.html "$COLAB_DRIVE/oncolab-example/"
+# '
 #
 # Setup tasks run concurrently unless ordered by needs.
 # Declaration order has no effect on execution.
@@ -68,13 +73,11 @@ mkdir -- .oncolab-example/public
 [setup.render]
 description = "Rendering the document…"
 # Dependencies gate the entire task, including copy.
-needs = ["work", "runtime"]
+needs = ["runtime"]
 copy = "source.md:.oncolab-example/source.md"
 run = '''
 python3 .oncolab-example/prepare.py
 test -s .oncolab-example/public/index.html
-mkdir -p "$COLAB_DRIVE/oncolab-example"
-cp -- .oncolab-example/public/index.html "$COLAB_DRIVE/oncolab-example/index.html"
 '''
 
 [setup.preview]
@@ -92,12 +95,6 @@ ready = [
     "curl", "-fsS", "-o", "/dev/null",
     "http://127.0.0.1:8765/index.html",
 ]
-# Teardown runs for every task that began execution, including partially
-# completed tasks, before releasing any direct or transitive dependencies.
-# If teardown fails, its dependencies and the VM remain running.
-teardown = '''
-artifact="$COLAB_DRIVE/oncolab-example/index.html"
-if [ -s "$artifact" ]; then
-    printf 'Rendered HTML is available at %s\n' "$artifact" >&2
-fi
-'''
+# On orderly exit, teardown runs before stopping the process and releasing
+# dependencies. Ctrl+C during setup does not guarantee teardown.
+teardown = "echo 'Stopping the preview server.' >&2"
