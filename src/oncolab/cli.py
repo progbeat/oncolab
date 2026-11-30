@@ -888,6 +888,9 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         owner_log = Path(tmp) / "owner-ssh.log"
         cancel_attempted = False
 
+        def cleanup_timeout():
+            return CANCEL_CLEANUP_SECONDS + (volumes.teardown_budget if volumes else 0)
+
         def cancel_owner():
             nonlocal cancel_attempted
             if cancel_attempted:
@@ -904,7 +907,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 return None
             # A payload channel can disappear independently. Wait for the
             # owner while the shared transport and remaining forwards live.
-            timeout = CANCEL_CLEANUP_SECONDS + (volumes.teardown_budget if volumes else 0)
+            timeout = cleanup_timeout()
             deadline = monotonic() + timeout
             with suppress(sp.TimeoutExpired):
                 owner.wait(timeout=timeout)
@@ -1032,9 +1035,20 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 try:
                     # A rejected payload can't join the gate. Let the owner
                     # time out and clean up before closing its transport.
-                    owner_status = owner.wait(timeout=25 if refused else 2)
+                    # A vanished command channel can leave the owner flushing
+                    # volumes over the still-working shared transport.
+                    grace = cleanup_timeout() if volumes and volumes.has_unflushed_writes else (25 if refused else 2)
+                    owner_status = owner.wait(timeout=grace)
                 except sp.TimeoutExpired:
                     owner_status = None
+                    if volumes:
+                        # Setup could have armed a conditional mount during a
+                        # short wait. Freeze admission before the final check.
+                        volumes.close_mount_admission()
+                        remaining = cleanup_timeout() - grace
+                        if remaining > 0 and volumes.has_unflushed_writes:
+                            with suppress(sp.TimeoutExpired):
+                                owner_status = owner.wait(timeout=remaining)
                 if owner_status != status:
                     checked_130 = False
                     write_diagnostic(outcome("SSH setup outcome unconfirmed",

@@ -911,13 +911,18 @@ target = "/mnt/work"
                 self.assertIn("original-vm", diagnose.call_args.args[0])
 
     @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})
-    def test_cancellation_waits_for_setup_owner_before_closing_transport(self):
-        for payload_started, writable in ((False, 0), (True, 0), (True, 2)):
+    def test_waits_for_setup_owner_before_closing_transport(self):
+        for payload_started, writable, interrupted, late_mount in (
+            (False, 0, True, False), (True, 0, True, False), (True, 2, True, False),
+            (True, 2, False, False), (True, 2, False, True),
+        ):
             config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
             owner, client = Mock(poll=Mock(return_value=None)), Mock(poll=Mock(return_value=255))
             volumes = cli.LocalVolumes({}, False) if writable else None
             if volumes:
-                volumes.exports = {str(i): SimpleNamespace(volume={"read_only": False}) for i in range(writable)}
+                volumes.exports = {str(i): SimpleNamespace(volume={"read_only": False}, flushed=late_mount)
+                                   for i in range(writable)}
+                volumes.tokens = volumes.exports
             order = []
             clock = 100
             finish = clock + writable * 80
@@ -932,15 +937,24 @@ target = "/mnt/work"
                     return 143
                 if finish > clock + timeout:
                     clock += timeout
+                    if late_mount:
+                        for export in volumes.exports.values():
+                            export.flushed = False
                     raise subprocess.TimeoutExpired("owner", timeout)
                 clock = max(clock, finish)
+                if volumes:
+                    for export in volumes.exports.values():
+                        export.flushed = True
                 order.append("flushed")
                 return 143
 
             owner.wait.side_effect = wait_owner
-            client.wait.side_effect = [KeyboardInterrupt, 255]
-            with (self.subTest(payload_started=payload_started, writable=writable),
+            client.wait.side_effect = [KeyboardInterrupt, 255] if interrupted else [255]
+            with (self.subTest(payload_started=payload_started, writable=writable, interrupted=interrupted,
+                               late_mount=late_mount),
                   patch.object(cli.LocalVolumes, "setup", return_value={}),
+                  patch.object(cli.LocalVolumes, "keep_transport", return_value=False),
+                  patch.object(cli, "write_diagnostic"),
                   patch.object(cli, "monotonic", side_effect=lambda: clock),
                   patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
                   patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
@@ -948,10 +962,17 @@ target = "/mnt/work"
                                side_effect=None if payload_started else KeyboardInterrupt),
                   patch.object(cli.sp, "Popen", side_effect=[owner, client]),
                   patch.object(cli.sp, "run", side_effect=ssh)):
-                with self.assertRaises(KeyboardInterrupt):
-                    cli.run_session("vm", config, None, None, ["true"], False, False, False, cli.Dispatch(volumes),
-                                    volumes=volumes)
-            self.assertEqual(order[:3], ["cancel", "flushed", "close"])
+                def run():
+                    return cli.run_session("vm", config, None, None, ["true"], False, False, False,
+                                           cli.Dispatch(volumes), volumes=volumes)
+
+                if interrupted:
+                    with self.assertRaises(KeyboardInterrupt):
+                        run()
+                else:
+                    self.assertEqual(run(), 255)
+            expected = ["cancel", "flushed", "close"] if interrupted else ["flushed", "close"]
+            self.assertEqual(order[:len(expected)], expected)
 
     @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})
     def test_sigterm_closing_ssh_preserves_checked_status(self):
