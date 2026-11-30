@@ -294,6 +294,15 @@ def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=Fal
 
 def call_with_upload(argv, transfer, *, cancel=None):
     process = sp.Popen(argv, start_new_session=True) if cancel and "-T" in argv else sp.Popen(argv)
+    stopping = False
+
+    def close_payload():
+        nonlocal stopping
+        if not stopping and process.poll() is None:
+            stopping = True
+            process.terminate()
+            process.wait()
+
     try:
         if transfer is None:
             return process.wait()
@@ -306,14 +315,12 @@ def call_with_upload(argv, transfer, *, cancel=None):
         # Otherwise the remote runner could wait for a marker that cannot arrive.
         return 255 if not notified and process.poll() is None else process.wait()
     except KeyboardInterrupt:
-        if cancel is not None and (remaining := cancel()) is not None:
+        if cancel is not None and (remaining := cancel(close_payload)) is not None:
             with suppress(sp.TimeoutExpired):
                 process.wait(timeout=remaining)
         raise
     finally:
-        if process.poll() is None:
-            process.terminate()
-            process.wait()
+        close_payload()
 
 
 def show_remote_handoff(color):
@@ -892,7 +899,14 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         def cleanup_timeout():
             return CANCEL_CLEANUP_SECONDS + (volumes.teardown_budget if volumes else 0)
 
-        def cancel_owner():
+        def wait_for_cancelled_owner():
+            timeout = cleanup_timeout()
+            deadline = monotonic() + timeout
+            with suppress(sp.TimeoutExpired):
+                owner.wait(timeout=timeout)
+            return max(0, deadline - monotonic())
+
+        def cancel_owner(close_payload=None):
             nonlocal cancel_attempted
             if cancel_attempted:
                 return None
@@ -905,16 +919,20 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                                target, command], stdin=sp.DEVNULL, stdout=sp.DEVNULL,
                               stderr=sp.DEVNULL, timeout=4)
             except (OSError, sp.TimeoutExpired):
-                return None
-            if sent.returncode:
+                sent = None
+            if sent is None or sent.returncode:
+                if volumes:
+                    # Let a lost payload channel trigger teardown. Enter
+                    # the grace wait only if closing it was not interrupted.
+                    if close_payload is not None:
+                        close_payload()
+                    volumes.close_mount_admission()
+                    if volumes.has_unflushed_writes:
+                        wait_for_cancelled_owner()
                 return None
             # A payload channel can disappear independently. Wait for the
             # owner while the shared transport and remaining forwards live.
-            timeout = cleanup_timeout()
-            deadline = monotonic() + timeout
-            with suppress(sp.TimeoutExpired):
-                owner.wait(timeout=timeout)
-            return max(0, deadline - monotonic())
+            return wait_for_cancelled_owner()
 
         async def start_owner():
             nonlocal owner

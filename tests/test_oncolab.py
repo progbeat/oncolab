@@ -948,9 +948,12 @@ target = "/mnt/work"
 
     @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})
     def test_waits_for_setup_owner_before_closing_transport(self):
-        for stage, writable, interrupted in (
-            ("setup", 0, True), ("refused", 0, True), ("command", 0, True),
-            ("command", 2, True), ("command", 2, False),
+        for stage, writable, interrupted, cancel_status, late_mount in (
+            ("setup", 0, True, 0, False), ("refused", 0, True, 0, False),
+            ("command", 0, True, 0, False), ("command", 2, True, 0, False),
+            ("command", 2, False, 0, False), ("command", 2, True, 255, False),
+            ("command", 2, True, 255, True), ("command", 2, True, "interrupt", False),
+            ("command", 2, True, "interrupt closing payload", False),
         ):
             config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
             owner, client = Mock(poll=Mock(return_value=None)), Mock(poll=Mock(return_value=255))
@@ -960,17 +963,40 @@ target = "/mnt/work"
                                    for i in range(writable)}
                 volumes.tokens = volumes.exports
             order = []
+            waits = []
             clock = 100
             finish = clock + writable * 80
 
+            if cancel_status:
+                client.poll.side_effect = lambda: 255 if client.terminate.called else None
+                client.terminate.side_effect = lambda: order.append("payload closed")
+            if late_mount:
+                for export in volumes.exports.values():
+                    export.flushed = True
+
+                # An in-flight mount can take the admission lock just
+                # before the launcher does, but not after closure.
+                def close_admission():
+                    if volumes.close_mount_admission.call_count == 1:
+                        for export in volumes.exports.values():
+                            export.flushed = False
+
+                volumes.close_mount_admission = Mock(side_effect=close_admission)
+
             def ssh(argv, **kwargs):
-                order.append("close" if "-O" in argv else "cancel")
-                return subprocess.CompletedProcess([], 0)
+                if "-O" in argv:
+                    order.append("close")
+                    return subprocess.CompletedProcess([], 0)
+                order.append("cancel")
+                if cancel_status == "interrupt":
+                    raise KeyboardInterrupt
+                return subprocess.CompletedProcess([], 255 if cancel_status == "interrupt closing payload" else cancel_status)
 
             def wait_owner(timeout=None):
                 nonlocal clock
                 if timeout is None:
                     return 143
+                waits.append(timeout)
                 if finish > clock + timeout:
                     clock += timeout
                     raise subprocess.TimeoutExpired("owner", timeout)
@@ -983,8 +1009,11 @@ target = "/mnt/work"
 
             owner.wait.side_effect = wait_owner
             client.wait.side_effect = [KeyboardInterrupt, 255] if interrupted and stage == "command" else [255]
+            if cancel_status == "interrupt closing payload":
+                client.wait.side_effect = [KeyboardInterrupt, KeyboardInterrupt]
             refusal = b"mux_client_request_session: session request failed: Session open refused by peer"
-            with (self.subTest(stage=stage, writable=writable, interrupted=interrupted),
+            with (self.subTest(stage=stage, writable=writable, interrupted=interrupted,
+                               cancel_status=cancel_status, late_mount=late_mount),
                   patch.object(cli, "log_tail", return_value=refusal if stage == "refused" else b""),
                   patch.object(cli, "sleep", side_effect=KeyboardInterrupt),
                   patch.object(cli.LocalVolumes, "setup", return_value={}),
@@ -1008,6 +1037,11 @@ target = "/mnt/work"
                     self.assertEqual(run(), 255)
             expected = (["close"] if stage != "command" else ["cancel", "flushed", "close"]
                         if interrupted else ["flushed", "close"])
+            if cancel_status:
+                expected.insert(1, "payload closed")
+            if isinstance(cancel_status, str):
+                expected.remove("flushed")
+                self.assertEqual(waits, [5])
             self.assertEqual(order[:len(expected)], expected)
 
     @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})

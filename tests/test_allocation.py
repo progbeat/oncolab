@@ -175,6 +175,30 @@ class Protocol(unittest.TestCase):
                           for c in session.request.call_args_list],
                          [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm"), ("GET", "/assignments")])
 
+    @patch.dict(sys.modules, TRANSPORT_MODULES)
+    def test_release_verification_retries_within_deadline(self):
+        for status, delay in ((503, 2), (429, 1), (429, 9)):
+            with self.subTest(status=status, retry_after=delay):
+                session = Mock()
+                session.request.side_effect = [
+                    SimpleNamespace(status_code=status, headers={"Retry-After": str(delay)}),
+                    SimpleNamespace(status_code=200, text='{"assignments":[]}'),
+                ]
+                backend = worker.Allocation(session, "NONE", "DEFAULT", False)
+                clock = 100
+
+                def advance(seconds):
+                    nonlocal clock
+                    clock += seconds
+
+                can_retry = delay < 6
+                with (patch.object(worker, "monotonic", side_effect=lambda: clock),
+                      patch.object(worker, "sleep", side_effect=advance)):
+                    self.assertEqual(backend.wait_for_release("own-vm", 6), can_retry)
+                self.assertEqual(clock, 100 + delay if can_retry else 100)
+                self.assertEqual([c.args for c in session.request.call_args_list],
+                                 [("GET", worker.API + "/assignments")] * (2 if can_retry else 1))
+
     def test_uncertain_post_polls_same_id_without_replaying_the_post(self):
         backend = worker.Allocation(None, "A100", "GPU", True)
         with (patch.object(backend, "request", side_effect=[

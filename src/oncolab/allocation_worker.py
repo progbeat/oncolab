@@ -173,7 +173,8 @@ class Allocation:
                 reason += "; wait before trying again"
             # Respect a long server holdoff without making a normal command
             # wait for hours, and never start another request before it ends.
-            raise Failure(f"HTTP {code}: {reason}", retry=code in retry_details,
+            retry = code in retry_details or (code == 429 and method == "GET" and path == "/assignments")
+            raise Failure(f"HTTP {code}: {reason}", retry=retry,
                           delay=delay, retry_after_hint=show_holdoff and bool(delay),
                           uncertain=method == "POST" and code >= 500, detail=retry_details.get(code))
         raw = response.text.removeprefix(")]}'\n")
@@ -246,16 +247,25 @@ class Allocation:
     def wait_for_release(self, endpoint, seconds):
         deadline = monotonic() + seconds
         while (remaining := deadline - monotonic()) > 0:
-            data = self.request("GET", "/assignments", timeout=min(2, remaining))
-            assignments = data.get("assignments")
-            if not isinstance(assignments, list) or any(
-                not isinstance(item, dict) or not isinstance(item.get("endpoint"), str)
-                or not item["endpoint"] for item in assignments
-            ):
-                raise Failure("Google Colab returned an invalid assignment list")
-            if all(item["endpoint"] != endpoint for item in assignments):
-                return True
-            sleep(max(0, min(.5, deadline - monotonic())))
+            delay = .5
+            try:
+                data = self.request("GET", "/assignments", timeout=min(2, remaining))
+            except Failure as exc:
+                if not exc.retry:
+                    raise
+                delay = max(delay, exc.delay)
+            else:
+                assignments = data.get("assignments")
+                if not isinstance(assignments, list) or any(
+                    not isinstance(item, dict) or not isinstance(item.get("endpoint"), str)
+                    or not item["endpoint"] for item in assignments
+                ):
+                    raise Failure("Google Colab returned an invalid assignment list")
+                if all(item["endpoint"] != endpoint for item in assignments):
+                    return True
+            if delay >= deadline - monotonic():
+                break
+            sleep(delay)
         return False
 
     def cleanup(self):
