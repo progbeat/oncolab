@@ -80,9 +80,15 @@ if "-M" in argv:
 if os.environ.get("TEST_SSH_DELAYED_OWNER"):
     root = Path(os.environ["XDG_CONFIG_HOME"])
     if "-T" in argv:
+        size = int(shlex.split(argv[-1])[-1].removeprefix("stdin:"))
+        assert len(sys.stdin.buffer.read(size)) == size
         time.sleep(.45)
         sys.stdout.write("oncolab-setup-listening\n")
         sys.stdout.flush()
+        assert sys.stdin.buffer.readline() == b"oncolab-setup-arm\n"
+        sys.stdout.write("oncolab-setup-armed\n")
+        sys.stdout.flush()
+        assert sys.stdin.buffer.readline()
         while not (root / "payload-entered").exists():
             time.sleep(.02)
         raise SystemExit(0)

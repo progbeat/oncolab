@@ -1025,12 +1025,12 @@ target = "/mnt/work"
             with self.subTest(ready_owner=ready_owner):
                 read_fd, write_fd = os.pipe()
                 dispatch = cli.Dispatch()
-                dispatch.owner_stop = ready_owner
+                dispatch.owner_arming = dispatch.owner_stop = ready_owner
                 dispatch.local_stop_requested = True
                 ready = Event()
                 ready.set()
                 with os.fdopen(read_fd, "rb") as incoming:
-                    cli.feed_staging(os.fdopen(write_fd, "wb"), b"plan", b"handoff", ready, dispatch)
+                    cli.feed_staging(os.fdopen(write_fd, "wb"), b"plan", b"handoff", ready, ready, dispatch)
                     self.assertEqual(incoming.read(), b"plan")
 
     def test_local_interrupt_stops_vm_if_only_setup_was_dispatched(self):
@@ -1170,7 +1170,7 @@ target = "/mnt/work"
     @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})
     def test_waits_for_setup_owner_before_closing_transport(self):
         for stage, writable, interrupted, cancel_status, late_mount in (
-            ("setup", 0, True, 0, False), ("setup-term", 0, True, 0, False), ("startup-wait", 0, True, 255, False), ("owner-refused", 0, True, 0, False), ("refused", 0, True, 0, False),
+            ("setup", 0, True, 0, False), ("setup-term", 0, True, 0, False), ("startup-wait", 0, True, 255, False), ("arm-ack-lost", 1, False, 0, False), ("owner-refused", 0, True, 0, False), ("refused", 0, True, 0, False),
             ("refused-recovery", 1, True, 0, False), ("full-mux-hup", 0, True, 255, False), ("refused-copy", 0, True, 255, False), ("refused-copy-error", 0, True, 255, False), ("refused-in-wait", 0, True, 255, False),
             ("checked-interrupt", 0, True, 0, False), ("checked-interrupt-aux-fails", 0, True, 255, False), ("command", 0, True, 0, False), ("command", 2, True, 0, False),
             ("setup-proof-interrupt", 2, True, 0, False), ("setup-proof-255", 2, False, 0, False), ("command", 2, False, 0, False), ("command", 2, True, 255, False),
@@ -1270,6 +1270,8 @@ target = "/mnt/work"
                 if timeout is None:
                     return 143
                 waits.append(timeout)
+                if stage == "arm-ack-lost":
+                    return 255
                 if stage == "startup-wait" and len(waits) == 1:
                     raise KeyboardInterrupt
                 if stage == "late-abandon" and len(waits) == 1:
@@ -1302,6 +1304,13 @@ target = "/mnt/work"
                     ("refused-in-wait", "payload-ssh.log"), ("owner-refused", "owner-ssh.log"),
                     ("refused-recovery", "payload-ssh.log"), ("full-mux-hup", "cancel-ssh.log"),
                 } else b""
+            def setup_marker(process, marker=cli.ssh_pipeline.SETUP_LISTENING):
+                if stage in {"setup", "setup-term", "owner-refused"}:
+                    raise KeyboardInterrupt
+                if stage == "arm-ack-lost":
+                    return marker == cli.ssh_pipeline.SETUP_LISTENING
+                return stage != "startup-wait"
+
             with (self.subTest(stage=stage, writable=writable, interrupted=interrupted,
                                cancel_status=cancel_status, late_mount=late_mount),
                   ExitStack() as stack):
@@ -1321,8 +1330,7 @@ target = "/mnt/work"
                     patch.object(cli, "vm_record", return_value=("fixture-vm", None)),
                     patch.object(cli, "colab_python", return_value=[sys.executable]),
                     patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
-                    patch.object(cli, "wait_setup_listener", return_value=stage != "startup-wait",
-                                 side_effect=KeyboardInterrupt if stage in {"setup", "setup-term", "owner-refused"} else None),
+                    patch.object(cli, "wait_setup_marker", side_effect=setup_marker),
                     patch.object(cli.secrets, "token_hex", side_effect=lambda n: "f" * (2 * n)),
                     patch.object(cli, "release", side_effect=release),
                     patch.object(cli, "upload", side_effect=upload),
@@ -1333,6 +1341,10 @@ target = "/mnt/work"
                 ):
                     stack.enter_context(stub)
 
+                def mark_timing(ok):
+                    self.assertFalse(ok)
+                    order.append("timing failed")
+
                 def run():
                     entries = [(Path("/fixture"), "/content/fixture")]
                     groups = {}
@@ -1342,6 +1354,7 @@ target = "/mnt/work"
                     return cli.run_session("vm", config, None, None, ["true"], False, False, False,
                                            dispatch, copies=entries if refused_copy and not groups else (),
                                            task_copies=groups, volumes=volumes,
+                                           ssh_finished=mark_timing if stage in {"arm-ack-lost", "setup"} else None,
                                            store=Path("/private-session") if stage == "full-mux-hup" else None)
 
                 with volumes if volumes else nullcontext():
@@ -1362,7 +1375,12 @@ target = "/mnt/work"
                     diagnostic.assert_not_called()
                     transport_diagnostic.assert_not_called()
                     continue
-                if stage in {"setup", "setup-term", "startup-wait", "owner-refused"}:
+                if stage in {"setup", "arm-ack-lost"}:
+                    self.assertEqual(order[:3], ["timing failed", "release", "close"])
+                    if volumes:
+                        self.assertFalse(volumes.unconfirmed)
+                    continue
+                if stage in {"setup-term", "startup-wait", "owner-refused"}:
                     self.assertEqual(order[:2], ["release", "close"])
                     continue
                 if stage == "refused-recovery":
@@ -1414,7 +1432,7 @@ target = "/mnt/work"
                   patch.object(cli, "ThreadPoolExecutor") as pool,
                   patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
                   patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
-                  patch.object(cli, "wait_setup_listener", return_value=True),
+                  patch.object(cli, "wait_setup_marker", return_value=True),
                   patch.object(cli, "call_command_ssh", return_value=(130, b"", False)),
                   patch.object(cli, "confirm_release", return_value=True),
                   patch.object(cli.sp, "Popen", return_value=Mock(wait=Mock(return_value=130))),

@@ -15,6 +15,7 @@ SSH = r'''
 import os
 import shlex
 import sys
+from pathlib import Path
 
 args = sys.argv[1:]
 if "-O" in args:
@@ -39,6 +40,14 @@ if command[:4] == ["uv", "run", "--no-project", "python3"]:
         print("Argument list too long", file=sys.stderr)
         raise SystemExit(126)
     owner = command[-1].startswith("stdin:") or '"pipeline_role": "setup"' in command[-1]
+    if os.environ.get("TEST_OWNER_CHANNEL_LOST") and owner:
+        attempts = Path(os.environ["FAKE_RAM"]) / "owner-attempts"
+        count = int(attempts.read_text()) + 1 if attempts.exists() else 1
+        attempts.write_text(str(count))
+        if count <= int(os.environ["TEST_OWNER_CHANNEL_LOST"]):
+            with open(args[args.index("-E") + 1], "w") as log:
+                print("mux_client_request_session: read from master failed", file=log)
+            raise SystemExit(255)
     if os.environ.get("TEST_OWNER_UV_MISSING") and owner:
         print("bash: line 1: uv: command not found", file=sys.stderr)
         raise SystemExit(127)
@@ -48,7 +57,7 @@ if command[-1].startswith("stdin:"):
     # Keep stdin streaming so the launcher can wait for the listening marker.
     command[2] = command[2].replace("plan = json.loads(raw_plan)",
         f'plan = json.loads(raw_plan.replace(b"/dev/shm/oncolab-", {os.fsencode(ram)!r}))')
-if "command_gate_main(progress)" in command[2]:
+if command[1].endswith("/command.py"):
     os.environ["TEST_COMMAND_VALUE"] = "ssh-only"
 os.execv(sys.executable, [sys.executable, *command[1:]])
 '''
@@ -67,7 +76,16 @@ class Showcase(unittest.TestCase):
     def test_long_inline_setup_is_not_an_ssh_argument(self):
         self.run_case(streamed=False, long_inline=True)
 
-    def run_case(self, *, streamed, missing_uv=False, long_inline=False):
+    def test_long_inline_command_does_not_embed_the_gate_in_the_ssh_argument(self):
+        self.run_case(streamed=False, long_command=True)
+
+    def test_owner_channel_lost_before_ready_retries_then_releases_the_vm(self):
+        for failed_attempts in (1, 4):
+            with self.subTest(failed_attempts=failed_attempts):
+                self.run_case(streamed=False, owner_channel_lost=failed_attempts)
+
+    def run_case(self, *, streamed, missing_uv=False, long_inline=False, long_command=False,
+                 owner_channel_lost=0):
         executable = shutil.which("oncolab")
         self.assertIsNotNone(executable)
         with tempfile.TemporaryDirectory(prefix="oc-e2e-", dir="/tmp") as directory:
@@ -116,13 +134,31 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
             env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FAKE_RAM": str(fake_ram),
                    "XDG_CONFIG_HOME": str(root), "NO_COLOR": "1"}
             env.pop("ONCOLAB_PARALLEL_SETUP", None)
-            if long_inline:
+            if long_inline or long_command:
                 env["TEST_LIMIT_REMOTE_ARG"] = "1"
             if missing_uv:
                 env.update(TEST_OWNER_UV_MISSING="1", TEST_RELEASE_MARKER=str(root / "released"))
-            result = subprocess.run([executable, "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",
-                                     "sh", "-ec", 'test "$VALUE" = override; test "$SHARED" = profile; test -z "$(find "$FAKE_RAM" -name "*env.json")"; cat'],
+            if owner_channel_lost:
+                env.update(TEST_OWNER_CHANNEL_LOST=str(owner_channel_lost),
+                           COLAB_CLI_RETRY_BACKOFF="0", TEST_RELEASE_MARKER=str(root / "released"))
+            command = 'test "$VALUE" = override; test "$SHARED" = profile; test -z "$(find "$FAKE_RAM" -name "*env.json")"; cat'
+            if long_command:
+                command += "\n# " + "x" * 90_000
+            result = subprocess.run([executable, "--config", str(profile), "--profile", "web", "-e", "VALUE=override",
+                                     *(["--timings", "--attempts", "4"] if owner_channel_lost else ()), "--",
+                                     "sh", "-ec", command],
                                     env=env, input="main stdin\n", text=True, capture_output=True, timeout=20)
+            if owner_channel_lost:
+                failed = owner_channel_lost == 4
+                self.assertEqual(int((fake_ram / "owner-attempts").read_text()), 4 if failed else 2)
+                rows = [row for row in result.stderr.splitlines() if "Connecting via SSH…" in row]
+                self.assertEqual(len(rows), 1, result.stderr)
+                self.assertRegex(rows[0], rf"^{'✗' if failed else '✓'} Connecting via SSH… +[0-9.]+s$")
+                if failed:
+                    self.assertEqual(result.returncode, 255, result.stderr)
+                    self.assertIn("[SSH connection failed] The SSH session could not be opened.", result.stderr)
+                    self.assertTrue((root / "released").exists(), result.stderr)
+                    return
             if missing_uv:
                 self.assertEqual(result.returncode, 127, result.stderr)
                 self.assertIn("[Setup could not start] uv is not available on the Colab VM.", result.stderr)

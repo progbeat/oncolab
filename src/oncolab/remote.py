@@ -19,7 +19,7 @@ if __package__:
     from .diagnostics import outcome, safe_subprocess_details
     from .env import expand_profile_env
     from .progress import progress
-    from .ssh_pipeline import (COMMAND_GATE_READY, SETUP_LISTENING, CommandStateUnknown, SetupGate,
+    from .ssh_pipeline import (ARM_SETUP, COMMAND_GATE_READY, SETUP_ARMED, SETUP_LISTENING, CommandStateUnknown, SetupGate,
                                stdin_packets, staging_directories, cancelled_setup_frame)
 
 
@@ -905,6 +905,10 @@ async def pipeline_setup(run, lifecycle, plan, drive, gate):
     descriptor = None
     try:
         try:
+            if await lifecycle.wait_for_setup(asyncio.create_task(stream.readline())) != ARM_SETUP:
+                return 1, {}, {}, {}
+            lifecycle.release_claimed = True
+            os.write(sys.stdout.fileno(), SETUP_ARMED)
             data = await lifecycle.wait_for_setup(asyncio.create_task(stream.readline()))
         except asyncio.CancelledError:
             if not lifecycle.interrupted:
@@ -1043,6 +1047,9 @@ def main():
         if owner:
             staging_directories(plan["pipeline_dirs"])
             control_dir.mkdir(mode=0o700)
+            if gate_source := plan.get("pipeline_gate_source"):
+                with (control_dir / "command.py").open("x", encoding="utf-8") as file:
+                    file.write(gate_source)
             gate = SetupGate(plan["pipeline_control"])
             if sys.platform == "linux":
                 pid = os.getpid()
@@ -1091,9 +1098,8 @@ def main():
             lifecycle.setup_output = []
         if owner:
             # The command side must never connect to a setup gate whose
-            # synchronous preflight already failed. Once publishing
-            # readiness, own release even if staging never arrives.
-            lifecycle.release_claimed = True
+            # synchronous preflight already failed. Release ownership
+            # transfers when the launcher arms this owner.
             sys.stdout.buffer.write(SETUP_LISTENING)
             sys.stdout.buffer.flush()
             status, runtime_env, command_env, profile_command_env = progress(lambda run: pipeline_setup(run, lifecycle, plan, drive, gate),

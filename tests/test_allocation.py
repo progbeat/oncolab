@@ -339,6 +339,14 @@ class Protocol(unittest.TestCase):
                 self.assertEqual([c.args for c in session.request.call_args_list],
                                  [("GET", worker.API + "/assignments")] * (2 if can_retry else 1))
 
+    def test_invalid_assignment_endpoint_does_not_confirm_release(self):
+        for endpoint in ("own-vm\n", " "):
+            with self.subTest(endpoint=endpoint):
+                backend = worker.Allocation(None, "NONE", "DEFAULT", False)
+                with patch.object(backend, "request", return_value={"assignments": [{"endpoint": endpoint}]}):
+                    with self.assertRaisesRegex(worker.Failure, "invalid assignment list"):
+                        backend.wait_for_release("own-vm", 1)
+
     def test_release_probe_distinguishes_assigned_from_unverified(self):
         for response, expected in (
             ({"assignments": [{"endpoint": "own-vm"}]}, False),

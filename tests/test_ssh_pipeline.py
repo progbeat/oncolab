@@ -20,7 +20,7 @@ from oncolab import ssh_pipeline
 from oncolab.cli import call_command_ssh, embedded_gate
 from oncolab.duration import format_duration
 from oncolab.progress import SetupTimeline, completed_steps, display_label, progress, setup_summary_socket
-from oncolab.ssh_pipeline import COMMAND_GATE_READY, SETUP_LISTENING, cancelled_setup_frame, packet
+from oncolab.ssh_pipeline import ARM_SETUP, COMMAND_GATE_READY, SETUP_ARMED, SETUP_LISTENING, cancelled_setup_frame, packet
 
 
 DRIVE_FIXTURE = '''
@@ -587,13 +587,16 @@ except KeyboardInterrupt:
     def test_workdir_error_does_not_publish_the_setup_gate(self):
         self.run_pipeline(preflight_fails=True)
 
-    def test_owner_releases_if_transport_drops_after_listener_before_staging(self):
-        self.run_pipeline(reject_staging=True)
+    def test_release_ownership_transfers_before_setup_is_staged(self):
+        for armed in (False, True):
+            with self.subTest(armed=armed):
+                self.run_pipeline(reject_staging=True, arm_owner=armed)
 
     def run_pipeline(self, *, disconnect=False, setup_fails=False, cancel_owner=False, cancel_client=False,
                      release_fails=False, native_env=False, slow_stderr=False, payload_status=255,
                      preflight_fails=False, timings=False, pruned_mount=False, hold_accept=False, relay_terminal=False,
-                     cancel_mount=False, cancel_diagnostics=False, disconnect_during_mount=False, reject_staging=False):
+                     cancel_mount=False, cancel_diagnostics=False, disconnect_during_mount=False, reject_staging=False,
+                     arm_owner=True):
         with tempfile.TemporaryDirectory(prefix="ocp-", dir="/tmp") as directory:
             root = Path(directory)
             if release_fails:
@@ -653,9 +656,14 @@ except KeyboardInterrupt:
                     return
                 self.assertTrue(select.select([owner.stdout], [], [], 10)[0])
                 self.assertEqual(owner.stdout.readline(), SETUP_LISTENING)
+                if arm_owner:
+                    owner.stdin.write(ARM_SETUP)
+                    owner.stdin.flush()
+                    self.assertTrue(select.select([owner.stdout], [], [], 5)[0])
+                    self.assertEqual(owner.stdout.readline(), SETUP_ARMED)
                 if reject_staging:
-                    out, err = owner.communicate(b"", timeout=5)
-                    self.assertTrue((root / "unassigned").exists())
+                    owner.communicate(b"", timeout=5)
+                    self.assertEqual((root / "unassigned").exists(), arm_owner)
                     self.assertFalse((root / "independent").exists())
                     return
                 spawn = (
@@ -775,10 +783,12 @@ time.sleep(10)
                 owner.stdin.flush()
                 if cancel_mount:
                     wait_file(root / "mount-pending")
+                    # This case asserts the connected gate's status. Wait
+                    # for it independently of the owner's mount readiness.
+                    wait_file(root / "control-attached")
                     if disconnect_during_mount:
                         # Model a refused signal exec, followed by payload
                         # closure and another native signal on the freed slot.
-                        wait_file(root / "control-attached")
                         client.kill()
                         wait_file(root / "mount-cancelling")
                         self.assertFalse((root / "unassigned").exists())

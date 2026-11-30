@@ -109,6 +109,21 @@ completed_steps([(0, "Setting up…", 0, 2), (2, "Mounting Drive…", 1, 2)],
                     os.close(writer)
                     os.close(reader)
 
+    def test_retained_failure_mark_is_red_on_a_color_terminal(self):
+        code = ("from oncolab.progress import completed_steps; "
+                "completed_steps([(0, 'Connecting via SSH…', 0, 1)], "
+                "['Connecting via SSH…'], True, failed=True)")
+        reader, writer = pty.openpty()
+        try:
+            result = subprocess.run([sys.executable, "-c", code], stderr=writer,
+                                    env=dict(os.environ, TERM="xterm"), timeout=5)
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue(select.select([reader], [], [], 1)[0])
+            self.assertIn("\x1b[31m✗\x1b[0m".encode(), os.read(reader, 8192))
+        finally:
+            os.close(writer)
+            os.close(reader)
+
     def test_missing_standard_error_is_ignored(self):
         from oncolab.progress import completed_steps
 

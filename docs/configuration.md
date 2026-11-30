@@ -30,8 +30,10 @@ one-second delay. A server-provided `Retry-After` is never shortened.
 Once the VM has been allocated, retryable SSH failures receive a fresh
 attempt budget on that VM. Key and host verification failures are not retried.
 
-Use `--timings` to retain completed phases on stderr. The setup summary
-keeps only the jobs on the dependency chain that determined when setup ended.
+Use `--timings` to retain finished phases on stderr. The SSH row includes
+any connection retries and shows a check mark on success or a cross on
+failure. The setup summary keeps only the jobs on the dependency chain that
+determined when setup ended.
 Command output is unchanged. Setup commands show captured output on failure,
 service and readiness output stays quiet, and teardown output goes to stderr.
 

@@ -99,7 +99,7 @@ class SetupTimeline:
         return rows
 
 
-def completed_steps(rows, labels, color):
+def completed_steps(rows, labels, color, *, failed=False):
     """Write the retained transcript apart from both live UI and stdout."""
     import os
     import termios
@@ -151,7 +151,9 @@ def completed_steps(rows, labels, color):
                         prefix += char
                     label = prefix + "…"
                 padding = min(padding, available - get_cwidth(label))
-            mark = "\x1b[32m✓\x1b[0m" if color else "✓"
+            mark = "✗" if failed else "✓"
+            if color:
+                mark = f"\x1b[{31 if failed else 32}m{mark}\x1b[0m"
             timer = f"{duration:>6}"
             if color:
                 label = f"\x1b[2m{label}\x1b[0m"

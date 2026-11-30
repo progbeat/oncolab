@@ -735,12 +735,17 @@ def log_tail(path):
         return b""
 
 
-def feed_staging(stream, plan, data, ready, dispatch):
+def feed_staging(stream, plan, data, arm_ready, staging_ready, dispatch):
     with stream:
         try:
             stream.write(plan)
             stream.flush()
-            ready.wait()
+            arm_ready.wait()
+            if not dispatch.owner_arming or dispatch.local_stop_requested:
+                return
+            stream.write(ssh_pipeline.ARM_SETUP)
+            stream.flush()
+            staging_ready.wait()
             if dispatch.owner_stop and not dispatch.local_stop_requested:
                 stream.write(data)
         except BrokenPipeError:
@@ -801,7 +806,7 @@ def owner_reports_cancelled_setup(process, nonce, messages=None):
     return ssh_pipeline.cancelled_setup_frame(nonce) in messages.splitlines()
 
 
-async def wait_setup_listener(process):
+async def wait_setup_marker(process, marker=ssh_pipeline.SETUP_LISTENING):
     loop = asyncio.get_running_loop()
     fd = process.stdout.fileno()
     pending = loop.create_future()
@@ -817,12 +822,12 @@ async def wait_setup_listener(process):
                 pending.set_result(False)
             else:
                 partial += data
-                if ssh_pipeline.SETUP_LISTENING in partial.splitlines(keepends=True):
+                if marker in partial.splitlines(keepends=True):
                     pending.set_result(True)
                 elif len(partial) > 65536:
                     pending.set_result(False)
-        except OSError as exc:
-            pending.set_exception(exc)
+        except OSError:
+            pending.set_result(False)
 
     loop.add_reader(fd, read)
     try:
@@ -881,6 +886,7 @@ class Dispatch:
         self.phase = Phase.LOCAL
         self.volumes = volumes
         self.result = None
+        self.owner_arming = False
         self.owner_stop = False
         self.local_stop_requested = False
         self.setup_stop_confirmed = False
@@ -888,7 +894,7 @@ class Dispatch:
     def mark(self, phase):
         self.phase = phase
         if phase is Phase.LOCAL:
-            self.owner_stop = False
+            self.owner_arming = self.owner_stop = False
         if self.volumes:
             self.volumes.dispatched = self.remote
 
@@ -899,7 +905,7 @@ class Dispatch:
 
 def run_session(name, config, rclone_ini, known_hosts, command, forward, terminal, color, dispatch, *,
                 copies=(), task_copies=None, store=None, debug=False, connect_label=CONNECTING, unclaimed=None, timings=False,
-                volumes=None):
+                ssh_finished=None, volumes=None):
     proxy, identity, public = ssh_options(name, store)
     target = "root@colab-runtime"
     drive_stage = "/dev/shm/oncolab-" + secrets.token_hex(12)
@@ -966,16 +972,17 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
     if live_payload:
         config["terminal_handoff"] = STARTING_RUNNER
     parallel = os.environ.get("ONCOLAB_PARALLEL_SETUP", "1") == "1"
-    python = ["uv", "run", "--no-project", "python3", "-c"]
+    python = ["uv", "run", "--no-project", "python3"]
     if parallel:
         control = drive_stage + "-gate/control.sock"
         protocol = files("oncolab").joinpath("ssh_pipeline.py").read_text()
         remote = protocol + "\n" + remote
-        gate_code = embedded_gate(protocol, render_source)
+        gate_path = str(Path(control).with_name("command.py"))
         command_plan = {key: config[key] for key in ("terminal_handoff", "progress_labels", "recovery_hint", "timings", "summary_path") if key in config}
         command_plan.update(pipeline_role="command", cleanup_timeout=cleanup_timeout())
         config.pop("terminal_handoff", None)
         config.update(pipeline_role="setup", pipeline_control=control, pipeline_terminal=live_payload,
+                      pipeline_gate_source=embedded_gate(protocol, render_source),
                       pipeline_relay_terminal=tty == "-T" and sys.stdin.isatty(),
                       pipeline_release_nonce=release_nonce,
                       pipeline_dirs={path: {name: value for name, value in entries.items()
@@ -1059,7 +1066,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         master_closed = False
         bootstrap_ready = False
         owner = None
-        staging_ready = Event()
+        arm_ready, staging_ready = Event(), Event()
 
         channels = CopyChannels() if sources or groups else None
         channel_options = {"channels": channels} if channels else {}
@@ -1213,7 +1220,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             # The first exec publishes its socket; setup can then overlap the
             # config transfer and the second exec as before.
             plan_bytes = json.dumps(config).encode()
-            owner_code = shlex.join([*python, remote, drive_stage, str(int(color)), f"stdin:{len(plan_bytes)}"])
+            owner_code = shlex.join([*python, "-c", remote, drive_stage, str(int(color)), f"stdin:{len(plan_bytes)}"])
             dispatch.mark(Phase.SETUP)
             try:
                 owner = sp.Popen(
@@ -1224,14 +1231,19 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             except OSError:
                 dispatch.mark(Phase.LOCAL)
                 raise
-            transfers.submit(feed_staging, owner.stdin, plan_bytes, staged_input, staging_ready, dispatch)
+            transfers.submit(feed_staging, owner.stdin, plan_bytes, staged_input, arm_ready, staging_ready, dispatch)
             try:
-                dispatch.owner_stop = await asyncio.wait_for(wait_setup_listener(owner), timeout=45)
+                async with asyncio.timeout(45):
+                    if not await wait_setup_marker(owner):
+                        return False
+                    dispatch.owner_arming = True
+                    arm_ready.set()
+                    dispatch.owner_stop = await wait_setup_marker(owner, ssh_pipeline.SETUP_ARMED)
+                    if dispatch.owner_stop:
+                        staging_ready.set()
+                    return dispatch.owner_stop
             except TimeoutError:
                 return False
-            if dispatch.owner_stop:
-                staging_ready.set()
-            return dispatch.owner_stop
 
         async def connect_and_prepare():
             nonlocal bootstrap_ready
@@ -1277,9 +1289,20 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                         status = owner.wait(timeout=1) or 255
                     except sp.TimeoutExpired:
                         status = 255
-                    if session_open_refused(log):
-                        dispatch.mark(Phase.LOCAL)
+                    arming = dispatch.owner_arming
+                    # No ARM acknowledgement means no staging or payload.
+                    dispatch.mark(Phase.LOCAL)
+                    if not arming and (status == 255 or status < 0 or session_open_refused(log)):
+                        # The listener never armed, so it cannot start setup
+                        # or release the VM underneath this retry.
                         raise SSHBootstrapError(status, log)
+                    if ssh_finished is not None:
+                        ssh_finished(False)
+                    if arming:
+                        # Arm may have arrived, but no staging or payload was
+                        # sent. Stop the VM without replaying the handoff.
+                        dispatch.local_stop_requested = True
+                        release(name, store, debug=debug)
                     if not show_owner_errors(owner_errors, debug):
                         owner_errors.seek(0)
                         startup = owner_errors.read(16_384).decode(errors="replace")
@@ -1287,12 +1310,12 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                                                        startup):
                             write_diagnostic(outcome("Setup could not start",
                                                      "uv is not available on the Colab VM.", color=color))
-                            dispatch.mark(Phase.LOCAL)
                             return 127
                         show_ssh_error(log, debug, recovery=allocation_hint(name, store), status=status)
-                    dispatch.mark(Phase.LOCAL)
                     return status
-            if timings:
+            if ssh_finished is not None:
+                ssh_finished(True)
+            elif timings:
                 completed_steps([(0, CONNECTING, connect_started, monotonic())], labels, color)
             if live_payload:
                 show_remote_handoff(color)
@@ -1303,10 +1326,10 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             if parallel:
                 if volumes and volumes.forwarded_flush_port:
                     command_plan["cleanup_notice"] = [volumes.forwarded_flush_port, volumes.cleanup_notice_token]
-                payload = shlex.join([*python, gate_code, control, str(int(color)), json.dumps(command_plan),
+                payload = shlex.join([*python, gate_path, control, str(int(color)), json.dumps(command_plan),
                                       *config["entrypoint"], *command])
             else:
-                payload = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config), *command])
+                payload = shlex.join([*python, "-c", remote, drive_stage, str(int(color)), json.dumps(config), *command])
             # Staging copies can also cause remote side effects before exec.
             if not dispatch.remote and (sources or groups):
                 dispatch.mark(Phase.SETUP)
@@ -1383,6 +1406,8 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 status = status or 125
             return status
         except KeyboardInterrupt as exc:
+            if ssh_finished is not None:
+                ssh_finished(False)
             if (isinstance(exc, SSHResultDuringCancel) and exc.args == (130,)
                     and owner is not None and owner.poll() == 130):
                 dispatch.result = 130
@@ -1391,6 +1416,8 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             ):
                 # Local Ctrl+C during known setup needs neither SSH signal
                 # delivery nor a successful assignment check to request stop.
+                if parallel and not dispatch.owner_stop:
+                    dispatch.mark(Phase.LOCAL)
                 dispatch.local_stop_requested = True
                 release(name, store, debug=debug)
                 if channels:
@@ -1409,6 +1436,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             finally:
                 # An interrupted listener wait is not an ordinary staging EOF:
                 # request the local stop before closing the owner's input.
+                arm_ready.set()
                 staging_ready.set()
                 try:
                     if owner is not None:
@@ -1513,6 +1541,7 @@ class SSHBootstrapError(Exception):
     def __init__(self, status, stderr):
         self.status = status
         self.stderr = stderr
+        self.finished_at = monotonic()
         text = (stderr or b"").decode(errors="replace")
         self.reason, self.rejected = ssh_failure_reason(text)
         # Non-255 positive exits report a remote stage failure. A generic
@@ -1694,6 +1723,16 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
     connection = AllocationLabel()
     wait = AllocationLabel()
     number = 0
+    started = monotonic()
+    shown = False
+
+    def ssh_finished(ok, finished_at=None):
+        nonlocal shown
+        if args.timings and not shown:
+            shown = True
+            ended = monotonic() if finished_at is None else finished_at
+            completed_steps([(0, CONNECTING, started, ended)], labels, color, failed=not ok)
+
     try:
         while True:
             number += 1
@@ -1705,12 +1744,13 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
                                    args.forward_agent, terminal, color, dispatch, copies=copies,
                                    store=store, debug=args.debug, task_copies=task_groups,
                                    connect_label=connection, unclaimed=unclaimed, timings=args.timings,
-                                   **({"volumes": volumes} if volumes else {}))
+                                   ssh_finished=ssh_finished, **({"volumes": volumes} if volumes else {}))
             except SSHBootstrapError as exc:
                 if dispatch.remote:
                     raise
                 if not exc.retry or (args.attempts and number >= args.attempts):
-                    show_ssh_error(exc.stderr, args.debug, status=exc.status)
+                    ssh_finished(False, exc.finished_at)
+                    show_ssh_error(exc.stderr, args.debug, recovery=allocation_hint(name, store), status=exc.status)
                     return exc.status
                 delay = min(120, args.retry_backoff * 2 ** min(number - 1, 16))
                 if delay:
@@ -1723,6 +1763,7 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
                     with without_echo(terminal):
                         ssh_step(wait, backoff, terminal, color, labels=labels)
     finally:
+        ssh_finished(False)
         if unclaimed:
             unclaimed_credentials(name, color)
 

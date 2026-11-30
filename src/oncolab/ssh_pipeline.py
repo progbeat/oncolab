@@ -20,6 +20,8 @@ if __package__:
 
 
 SETUP_LISTENING = b"oncolab-setup-listening\n"
+ARM_SETUP = b"oncolab-setup-arm\n"
+SETUP_ARMED = b"oncolab-setup-armed\n"
 COMMAND_GATE_READY = b"1"
 CONTROL_LIMIT = 16 * 1024 * 1024
 

@@ -35,6 +35,10 @@ def emit(**event):
         pass
 
 
+def valid_endpoint(endpoint):
+    return isinstance(endpoint, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", endpoint) is not None
+
+
 def retry_after(value):
     if value.isascii() and value.isdigit():
         return int(value) if len(value) <= 12 else math.inf
@@ -231,7 +235,7 @@ class Allocation:
                 raise Failure(message, uncertain=method == "POST") from None
         else:
             endpoint = data.get("endpoint")
-            if not creating or isinstance(endpoint, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", endpoint):
+            if not creating or valid_endpoint(endpoint):
                 return data
             message = "Google Colab did not return a usable VM ID"
         delay = retry_after(response.headers.get("Retry-After", ""))
@@ -245,7 +249,7 @@ class Allocation:
         data = self.request("GET", "/assign", params=self.params, timeout=timeout)
         endpoint = data.get("endpoint")
         if endpoint is not None:
-            if not isinstance(endpoint, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", endpoint):
+            if not valid_endpoint(endpoint):
                 raise Failure("Google Colab returned an invalid VM ID")
             self.endpoint = endpoint
         return data
@@ -310,8 +314,8 @@ class Allocation:
             else:
                 assignments = data.get("assignments")
                 if not isinstance(assignments, list) or any(
-                    not isinstance(item, dict) or not isinstance(item.get("endpoint"), str)
-                    or not item["endpoint"] for item in assignments
+                    not isinstance(item, dict) or not valid_endpoint(item.get("endpoint"))
+                    for item in assignments
                 ):
                     raise Failure("Google Colab returned an invalid assignment list")
                 if all(item["endpoint"] != endpoint for item in assignments):
