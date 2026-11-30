@@ -267,6 +267,36 @@ class Protocol(unittest.TestCase):
         attempt.assert_called_once()
         sleep.assert_not_called()
 
+    def test_allocation_timeout_reports_only_confirmed_cleanup_information(self):
+        async def supervise(unconfirmed):
+            stdout = asyncio.StreamReader()
+
+            def cancel(signum):
+                self.assertEqual(signum, signal.SIGINT)
+                if unconfirmed:
+                    stdout.feed_data(worker_event)
+                stdout.feed_eof()
+
+            async def wait():
+                return 130
+
+            worker_event = b'{"error":"Release not verified.","unconfirmed":true}\n'
+            proc = SimpleNamespace(stdout=stdout, send_signal=cancel, wait=wait)
+            diagnostics = []
+            status = await allocation.supervise(proc, allocation.AllocationLabel(),
+                                                allocation.Cancellation(), diagnostics,
+                                                Mock(side_effect=AssertionError("worker exited cleanly")),
+                                                debug=False, budget=0)
+            return status, diagnostics
+
+        for unconfirmed in (False, True):
+            with self.subTest(unconfirmed=unconfirmed):
+                status, diagnostics = asyncio.run(supervise(unconfirmed))
+                self.assertEqual(status, 124)
+                self.assertEqual([label for label, _ in diagnostics],
+                                 (["VM status unconfirmed"] if unconfirmed else []) + ["VM creation timed out"])
+                self.assertNotIn(allocation.CHECK, str(diagnostics))
+
     def test_cancellation_cleanup_releases_only_the_matching_vm(self):
         backend = worker.Allocation(None, "NONE", "DEFAULT", False)
         backend.uncertain = True

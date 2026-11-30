@@ -312,10 +312,11 @@ def session_open_refused(log):
                     for line in log.splitlines()))
 
 
-def control_socket_missing(log):
+def control_socket_unavailable(log):
     # The setup-owner invocation disables direct fallback with
     # ProxyCommand=false, so this local diagnostic proves no exec was sent.
-    return any(re.search(rb'muxclient\(\):.*Control socket "[^"\n]+" does not exist\s*$', line)
+    return any(re.search(rb'muxclient\(\):.*Control socket (?:".+" does not exist|'
+                         rb'connect\(.+\): Connection refused)\s*$', line)
                for line in log.splitlines())
 
 
@@ -887,7 +888,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                         status = owner.wait(timeout=1)
                     except sp.TimeoutExpired:
                         status = None
-                    if session_open_refused(log) or (status == 255 and control_socket_missing(log)):
+                    if session_open_refused(log) or (status == 255 and control_socket_unavailable(log)):
                         refuse_dispatch()
                         raise SSHBootstrapError(status or 255, log)
                     status = status or 255

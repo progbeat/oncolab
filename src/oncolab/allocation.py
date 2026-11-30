@@ -235,7 +235,9 @@ async def supervise(proc, label, cancellation, diagnostics, abort, *, debug, bud
             diagnostics.append(("VM status unconfirmed", CHECK))
             return 130 if cancellation.requested else 1
         if interrupt_at is not None and not cancellation.requested:
-            diagnostics.append(("VM creation timed out", CHECK))
+            diagnostics.append(("VM creation timed out", "The allocation deadline expired."))
+            if status < 0:
+                diagnostics.append(("VM status unconfirmed", CHECK))
             return 124
         elif status < 0 and cancellation.requested:
             diagnostics.append(("VM status unconfirmed", CHECK))
