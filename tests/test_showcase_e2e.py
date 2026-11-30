@@ -35,11 +35,22 @@ if "-M" in args:
     data = sys.stdin.buffer.read().replace(b"/dev/shm/oncolab-", os.fsencode(ram))
     raise SystemExit(subprocess.run([sys.executable, *command[1:]], input=data).returncode)
 if command[:4] == ["uv", "run", "--no-project", "python3"]:
-    if os.environ.get("TEST_OWNER_UV_MISSING") and '"pipeline_role": "setup"' in command[-1]:
+    if os.environ.get("TEST_LIMIT_REMOTE_ARG") and len(os.fsencode(args[-1])) >= 131072:
+        print("Argument list too long", file=sys.stderr)
+        raise SystemExit(126)
+    owner = command[-1].startswith("stdin:") or '"pipeline_role": "setup"' in command[-1]
+    if os.environ.get("TEST_OWNER_UV_MISSING") and owner:
         print("bash: line 1: uv: command not found", file=sys.stderr)
         raise SystemExit(127)
     command = command[3:]
 assert command[0] == "python3"
+if command[-1].startswith("stdin:"):
+    import subprocess
+    size = int(command[-1].removeprefix("stdin:"))
+    plan = sys.stdin.buffer.read(size).replace(b"/dev/shm/oncolab-", os.fsencode(ram))
+    command[-1] = f"stdin:{len(plan)}"
+    raise SystemExit(subprocess.run([sys.executable, *command[1:]],
+                                    input=plan + sys.stdin.buffer.read()).returncode)
 if "command_gate_main(progress)" in command[2]:
     os.environ["TEST_COMMAND_VALUE"] = "ssh-only"
 os.execv(sys.executable, [sys.executable, *command[1:]])
@@ -56,7 +67,10 @@ class Showcase(unittest.TestCase):
     def test_missing_uv_is_a_setup_failure_and_releases_the_vm(self):
         self.run_case(streamed=False, missing_uv=True)
 
-    def run_case(self, *, streamed, missing_uv=False):
+    def test_long_inline_setup_is_not_an_ssh_argument(self):
+        self.run_case(streamed=False, long_inline=True)
+
+    def run_case(self, *, streamed, missing_uv=False, long_inline=False):
         executable = shutil.which("oncolab")
         self.assertIsNotNone(executable)
         with tempfile.TemporaryDirectory(prefix="oc-e2e-", dir="/tmp") as directory:
@@ -78,6 +92,8 @@ class Showcase(unittest.TestCase):
             profile = root / "test.toml"
             prepare = ('copy = "prepare.sh:-"\nrun = ["bash", "-e", "-o", "pipefail", "-s"]' if streamed
                        else """run = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf setup > prepared'""")
+            if long_inline:
+                prepare = "run = " + "'" * 3 + prepare.removeprefix("run = '")[:-1] + "\n# " + "x" * 40_000 + "'" * 3
             profile.write_text(f'''workdir = "{work}"
 ports = ["18080:8765"]
 [launch]
@@ -103,6 +119,8 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
             env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FAKE_RAM": str(fake_ram),
                    "XDG_CONFIG_HOME": str(root), "NO_COLOR": "1"}
             env.pop("ONCOLAB_PARALLEL_SETUP", None)
+            if long_inline:
+                env["TEST_LIMIT_REMOTE_ARG"] = "1"
             if missing_uv:
                 env.update(TEST_OWNER_UV_MISSING="1", TEST_RELEASE_MARKER=str(root / "released"))
             result = subprocess.run([executable, "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",

@@ -503,6 +503,32 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
 
 
 class ConditionalSetup(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_hook_does_not_wait_for_detached_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            child_pid = Path(tmp) / "child"
+            child = "import os, pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)"
+            parent = "import subprocess, sys; subprocess.Popen(sys.argv[1:], start_new_session=True).wait()"
+            task = asyncio.create_task(remote.command_result(
+                [sys.executable, "-c", parent, sys.executable, "-c", child, str(child_pid)], os.environ,
+            ))
+            try:
+                async with asyncio.timeout(3):
+                    while not child_pid.exists() or not child_pid.read_text():
+                        await asyncio.sleep(.01)
+                task.cancel()
+                done, _ = await asyncio.wait({task}, timeout=1)
+                self.assertIn(task, done, "cancelled setup waited for a detached child")
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            finally:
+                if child_pid.exists() and (pid := child_pid.read_text()):
+                    try:
+                        os.kill(int(pid), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if not task.done():
+                    await asyncio.gather(task, return_exceptions=True)
+
     async def test_skips_unused_dependencies_but_runs_shared_or_direct_dependencies(self):
         def step(name, needs=(), check=None, **fields):
             result = {"description": name, "argv": ["true"], "needs": list(needs), **fields}
@@ -1108,6 +1134,26 @@ target = "/mnt/work"
                 pool.return_value.__enter__.return_value.submit.return_value = Mock(done=Mock(return_value=False))
                 self.assertEqual(cli.main(), 130)
 
+
+    def test_hangup_uses_cleanup_unless_inherited_as_ignored(self):
+        def command_line(*args):
+            signal.raise_signal(signal.SIGHUP)
+            return 23
+
+        prior_handler = Mock()
+        for inherited, status in ((prior_handler, 128 + signal.SIGHUP), (signal.SIG_IGN, 23)):
+            with (self.subTest(status=status),
+                  patch.object(cli, "parse_args", return_value=(None, None, [])),
+                  patch.object(cli, "command_line", side_effect=command_line),
+                  patch.object(cli, "cancel_footer") as cancelled):
+                previous = signal.signal(signal.SIGHUP, inherited)
+                try:
+                    self.assertEqual(cli.main(), status)
+                    self.assertEqual(signal.getsignal(signal.SIGHUP), inherited)
+                finally:
+                    signal.signal(signal.SIGHUP, previous)
+                self.assertEqual(cancelled.call_count, int(status != 23))
+        prior_handler.assert_not_called()
 
     def test_sigterm_after_payload_preserves_its_actual_status_130(self):
         for stage in ("release diagnostic", "closing host volumes"):

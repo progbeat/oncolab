@@ -202,7 +202,7 @@ class Allocation:
             if code == 400 and path == "/assign" and self.params["variant"] != "DEFAULT":
                 reason = f"Colab rejected {self.params['accelerator']}; try another accelerator or omit --gpu/--tpu"
             retry_details = {502: "502 gateway error", 503: "503 unavailable", 504: "504 gateway timeout"}
-            if path == "/assign" and code == 500:
+            if code == 500 and path in ("/assign", "/assignments"):
                 reason = "Colab internal server error"
                 retry_details[500] = "500 internal server error"
             delay = retry_after(response.headers.get("Retry-After", ""))

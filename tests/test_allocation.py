@@ -312,7 +312,7 @@ class Protocol(unittest.TestCase):
 
     @patch.dict(sys.modules, TRANSPORT_MODULES)
     def test_release_verification_retries_within_deadline(self):
-        for status, delay in ((503, 2), (429, 1), (429, 9)):
+        for status, delay in ((500, 1), (503, 2), (429, 1), (429, 9)):
             with self.subTest(status=status, retry_after=delay):
                 session = Mock()
                 session.request.side_effect = [

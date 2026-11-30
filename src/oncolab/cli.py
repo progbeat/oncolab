@@ -19,7 +19,7 @@ from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
 from select import POLLHUP, POLLIN, POLLOUT, poll
-from signal import SIGINT, SIGTERM, SIG_IGN, getsignal, signal
+from signal import SIGHUP, SIGINT, SIGTERM, SIG_IGN, getsignal, signal
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
@@ -681,26 +681,29 @@ def embedded_gate(protocol, render_source):
 
 def ssh_step(label, operation, *args, **kwargs):
     async def run():
-        previous = getsignal(SIGTERM)
-        if getsignal(SIGINT) != SIG_IGN or not callable(previous):
+        previous = {number: handler for number in (SIGHUP, SIGTERM)
+                    if callable(handler := getsignal(number))}
+        if getsignal(SIGINT) != SIG_IGN or not previous:
             return await operation()
         # asyncio intentionally leaves inherited SIGINT=SIG_IGN alone.
-        # Still cancel its task cooperatively when the launcher gets SIGTERM.
+        # Still cancel its task cooperatively on termination or terminal hangup.
         task, loop = asyncio.current_task(), asyncio.get_running_loop()
 
         def terminate(number, frame):
             task.cancel()
             loop.call_soon_threadsafe(lambda: None)
             with suppress(KeyboardInterrupt):
-                previous(number, frame)
+                previous[number](number, frame)
 
-        signal(SIGTERM, terminate)
+        for number in previous:
+            signal(number, terminate)
         try:
             return await operation()
         except asyncio.CancelledError:
             raise KeyboardInterrupt from None
         finally:
-            signal(SIGTERM, previous)
+            for number, handler in previous.items():
+                signal(number, handler)
 
     return run_step(label, run, *args, **kwargs)
 
@@ -994,7 +997,8 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             nonlocal owner
             # The first exec publishes its socket; setup can then overlap the
             # config transfer and the second exec as before.
-            owner_code = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config)])
+            plan_bytes = json.dumps(config).encode()
+            owner_code = shlex.join([*python, remote, drive_stage, str(int(color)), f"stdin:{len(plan_bytes)}"])
             dispatch.mark(Phase.SETUP)
             try:
                 owner = sp.Popen(
@@ -1005,7 +1009,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             except OSError:
                 dispatch.mark(Phase.LOCAL)
                 raise
-            transfers.submit(feed_staging, owner.stdin, staged_input)
+            transfers.submit(feed_staging, owner.stdin, plan_bytes + staged_input)
             try:
                 return await asyncio.wait_for(wait_setup_listener(owner), timeout=45)
             except TimeoutError:
@@ -1312,12 +1316,12 @@ def debug_internal(exc):
 
 def main():
     args = None
-    terminated = False
+    interrupted_by = SIGINT
 
     def terminate(number, frame):
-        # Detached SSH channels must see orderly cancellation on SIGTERM too.
-        nonlocal terminated
-        terminated = True
+        # Detached SSH channels do not receive the shell job’s signal.
+        nonlocal interrupted_by
+        interrupted_by = number
         handler = getsignal(SIGINT)
         if callable(handler):
             handler(SIGINT, frame)
@@ -1325,9 +1329,12 @@ def main():
             raise KeyboardInterrupt
 
     def cancellation_status():
-        return 143 if terminated else 130
+        return 128 + interrupted_by
 
-    previous = signal(SIGTERM, terminate)
+    previous = {SIGTERM: signal(SIGTERM, terminate)}
+    # nohup and shell disown deliberately make a job immune to hangups.
+    if getsignal(SIGHUP) != SIG_IGN:
+        previous[SIGHUP] = signal(SIGHUP, terminate)
     try:
         parser, args, command = parse_args()
         return command_line(parser, args, command, cancellation_status)
@@ -1341,7 +1348,8 @@ def main():
             debug_internal(exc)
         return 1
     finally:
-        signal(SIGTERM, previous)
+        for number, handler in previous.items():
+            signal(number, handler)
 
 
 def parse_args():

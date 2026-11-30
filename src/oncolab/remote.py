@@ -294,24 +294,30 @@ def stop_process(proc):
 
 
 async def command_result(argv, env, stdin=sp.DEVNULL, *, timeout=None, on_start=None):
-    proc = await asyncio.create_subprocess_exec(
-        *argv, env=env, stdin=stdin, stdout=sp.PIPE, stderr=sp.PIPE, start_new_session=True,
-    )
-    try:
-        if on_start:
-            on_start()
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
-    except (asyncio.CancelledError, OSError):  # Includes the builtin TimeoutError from wait_for.
-        for number in (SIGTERM, SIGKILL):
-            try:
-                os.killpg(proc.pid, number)
-            except ProcessLookupError:
-                pass
-            if number == SIGTERM:
-                await asyncio.sleep(.1)
-        await proc.communicate()
-        raise
-    return sp.CompletedProcess(argv, proc.returncode, stdout, stderr)
+    # Reap the hook by PID rather than waiting for output EOF. A descendant
+    # that starts a new session can retain these descriptors after cancellation.
+    with TemporaryFile() as stdout, TemporaryFile() as stderr:
+        proc = await asyncio.create_subprocess_exec(
+            *argv, env=env, stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True,
+        )
+        try:
+            if on_start:
+                on_start()
+            await asyncio.wait_for(proc.wait(), timeout)
+        except (asyncio.CancelledError, OSError):  # Includes TimeoutError from wait_for.
+            for number in (SIGTERM, SIGKILL):
+                try:
+                    os.killpg(proc.pid, number)
+                except ProcessLookupError:
+                    pass
+                if number == SIGTERM:
+                    await asyncio.sleep(.1)
+            await proc.wait()
+            raise
+        # pread does not change the offset of a descendant's inherited file.
+        return sp.CompletedProcess(argv, proc.returncode,
+                                   os.pread(stdout.fileno(), os.fstat(stdout.fileno()).st_size, 0),
+                                   os.pread(stderr.fileno(), os.fstat(stderr.fileno()).st_size, 0))
 
 
 class TaskInput:
@@ -932,6 +938,18 @@ def main():
     global _ONCOLAB_COLOR, _ONCOLAB_TERMINAL
     directory, color, raw_plan, *command = sys.argv[1:]
     _ONCOLAB_COLOR = color == "1"
+    if raw_plan.startswith("stdin:"):
+        # The remainder of stdin belongs to the async staging reader.
+        # Do not let a buffered read consume any of those bytes here.
+        remaining = int(raw_plan.removeprefix("stdin:"))
+        payload = bytearray()
+        while remaining:
+            chunk = sys.stdin.buffer.raw.read(min(remaining, 65536))
+            if not chunk:
+                raise RuntimeError("Setup plan ended before it was complete")
+            payload.extend(chunk)
+            remaining -= len(chunk)
+        raw_plan = payload
     plan = json.loads(raw_plan)
     owner = plan.get("pipeline_role") == "setup"
     _ONCOLAB_TERMINAL = plan.get("pipeline_terminal") if owner else None
