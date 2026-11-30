@@ -6,6 +6,10 @@ from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
 
 
+KERNEL_TEARDOWN_TIMEOUT = 30
+HOST_WRITEBACK_TIMEOUT = 125
+
+
 def mounted(target):
     for row in Path("/proc/self/mounts").read_text().splitlines():
         source, path, kind, options, *_ = row.split()
@@ -19,7 +23,7 @@ def notify_host(flush_port, token, *, arm=False):
     opener = build_opener(ProxyHandler({}))
     path = f"arm/{token}" if arm else token
     request = Request(f"http://127.0.0.1:{flush_port}/{path}", method="POST")
-    with opener.open(request, timeout=5 if arm else 125) as response:
+    with opener.open(request, timeout=5 if arm else HOST_WRITEBACK_TIMEOUT) as response:
         if response.status != 204:
             raise ValueError("Host did not acknowledge the mount." if arm else "Host did not confirm volume writeback.")
 
@@ -43,8 +47,8 @@ def run(action, target, port, mode, flush_port, token, arm=""):
             raise ValueError("Volume target is no longer the expected mount; refusing to unmount it.")
         if ours:
             if mode == "rw":
-                subprocess.run(["/usr/bin/sync", "-f", target], check=True, timeout=30, stdin=subprocess.DEVNULL)
-            subprocess.run(["/usr/bin/umount", target], check=True, timeout=30, stdin=subprocess.DEVNULL)
+                subprocess.run(["/usr/bin/sync", "-f", target], check=True, timeout=KERNEL_TEARDOWN_TIMEOUT, stdin=subprocess.DEVNULL)
+            subprocess.run(["/usr/bin/umount", target], check=True, timeout=KERNEL_TEARDOWN_TIMEOUT, stdin=subprocess.DEVNULL)
         if mode == "rw":
             # The kernel's acknowledgement does not drain rclone's host-side VFS.
             notify_host(flush_port, token)

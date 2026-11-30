@@ -912,18 +912,36 @@ target = "/mnt/work"
 
     @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})
     def test_cancellation_waits_for_setup_owner_before_closing_transport(self):
-        for payload_started in (False, True):
+        for payload_started, writable in ((False, 0), (True, 0), (True, 2)):
             config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
             owner, client = Mock(poll=Mock(return_value=None)), Mock(poll=Mock(return_value=255))
+            volumes = cli.LocalVolumes({}, False) if writable else None
+            if volumes:
+                volumes.exports = {str(i): SimpleNamespace(volume={"read_only": False}) for i in range(writable)}
             order = []
+            clock = 100
+            finish = clock + writable * 80
 
             def ssh(argv, **kwargs):
                 order.append("close" if "-O" in argv else "cancel")
                 return subprocess.CompletedProcess([], 0)
 
-            owner.wait.side_effect = lambda timeout: order.append(timeout) or 143
+            def wait_owner(timeout=None):
+                nonlocal clock
+                if timeout is None:
+                    return 143
+                if finish > clock + timeout:
+                    clock += timeout
+                    raise subprocess.TimeoutExpired("owner", timeout)
+                clock = max(clock, finish)
+                order.append("flushed")
+                return 143
+
+            owner.wait.side_effect = wait_owner
             client.wait.side_effect = [KeyboardInterrupt, 255]
-            with (self.subTest(payload_started=payload_started),
+            with (self.subTest(payload_started=payload_started, writable=writable),
+                  patch.object(cli.LocalVolumes, "setup", return_value={}),
+                  patch.object(cli, "monotonic", side_effect=lambda: clock),
                   patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
                   patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
                   patch.object(cli, "wait_setup_listener", return_value=True,
@@ -931,8 +949,9 @@ target = "/mnt/work"
                   patch.object(cli.sp, "Popen", side_effect=[owner, client]),
                   patch.object(cli.sp, "run", side_effect=ssh)):
                 with self.assertRaises(KeyboardInterrupt):
-                    cli.run_session("vm", config, None, None, ["true"], False, False, False, cli.Dispatch())
-            self.assertEqual(order[:3], ["cancel", cli.CANCEL_CLEANUP_SECONDS, "close"])
+                    cli.run_session("vm", config, None, None, ["true"], False, False, False, cli.Dispatch(volumes),
+                                    volumes=volumes)
+            self.assertEqual(order[:3], ["cancel", "flushed", "close"])
 
     @patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"})
     def test_sigterm_closing_ssh_preserves_checked_status(self):

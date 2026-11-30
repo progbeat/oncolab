@@ -125,7 +125,7 @@ class Allocation:
 
     def request(self, method, path, *, params=None, token=None, timeout=None):
         from google.auth.exceptions import RefreshError, TransportError
-        from requests.exceptions import ChunkedEncodingError, ConnectionError, ProxyError, SSLError, Timeout
+        from requests.exceptions import ChunkedEncodingError, ConnectionError, ConnectTimeout, ProxyError, SSLError, Timeout
 
         timeout = self.request_timeout if timeout is None else timeout
         headers = {"Accept": "application/json", "X-Colab-Client-Agent": "colab-cli"}
@@ -149,7 +149,8 @@ class Allocation:
             if isinstance(exc, ProxyError) and "407" in str(exc):
                 raise Failure("Your network proxy requires authentication; check its configuration.") from None
             message = "Colab request timed out" if isinstance(exc, Timeout) else "Could not reach Google Colab"
-            raise Failure(message, retry=True, uncertain=method == "POST",
+            # ConnectTimeout is raised before the POST reaches Colab.
+            raise Failure(message, retry=True, uncertain=method == "POST" and not isinstance(exc, ConnectTimeout),
                           detail="time out" if isinstance(exc, Timeout) else "network error") from None
         code = response.status_code
         if not 200 <= code < 300:
@@ -288,7 +289,12 @@ class Allocation:
         token = release.get("token")
         if not isinstance(token, str) or not token:
             raise Failure("Google Colab did not return a release token")
-        self.request("POST", path, token=token, timeout=2)
+        try:
+            self.request("POST", path, token=token, timeout=2)
+        except Failure as exc:
+            if not exc.uncertain:
+                raise
+            # Colab may already have released the VM. Verify; never resend.
         if not self.wait_for_release(self.endpoint, cleanup_deadline - monotonic()):
             raise Failure("VM release could not be confirmed")
 

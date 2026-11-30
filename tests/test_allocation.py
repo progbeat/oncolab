@@ -15,6 +15,31 @@ from allocator_fixture import fake_colab
 from oncolab import allocation, allocation_worker as worker, cli
 
 
+class NetworkException(Exception):
+    pass
+class RefreshError(Exception):
+    retryable = True
+exceptions = SimpleNamespace(RefreshError=RefreshError, TransportError=NetworkException)
+class TruncatedResponse(Exception):
+    pass
+class CertificateError(ConnectionError):
+    pass
+class ProxyError(ConnectionError):
+    pass
+class ConnectTimeout(ConnectionError, TimeoutError):
+    pass
+
+
+class ReadTimeout(TimeoutError):
+    pass
+
+
+requests = SimpleNamespace(Timeout=TimeoutError, ConnectTimeout=ConnectTimeout, ConnectionError=ConnectionError,
+                           ChunkedEncodingError=TruncatedResponse, ProxyError=ProxyError,
+                           SSLError=CertificateError)
+TRANSPORT_MODULES = {"google.auth.exceptions": exceptions, "requests.exceptions": requests}
+
+
 class Protocol(unittest.TestCase):
     def test_default_retry_starts_at_one_second_and_respects_server_delay(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["oncolab", "true"]):
@@ -84,21 +109,7 @@ class Protocol(unittest.TestCase):
         new_session.assert_called_once_with(credentials, max_refresh_attempts=0)
 
     def test_wire_parameters_and_http_errors(self):
-        class NetworkException(Exception):
-            pass
-        class RefreshError(Exception):
-            retryable = True
-        exceptions = SimpleNamespace(RefreshError=RefreshError, TransportError=NetworkException)
-        class TruncatedResponse(Exception):
-            pass
-        class CertificateError(ConnectionError):
-            pass
-        class ProxyError(ConnectionError):
-            pass
-        requests = SimpleNamespace(Timeout=TimeoutError, ConnectionError=ConnectionError,
-                                   ChunkedEncodingError=TruncatedResponse, ProxyError=ProxyError,
-                                   SSLError=CertificateError)
-        with patch.dict(sys.modules, {"google.auth.exceptions": exceptions, "requests.exceptions": requests}):
+        with patch.dict(sys.modules, TRANSPORT_MODULES):
             session = Mock()
             session.request.side_effect = [
                 SimpleNamespace(status_code=503, headers={"Retry-After": "9"}),
@@ -136,6 +147,33 @@ class Protocol(unittest.TestCase):
             with self.assertRaisesRegex(worker.Failure, "sign-in service is temporarily unavailable") as refusal:
                 backend.request("GET", "/assign")
             self.assertTrue(refusal.exception.retry)
+
+    @patch.dict(sys.modules, TRANSPORT_MODULES)
+    def test_connect_timeout_can_retry_allocation_post(self):
+        session = Mock()
+        token = SimpleNamespace(status_code=200, text='{"token":"assignment"}')
+        assigned = SimpleNamespace(status_code=200, text='{"endpoint":"own-vm"}')
+        session.request.side_effect = [token, ConnectTimeout(), token, assigned]
+        backend = worker.Allocation(session, "NONE", "DEFAULT", False)
+        with patch.object(worker, "emit"), patch.object(worker, "sleep"):
+            self.assertEqual(backend.run(2), {"endpoint": "own-vm"})
+        self.assertEqual([call.args[0] for call in session.request.call_args_list],
+                         ["GET", "POST", "GET", "POST"])
+
+    @patch.dict(sys.modules, TRANSPORT_MODULES)
+    def test_cleanup_checks_assignments_after_unassign_read_timeout(self):
+        session = Mock()
+        session.request.side_effect = [
+            SimpleNamespace(status_code=200, text='{"token":"release"}'), ReadTimeout(),
+            SimpleNamespace(status_code=200, text='{"assignments":[]}'),
+        ]
+        backend = worker.Allocation(session, "NONE", "DEFAULT", False)
+        backend.endpoint = "own-vm"
+        with patch.object(worker, "emit"):
+            backend.cleanup()
+        self.assertEqual([(c.args[0], c.args[1].removeprefix(worker.API))
+                          for c in session.request.call_args_list],
+                         [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm"), ("GET", "/assignments")])
 
     def test_uncertain_post_polls_same_id_without_replaying_the_post(self):
         backend = worker.Allocation(None, "A100", "GPU", True)

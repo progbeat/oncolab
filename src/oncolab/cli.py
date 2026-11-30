@@ -37,7 +37,7 @@ from .progress import (
 )
 
 
-# Allow the remote owner to finish rclone's 110-second flush on cancellation.
+# Grace for remote teardown other than local volume hooks.
 CANCEL_CLEANUP_SECONDS = 120
 
 
@@ -904,9 +904,10 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 return None
             # A payload channel can disappear independently. Wait for the
             # owner while the shared transport and remaining forwards live.
-            deadline = monotonic() + CANCEL_CLEANUP_SECONDS
+            timeout = CANCEL_CLEANUP_SECONDS + (volumes.teardown_budget if volumes else 0)
+            deadline = monotonic() + timeout
             with suppress(sp.TimeoutExpired):
-                owner.wait(timeout=CANCEL_CLEANUP_SECONDS)
+                owner.wait(timeout=timeout)
             return max(0, deadline - monotonic())
 
         async def start_owner():

@@ -24,6 +24,7 @@ from threading import Lock, Thread
 from .allocation import write_diagnostic
 from .config import directory_span
 from .diagnostics import outcome
+from .volume_hook import HOST_WRITEBACK_TIMEOUT, KERNEL_TEARDOWN_TIMEOUT
 
 
 # Internal hooks run on the Colab VM, independently of the user's PATH.
@@ -414,6 +415,14 @@ class LocalVolumes:
             for token, phase in self.conditional_mounts.items():
                 if phase == "pending":
                     self.conditional_mounts[token] = "unused"
+
+    @property
+    def teardown_budget(self):
+        # The owner tears down mounts serially. Include exports that might
+        # still be mounting when cancellation arrives.
+        return sum(KERNEL_TEARDOWN_TIMEOUT if export.volume["read_only"]
+                   else 2 * KERNEL_TEARDOWN_TIMEOUT + HOST_WRITEBACK_TIMEOUT
+                   for export in self.exports.values())
 
     @property
     def has_unflushed_writes(self):
