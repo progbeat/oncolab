@@ -866,6 +866,34 @@ target = "/mnt/work"
             stop.assert_called_once()
             stop.assert_awaited_once_with("original-vm", "a" * 64)
 
+    def test_signal_at_async_phase_return_prevents_command_dispatch(self):
+        import signal
+
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(number=number), tempfile.TemporaryDirectory() as tmp:
+                store = Path(tmp) / "sessions.json"
+                store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
+                dispatched = []
+
+                def retry(*args, **kwargs):
+                    async def connected():
+                        signal.raise_signal(number)
+                        return True
+
+                    cli.run_step("Connecting", connected, False, False)
+                    dispatched.append(True)
+                    return 0
+
+                with (patch.object(cli, "allocate", return_value=("test", 0)),
+                      patch.object(cli, "retry_ssh", side_effect=retry),
+                      patch("oncolab.vm.stop_vm", return_value=0) as stop,
+                      patch("sys.stderr", new_callable=io.StringIO)):
+                    result = cli.execute(SimpleNamespace(debug=False), ["true"], {},
+                                         None, None, (), {}, False, False, store)
+                self.assertFalse(dispatched)
+                self.assertEqual(result, 128 + number)
+                stop.assert_awaited_once_with("own-vm", "a" * 64)
+
     def test_signal_at_vm_scope_exit_does_not_skip_release(self):
         import signal
 
@@ -914,6 +942,16 @@ target = "/mnt/work"
                 self.assertEqual(restored[3] & local_mode, original[3] & local_mode)
         finally:
             os.close(master)
+
+    def test_background_cleanup_does_not_change_foreground_terminal(self):
+        stdin = SimpleNamespace(isatty=lambda: True, fileno=lambda: 1)
+        with (patch("sys.stdin", stdin), patch.object(cli.termios, "tcgetattr", return_value=[0] * 7),
+              patch.object(cli.os, "tcgetpgrp", return_value=2),
+              patch.object(cli.os, "getpgrp", return_value=1),
+              patch.object(cli.termios, "tcsetattr") as restore):
+            with cli.terminal_settings(True):
+                pass
+        restore.assert_not_called()
 
     def test_disconnect_releases_vm_before_waiting_for_a_stalled_local_archive(self):
         with tempfile.TemporaryDirectory() as tmp:

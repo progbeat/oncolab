@@ -100,6 +100,22 @@ def write_diagnostic(message, *, stream=None, end="\n"):
     diagnostic_bytes(data if len(data) <= 512 else data[:511] + b"\n", stream)
 
 
+def write_diagnostics(messages):
+    # One budget for replaying a diagnostic transcript, not one per line.
+    stream = sys.stderr
+    if stream is None:
+        return
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    batch = bytearray()
+    for message in messages:
+        data = message.encode(encoding, "replace")
+        batch.extend(data[:511] + b"\n")
+        if len(batch) >= 16_384:
+            break
+    if batch:
+        diagnostic_bytes(bytes(batch), stream)
+
+
 async def launch(argv, label, cancellation, diagnostics, *, debug, budget):
     if cancellation.requested:
         return 130
@@ -246,10 +262,8 @@ def run_allocator(args, store, name, terminal, color, cancellation, labels):
         status = run_step(label, allocate, terminal, color, labels=labels)
     finally:
         # Do not write diagnostics over the live prompt-toolkit renderer.
-        for message in diagnostics:
-            # A signal can arrive between this call and os.write. Never
-            # block here while the allocation handler is still installed.
-            write_diagnostic(outcome(*message, color=color) if isinstance(message, tuple) else message)
+        write_diagnostics(outcome(*message, color=color) if isinstance(message, tuple) else message
+                          for message in diagnostics)
     if status == 0 and not store.is_file():
         raise AllocationError("The Colab allocator did not store the new session. " + CHECK)
     return status

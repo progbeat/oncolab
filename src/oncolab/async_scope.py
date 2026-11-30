@@ -20,5 +20,8 @@ def cancel_active():
         return False
     if (task := _active.get(loop)) is None:
         return False
-    loop.call_soon_threadsafe(task.cancel)
+    # This handler runs on the loop thread. Cancel now so a coroutine
+    # cannot return a successful result before a queued cancel runs.
+    task.cancel()
+    loop.call_soon_threadsafe(lambda: None)
     return True

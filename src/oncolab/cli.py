@@ -17,13 +17,13 @@ from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
-from signal import SIGHUP, SIGINT, SIGTERM, SIG_IGN, getsignal, signal
+from signal import SIGHUP, SIGINT, SIGTERM, SIGTTOU, SIG_BLOCK, SIG_IGN, SIG_SETMASK, getsignal, pthread_sigmask, signal
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
 
 from . import diagnostics, ssh_pipeline
-from .allocation import AllocationError, AllocationLabel, Cancellation, run_allocator, write_diagnostic
+from .allocation import AllocationError, AllocationLabel, Cancellation, run_allocator, write_diagnostic, write_diagnostics
 from .config import plan, read_rclone_config
 from .copy import ARCHIVE_WORKERS, COPY_FAILED, INPUT_CLOSED, copy_plan, send_archive, send_input
 from .diagnostics import outcome, safe_subprocess_details
@@ -45,8 +45,18 @@ def terminal_settings(enabled):
         yield fd, original
     finally:
         if original is not None:
-            with suppress(OSError, termios.error):
-                termios.tcsetattr(fd, termios.TCSANOW, original)
+            # Do not change settings owned by a foreground job, or let
+            # SIGTTOU suspend cleanup if the foreground changes concurrently.
+            foreground = True
+            with suppress(OSError):
+                foreground = os.tcgetpgrp(fd) == os.getpgrp()
+            if foreground:
+                previous = pthread_sigmask(SIG_BLOCK, {SIGTTOU})
+                try:
+                    with suppress(OSError, termios.error):
+                        termios.tcsetattr(fd, termios.TCSANOW, original)
+                finally:
+                    pthread_sigmask(SIG_SETMASK, previous)
 
 
 @contextmanager
@@ -279,18 +289,18 @@ def erase_remote_handoff():
 
 def show_owner_errors(stream, debug):
     stream.seek(0)
-    shown = False
+    messages = []
     for line in stream.read(16_384).decode(errors="replace").splitlines():
         if line.removeprefix("\x1b[31m").startswith(
             ("[Remote preparation failed]", "[oncolab failed]", "[Check VM state]",
              "[Cleanup incomplete]",),
         ):
-            write_diagnostic(line)
-            shown = True
-        elif debug and shown and re.fullmatch(r"(?:[A-Za-z_]+(?:Error|Exception)|"
+            messages.append(line)
+        elif debug and messages and re.fullmatch(r"(?:[A-Za-z_]+(?:Error|Exception)|"
                                               r"  [A-Za-z0-9_.<>-]+:\d+ in [A-Za-z0-9_<>.]+)", line):
-            write_diagnostic(line)
-    return shown
+            messages.append(line)
+    write_diagnostics(messages)
+    return bool(messages)
 
 
 def session_open_refused(log):
@@ -1074,15 +1084,15 @@ def show_ssh_error(stderr, debug, *, status=255):
     if debug:
         # Standard Python frame locations are useful without dumping source,
         # rich traceback locals, or a remote request's headers.
-        for detail in safe_subprocess_details(text):
-            write_diagnostic(detail)
+        write_diagnostics(safe_subprocess_details(text))
 
 
 def debug_internal(exc):
     from traceback import extract_tb
-    write_diagnostic(type(exc).__name__)
-    for frame in extract_tb(exc.__traceback__):
-        write_diagnostic(f"  {Path(frame.filename).name}:{frame.lineno} in {frame.name}")
+    write_diagnostics([type(exc).__name__, *(
+        f"  {Path(frame.filename).name}:{frame.lineno} in {frame.name}"
+        for frame in extract_tb(exc.__traceback__)
+    )])
 
 
 def main():

@@ -174,7 +174,7 @@ class Transfers(unittest.TestCase):
             lifecycle.began.update(lifecycle.nodes)
             with (patch.object(remote, "quiesce_archive", return_value=False),
                   patch.object(remote.sp, "call", return_value=0) as hook,
-                  patch("sys.stderr")):
+                  patch("sys.stderr", new_callable=io.StringIO)):
                 self.assertFalse(lifecycle.cleanup(None))
             self.assertTrue((Path(tmp) / "cancelled").exists())
             self.assertEqual([call.args[0] for call in hook.call_args_list], [["cleanup-other"]])

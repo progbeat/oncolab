@@ -77,6 +77,9 @@ if "-M" in argv:
             (Path(os.environ["XDG_CONFIG_HOME"]) / "waiting-for-passphrase").touch()
             assert terminal.readline() == "fixture phrase\n"
     raise SystemExit(0)
+if os.environ.get("TEST_OWNER_DIAGNOSTICS"):
+    sys.stderr.write("[Remote preparation failed] fixture\n" * 40)
+    raise SystemExit(7)
 if retry_owner := os.environ.get("TEST_OWNER_REFUSE"):
     root = Path(os.environ["XDG_CONFIG_HOME"])
     log = Path(argv[argv.index("-E") + 1])
@@ -276,6 +279,27 @@ raise SystemExit(namespace["main"]())
                 finally:
                     if proc.poll() is None:
                         proc.kill()
+
+    def test_spooled_owner_errors_use_one_budget_before_vm_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oncolab, env = self.fake_commands(root)
+            env.update(TEST_OWNER_DIAGNOSTICS="1", ONCOLAB_PARALLEL_SETUP="1",
+                       TEST_RELEASE_MARKER=str(root / "released"))
+            reader, writer = os.pipe()
+            try:
+                os.set_blocking(writer, False)
+                with self.assertRaises(BlockingIOError):
+                    while True:
+                        os.write(writer, b"x" * 1024)
+                os.set_blocking(writer, True)
+                result = subprocess.run([oncolab, "--", "true"], env=env, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=writer, timeout=6)
+                self.assertEqual(result.returncode, 7)
+                self.assertTrue((root / "released").exists())
+            finally:
+                os.close(writer)
+                os.close(reader)
 
     def test_full_terminal_does_not_prevent_vm_release(self):
         for stream in ("stdout", "stderr"):

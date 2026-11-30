@@ -187,13 +187,12 @@ class ParallelSSH(unittest.TestCase):
         self.assertEqual([(item.args[0], item.kwargs["deadline"]) for item in write.call_args_list],
                          [(b"first", 15), (b"second", 29)])
 
-    def test_unread_setup_diagnostics_do_not_hold_failure(self):
+    def test_full_diagnostic_pipe_does_not_hold_setup_or_teardown_status(self):
         import asyncio
         import base64
         from oncolab import diagnostics
 
         read, write = os.pipe()
-        owner, gate = socket.socketpair()
         try:
             with os.fdopen(write, "w") as stderr:
                 os.set_blocking(stderr.fileno(), False)
@@ -201,15 +200,21 @@ class ParallelSSH(unittest.TestCase):
                     while True:
                         os.write(stderr.fileno(), b"x" * 1024)
                 os.set_blocking(stderr.fileno(), True)
-                gate.setblocking(False)
-                owner.sendall(packet("diag", base64.b64encode(b"setup diagnostic").decode()) +
-                              packet("end-output") + packet("failed"))
+                diag = packet("diag", base64.b64encode(b"diagnostic").decode())
                 with patch.object(diagnostics, "DIAGNOSTIC_SECONDS", .05), patch("sys.stderr", stderr):
-                    result = asyncio.run(ssh_pipeline.observe_setup(Mock(), gate, bytearray(), False))
-            self.assertEqual(result, ([], ["failed"]))
+                    owner, gate = socket.socketpair()
+                    with owner, gate:
+                        gate.setblocking(False)
+                        owner.sendall(diag + packet("end-output") + packet("failed"))
+                        self.assertEqual(asyncio.run(ssh_pipeline.observe_setup(Mock(), gate, bytearray(), False)),
+                                         ([], ["failed"]))
+                    owner, gate = socket.socketpair()
+                    with owner, gate:
+                        owner.settimeout(1)
+                        owner.sendall(diag + packet("end-diagnostics") + packet("status", 0))
+                        self.assertEqual(ssh_pipeline.receive_cleanup(gate, bytearray()), 0)
+                        self.assertEqual(ssh_pipeline.receive(owner, bytearray()), ["drained"])
         finally:
-            owner.close()
-            gate.close()
             os.close(read)
 
     def test_native_pty_delivers_ctrl_c_to_admitted_foreground_group(self):
@@ -438,7 +443,10 @@ class ParallelSSH(unittest.TestCase):
                         time.sleep(3.2)
                     out, err = client.communicate(timeout=15)
                     if discard_diagnostics:
-                        self.assertLess(len(err), 1024 * 1024)
+                        # Linux can buffer the whole transcript. The invariant
+                        # is that status arrives before the parent drains it.
+                        self.assertLessEqual(len(err), 1024 * 1024)
+                        self.assertEqual(err, b"x" * len(err))
                     else:
                         self.assertEqual(err, b"x" * (1024 * 1024))
                     err = b""

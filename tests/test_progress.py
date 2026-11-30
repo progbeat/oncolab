@@ -288,6 +288,8 @@ progress(lambda run: run("Short…", wait), True, True, labels=labels)
 print("READY_FOR_COMMAND")
 """
         rendered = self.render_progress(script, 40)
+        for mode in (b"\x1b[?2004", b"\x1b[?25", b"\x1b[?7"):
+            self.assertNotIn(mode, rendered)
         text = rendered.decode()
 
         def column(label):

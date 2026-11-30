@@ -406,8 +406,18 @@ def progress(work, live, color, *, capture=False, labels=(), timed=True, idle=No
                 def flush(self):
                     pass
 
+            class ProgressTerminal(Vt100_Output):
+                # A best-effort frame can be dropped. Never rely on a
+                # later frame to restore a persistent terminal mode.
+                def leave_mode(self):
+                    pass
+
+                hide_cursor = show_cursor = leave_mode
+                enable_bracketed_paste = disable_bracketed_paste = leave_mode
+                enable_autowrap = disable_autowrap = leave_mode
+
             keys = stack.enter_context(create_pipe_input())
-            output = Vt100_Output.from_pty(ProgressOutput())
+            output = ProgressTerminal.from_pty(ProgressOutput())
             output.enable_cpr = False
             bar = PreparationBar(
                 formatters=[*([SetupLabel()] if setup else [Dots(), Text(" "), active_label]),

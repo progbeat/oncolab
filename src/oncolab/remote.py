@@ -1071,9 +1071,9 @@ def internal_error(operation, exc, debug):
     report("oncolab failed", f"Unexpected internal error during {operation}. Use --debug for details.")
     if debug:
         from traceback import extract_tb
-        diagnostic_bytes((type(exc).__name__ + "\n").encode())
-        for frame in extract_tb(exc.__traceback__):
-            diagnostic_bytes(f"  {Path(frame.filename).name}:{frame.lineno} in {frame.name}\n".encode())
+        details = [type(exc).__name__, *(f"  {Path(frame.filename).name}:{frame.lineno} in {frame.name}"
+                                         for frame in extract_tb(exc.__traceback__))]
+        diagnostic_bytes(("\n".join(details) + "\n").encode())
 
 
 if __name__ == "__main__":
