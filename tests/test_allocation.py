@@ -18,23 +18,35 @@ from oncolab import allocation, allocation_worker as worker, cli, vm
 
 
 class Protocol(unittest.TestCase):
-    def test_vm_release_debug_reports_status_but_not_raw_stderr(self):
-        script = "import sys; print('RuntimeError: sensitive value', file=sys.stderr); sys.exit(7)"
-        with (patch.object(vm, "colab_python", return_value=[sys.executable, "-c", script]),
-              patch("sys.stderr", new_callable=io.StringIO) as stderr):
-            self.assertEqual(asyncio.run(vm.stop_vm("fixture-vm", None)), 7)
-            self.assertEqual(stderr.getvalue(), "")
-            self.assertEqual(asyncio.run(vm.stop_vm("fixture-vm", None, debug=True)), 7)
-            self.assertIn("status 7", stderr.getvalue())
-            self.assertIn("RuntimeError", stderr.getvalue())
-            self.assertNotIn("sensitive value", stderr.getvalue())
+    def test_vm_release_debug_reports_safe_status_after_warning(self):
+        script = ("import sys; print('RuntimeError: sensitive value', file=sys.stderr); "
+                  f"sys.exit({worker.STOP_AUTH})")
+        for debug in (False, True):
+            with (self.subTest(debug=debug),
+                  patch.object(vm, "colab_python", return_value=[sys.executable, "-c", script]),
+                  patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                session = vm.VMSession(None, False, debug=debug)
+                session.record = ("fixture-vm", None)
+                with session:
+                    pass
+                lines = stderr.getvalue().splitlines()
+                self.assertTrue(session.unconfirmed)
+                self.assertIn("[VM release unconfirmed]", lines[0])
+                self.assertIn("fixture-vm", lines[0])
+                self.assertEqual(lines[1:], [f"  Worker status {worker.STOP_AUTH}: "
+                                             "Could not load Colab credentials"] if debug else [])
 
-            stderr.truncate(0)
-            stderr.seek(0)
-            with patch.object(vm, "TemporaryFile", side_effect=OSError("disk full")):
-                self.assertEqual(asyncio.run(vm.stop_vm("fixture-vm", None, debug=True)), 7)
-            self.assertIn("status 7", stderr.getvalue())
-            self.assertNotIn("sensitive value", stderr.getvalue())
+    def test_vm_release_debug_distinguishes_a_missing_worker(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(vm, "files", return_value=Path(tmp)),
+              patch.object(vm, "colab_python", return_value=[sys.executable]),
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            session = vm.VMSession(None, False, debug=True)
+            session.record = ("fixture-vm", None)
+            with session:
+                pass
+            self.assertIn("Worker status 2: Could not open the release worker", stderr.getvalue())
+            self.assertNotIn(tmp, stderr.getvalue())
 
     def test_default_retry_starts_at_one_second_and_respects_server_delay(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["oncolab", "true"]):
@@ -216,6 +228,22 @@ class Protocol(unittest.TestCase):
                     else:
                         sleep.assert_not_called()
 
+            # A throttled reconciliation is retryable after an ambiguous POST,
+            # but must not trigger a second POST or change the allocation ID.
+            session.request.reset_mock()
+            session.request.side_effect = [
+                ok(token="assign"), SimpleNamespace(status_code=503, headers={}),
+                SimpleNamespace(status_code=429, headers={"Retry-After": "5"}),
+                ok(endpoint="existing"),
+            ]
+            backend = worker.Allocation(session, "A100", "GPU", True)
+            with patch.object(worker, "sleep") as sleep, patch.object(worker, "emit"):
+                self.assertEqual(backend.run(4), {"endpoint": "existing"})
+            calls = session.request.call_args_list
+            self.assertEqual([call.args[0] for call in calls], ["GET", "POST", "GET", "GET"])
+            self.assertEqual({call.kwargs["params"]["nbh"] for call in calls}, {backend.params["nbh"]})
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 5])
+
     def test_uncertain_post_reconciles_same_id_before_retry(self):
         backend = worker.Allocation(None, "A100", "GPU", True)
         with (patch.object(backend, "request", side_effect=[
@@ -392,7 +420,7 @@ class Protocol(unittest.TestCase):
                       patch.object(worker, "connect", return_value=(None, None)),
                       patch.object(worker, "release_grant", return_value="b" * 64),
                       patch.object(worker, "Allocation", return_value=backend)):
-                    self.assertEqual(worker.main(), 0 if visible else 1)
+                    self.assertEqual(worker.main(), 0 if visible else worker.STOP_NOT_VISIBLE)
                 if visible:
                     backend.stop.assert_called_once_with("own-vm", timeout=10)
                 else:
@@ -405,13 +433,40 @@ class Protocol(unittest.TestCase):
               patch.object(worker, "connect", return_value=(None, None)),
               patch.object(worker, "Allocation", return_value=backend)):
             backend.assignments.return_value = {"unrelated-vm"}
-            self.assertEqual(worker.main(), 1)
+            self.assertEqual(worker.main(), worker.STOP_NOT_VISIBLE)
             backend.stop.assert_not_called()
             worker.sys.stdin.seek(0)
             backend.assignments.return_value = {"own-vm"}
             self.assertEqual(worker.main(), 0)
             backend.stop.assert_called_once_with("own-vm", timeout=10)
             self.assertEqual(backend.assignments.call_count, 2)
+
+    def test_worker_release_status_identifies_failed_phase(self):
+        for phase, expected in (("auth", worker.STOP_AUTH), ("lookup", worker.STOP_LOOKUP),
+                                ("stop", worker.STOP_UNCONFIRMED)):
+            with self.subTest(phase=phase):
+                fail = worker.Failure("raw failure details")
+                backend = Mock()
+                backend.assignments.return_value = {"own-vm"}
+                if phase == "lookup":
+                    backend.assignments.side_effect = fail
+                if phase == "stop":
+                    backend.stop.side_effect = fail
+                with (patch.object(worker, "connect", side_effect=fail if phase == "auth" else None,
+                                   return_value=(None, None)),
+                      patch.object(worker, "Allocation", return_value=backend)):
+                    self.assertEqual(worker.stop_owned_vm("own-vm", None), expected)
+                if phase != "stop":
+                    backend.stop.assert_not_called()
+
+    def test_invalid_oauth_config_reports_release_auth_failure(self):
+        for exc in (json.JSONDecodeError("invalid JSON", "", 0),
+                    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte")):
+            with (self.subTest(type=type(exc).__name__),
+                  patch.object(worker, "connect", side_effect=exc),
+                  patch.object(worker, "Allocation") as allocator):
+                self.assertEqual(worker.stop_owned_vm("own-vm", None), worker.STOP_AUTH)
+                allocator.assert_not_called()
 
     def test_stop_retries_transient_preflight_failures(self):
         backend = Mock()
@@ -429,6 +484,23 @@ class Protocol(unittest.TestCase):
         self.assertEqual([item.args[0] for item in sleep.call_args_list], [.5, .5])
         self.assertEqual(backend.stop.call_args.args, ("own-vm",))
         self.assertEqual(backend.stop.call_count, 1)
+
+    def test_slow_auth_does_not_use_entire_ownership_lookup_window(self):
+        now = 0
+        backend = Mock()
+        backend.assignments.return_value = {"own-vm"}
+
+        def connect():
+            nonlocal now
+            now = 3.1
+            return None, None
+
+        with (patch.object(worker, "monotonic", side_effect=lambda: now),
+              patch.object(worker, "connect", side_effect=connect),
+              patch.object(worker, "Allocation", return_value=backend)):
+            self.assertEqual(worker.stop_owned_vm("own-vm", None), 0)
+        backend.assignments.assert_called_once_with(timeout=2)
+        backend.stop.assert_called_once_with("own-vm", timeout=9.9)
 
     def test_cancellation_does_not_reconcile_before_server_holdoff(self):
         backend = worker.Allocation(None, "NONE", "DEFAULT", False)
@@ -502,7 +574,7 @@ class Protocol(unittest.TestCase):
                           patch.object(cli, "cancel_footer")):
                         self.assertEqual(cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None,
                                                      (), {}, False, False, store), 130)
-                    stop.assert_awaited_once_with("fixture-vm", grant, debug=False)
+                    stop.assert_awaited_once_with("fixture-vm", grant)
                     stop.assert_called_once()
 
 

@@ -3,46 +3,30 @@ import asyncio
 import json
 import re
 import subprocess as sp
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from importlib.resources import files
-from os import SEEK_END
 from signal import SIGHUP, SIGINT, SIGTERM, SIG_IGN, getsignal, signal
-from tempfile import TemporaryFile
 
-from .allocation import AllocationError, colab_python, write_diagnostic, write_diagnostics
+from .allocation import AllocationError, colab_python, write_diagnostic
+from .allocation_worker import STOP_DETAILS
 from .async_scope import cancel_active
-from .diagnostics import outcome, safe_subprocess_details
+from .diagnostics import outcome
 
 
-async def stop_vm(endpoint, grant, *, debug=False):
+async def stop_vm(endpoint, grant):
     script = str(files("oncolab").joinpath("allocation_worker.py"))
-    errors = None
-    if debug:
-        # Diagnostics must not prevent the stop attempt (e.g. /tmp is full).
-        with suppress(OSError):
-            errors = TemporaryFile()
-    with errors if errors is not None else nullcontext():
-        proc = await asyncio.create_subprocess_exec(
-            *colab_python(), "-I", script, "--stop", endpoint, stdin=sp.PIPE,
-            stdout=sp.DEVNULL, stderr=errors if errors is not None else sp.DEVNULL, start_new_session=True,
-        )
-        try:
-            await asyncio.wait_for(proc.communicate((grant or "").encode()), timeout=14)
-        except (TimeoutError, asyncio.CancelledError):
-            with suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
-            raise
-        finally:
-            if debug and proc.returncode:
-                details = ()
-                if errors is not None:
-                    with suppress(OSError):
-                        end = errors.seek(0, SEEK_END)
-                        errors.seek(max(0, end - 16_384))
-                        details = safe_subprocess_details(errors.read(16_384).decode(errors="replace"))
-                write_diagnostics((f"  Colab release worker exited with status {proc.returncode}", *details))
-        return proc.returncode
+    proc = await asyncio.create_subprocess_exec(
+        *colab_python(), "-I", script, "--stop", endpoint, stdin=sp.PIPE,
+        stdout=sp.DEVNULL, stderr=sp.DEVNULL, start_new_session=True,
+    )
+    try:
+        await asyncio.wait_for(proc.communicate((grant or "").encode()), timeout=14)
+    except (TimeoutError, asyncio.CancelledError):
+        with suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        raise
+    return proc.returncode
 
 
 class VMSession:
@@ -88,16 +72,23 @@ class VMSession:
                 return
             endpoint, grant = self.record
             self.unconfirmed = True
+            detail = "Invalid release credentials"
             if grant is None or isinstance(grant, str) and re.fullmatch(r"[0-9a-f]{64}", grant):
                 try:
-                    status = asyncio.run(stop_vm(endpoint, grant, debug=self.debug))
+                    status = asyncio.run(stop_vm(endpoint, grant))
                     self.unconfirmed = status != 0
+                    reason = STOP_DETAILS.get(status, "Could not open the release worker" if status == 2
+                                              else "Unexpected worker exit")
+                    detail = f"Worker status {status}: {reason}"
+                except TimeoutError:
+                    detail = "Release worker timed out"
                 except (AllocationError, OSError) as exc:
-                    if self.debug:
-                        write_diagnostic(f"  Colab release worker: {type(exc).__name__}")
+                    detail = f"Could not start or wait for the release worker ({type(exc).__name__})"
             if self.unconfirmed:
                 write_diagnostic(outcome("VM release unconfirmed",
                                          f"Could not verify that VM {endpoint!r} stopped.", color=self.color))
+                if self.debug:
+                    write_diagnostic(f"  {detail}")
         finally:
             for number, handler in self.handlers.items():
                 signal(number, handler)

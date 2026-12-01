@@ -63,4 +63,4 @@ before running it again.
 `[VM release unconfirmed]` means oncolab could not verify release. Check
 the exact VM ID from the message in Colab's Manage sessions view and stop
 it there if it is still assigned. With `--debug`, oncolab also reports
-the release worker status and sanitized error details.
+the release worker status and a safe failure category.

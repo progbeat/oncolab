@@ -17,6 +17,19 @@ API = "https://colab.research.google.com/tun/m"
 LOGIN = "No usable Colab credentials. Run 'colab sessions' in a terminal to sign in."
 
 
+# The worker runs as a standalone script in the Colab CLI environment.
+# Use fixed exit codes, not its stderr, to transport release diagnostics.
+# Leave 1 and 2 for interpreter and unhandled failures.
+STOP_INVALID, STOP_AUTH, STOP_LOOKUP, STOP_NOT_VISIBLE, STOP_UNCONFIRMED = range(20, 25)
+STOP_DETAILS = {
+    STOP_INVALID: "Invalid release request",
+    STOP_AUTH: "Could not load Colab credentials",
+    STOP_LOOKUP: "Could not look up the VM under the current Colab account",
+    STOP_NOT_VISIBLE: "Stop not attempted: VM is not visible under the current Colab account",
+    STOP_UNCONFIRMED: "The release request or verification did not confirm that the VM stopped",
+}
+
+
 class Failure(Exception):
     def __init__(self, message, *, retry=False, delay=0, uncertain=False, detail=None, retry_after_hint=False):
         super().__init__(message)
@@ -178,7 +191,8 @@ class Allocation:
             # An explicit throttling response refuses this stop; it is not
             # an ambiguous write failure. Retry only inside the release deadline.
             release_request = path == "/assignments" or path.startswith("/unassign/")
-            can_retry = code in retry_details or (code == 429 and release_request)
+            reconciling = method == "GET" and path == "/assign" and self.uncertain
+            can_retry = code in retry_details or (code == 429 and (release_request or reconciling))
             raise Failure(f"HTTP {code}: {reason}", retry=can_retry,
                           delay=delay, retry_after_hint=show_holdoff and bool(delay),
                           uncertain=method == "POST" and code >= 500, detail=retry_details.get(code))
@@ -383,17 +397,29 @@ def stop_owned_vm(endpoint, grant):
     # Leave time to send the stop and confirm it within the parent's 14s
     # limit. Only these side-effect-free preflight checks can be retried here.
     started = monotonic()
-    preflight_deadline = started + 3
-    session, writer = retry_stop_preflight(lambda _: connect(), preflight_deadline)
+    release_deadline = started + 13
+    try:
+        session, writer = retry_stop_preflight(lambda _: connect(), started + 3)
+    except (Failure, OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return STOP_AUTH
     backend = Allocation(session, "NONE", "DEFAULT", False, write_session=writer)
     # With a changed or missing grant, require positive evidence that
     # this exact VM is visible to these credentials before stopping it.
-    if not grant or release_grant(session) != grant:
-        assignments = retry_stop_preflight(
-            lambda remaining: backend.assignments(timeout=min(2, remaining)), preflight_deadline)
-        if endpoint not in assignments:
-            return 1
-    backend.stop(endpoint, timeout=min(10, max(0, started + 13 - monotonic())))
+    try:
+        if not grant or release_grant(session) != grant:
+            # Authentication may finish late. Give ownership lookup its own
+            # window, while reserving time for the stop and verification.
+            lookup_deadline = min(monotonic() + 3, release_deadline - 5.5)
+            assignments = retry_stop_preflight(
+                lambda remaining: backend.assignments(timeout=min(2, remaining)), lookup_deadline)
+            if endpoint not in assignments:
+                return STOP_NOT_VISIBLE
+    except (Failure, OSError):
+        return STOP_LOOKUP
+    try:
+        backend.stop(endpoint, timeout=min(10, max(0, release_deadline - monotonic())))
+    except (Failure, OSError):
+        return STOP_UNCONFIRMED
     return 0
 
 
@@ -401,18 +427,8 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--stop":
         endpoint, grant = sys.argv[2], sys.stdin.read(65)
         if not valid_endpoint(endpoint) or (grant and not re.fullmatch(r"[0-9a-f]{64}", grant)):
-            return 1
-        try:
-            return stop_owned_vm(endpoint, grant)
-        except (Failure, OSError) as exc:
-            # Emit only a safe failure type and traceback locations, never the
-            # exception payload, request URL, or response.
-            from traceback import extract_tb
-            kind = "ReleaseRequestError" if isinstance(exc, Failure) else type(exc).__name__
-            print(f"{kind}:", file=sys.stderr)
-            for frame in extract_tb(exc.__traceback__):
-                print(f'  File "{frame.filename}", line {frame.lineno}, in {frame.name}', file=sys.stderr)
-            return 1
+            return STOP_INVALID
+        return stop_owned_vm(endpoint, grant)
     store, name, accelerator, variant, high_mem, attempts, debug, timeout, backoff = sys.argv[1:]
     backend = None
     status = 1

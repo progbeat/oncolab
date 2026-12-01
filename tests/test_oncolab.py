@@ -879,7 +879,7 @@ target = "/mnt/work"
                                              False, False, store), 255)
             launch.assert_called_once()
             stop.assert_called_once()
-            stop.assert_awaited_once_with("original-vm", "a" * 64, debug=False)
+            stop.assert_awaited_once_with("original-vm", "a" * 64)
 
     def test_signal_at_async_phase_return_prevents_command_dispatch(self):
         import asyncio
@@ -912,7 +912,7 @@ target = "/mnt/work"
                                          None, None, (), {}, False, False, store)
                 self.assertFalse(dispatched)
                 self.assertEqual(result, 128 + number)
-                stop.assert_awaited_once_with("own-vm", "a" * 64, debug=False)
+                stop.assert_awaited_once_with("own-vm", "a" * 64)
 
     def test_signal_at_vm_scope_exit_does_not_skip_release(self):
         import signal
@@ -942,7 +942,7 @@ target = "/mnt/work"
                         sys.settrace(previous)
                 self.assertTrue(delivered)
                 self.assertEqual(result, 128 + number)
-                stop.assert_awaited_once_with("own-vm", "a" * 64, debug=False)
+                stop.assert_awaited_once_with("own-vm", "a" * 64)
 
     def test_interrupted_ssh_restores_the_local_terminal_mode(self):
         import pty
@@ -1018,7 +1018,7 @@ target = "/mnt/work"
                 self.assertTrue(started.wait(1))
                 return 255, b"Control master terminated unexpectedly", False
 
-            def stop_vm(*_, **_options):
+            def stop_vm(*_):
                 stop_called.set()
                 return 0
 
