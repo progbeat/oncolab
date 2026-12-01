@@ -14,12 +14,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from oncolab.cli import call_with_upload, upload
 from oncolab.config import ConfigError, plan
 from oncolab.copy import copy_plan, notify_failure, publish, publish_result, receive_archive, send_archive
-from oncolab.remote import setup_all, wait_copy
+from oncolab.remote import Lifecycle, setup_all, wait_copy
 
 
 class Copy(unittest.TestCase):
@@ -469,8 +469,10 @@ class CopySetup(unittest.IsolatedAsyncioTestCase):
                     return await command()
                 return subprocess.CompletedProcess([], 0)
 
-            self.assertEqual(await asyncio.wait_for(
-                setup_all(failed, {"setup": steps, "copy_result": str(marker)}, None), 2), 1)
+            with patch.object(Lifecycle, "write_setup_output", new_callable=AsyncMock) as report:
+                self.assertEqual(await asyncio.wait_for(
+                    setup_all(failed, {"setup": steps, "copy_result": str(marker)}, None), 2), 1)
+            report.assert_awaited_once_with("[Setup failed] Copying files… (exit 1).")
 
     async def test_copy_creates_the_workdir_or_its_parent_before_setup(self):
         original = Path.cwd()

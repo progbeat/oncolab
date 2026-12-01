@@ -60,16 +60,6 @@ class Diagnostics:
     def __init__(self):
         self.remaining = DIAGNOSTIC_SECONDS
 
-    def write(self, data):
-        from time import monotonic
-
-        if self.remaining > 0:
-            started = monotonic()
-            if diagnostic_bytes(data, deadline=started + self.remaining):
-                self.remaining -= monotonic() - started
-            else:
-                self.remaining = 0
-
     async def write_async(self, data):
         from time import monotonic
 

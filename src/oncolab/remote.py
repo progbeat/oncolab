@@ -458,7 +458,6 @@ class Lifecycle:
         self.services = {}
         self.setup_output = None
         self.diagnostics = Diagnostics()
-        self.setup_sink = None
 
     def configure_environment(self, mounts, profile):
         self.profile_environment = profile
@@ -472,9 +471,7 @@ class Lifecycle:
         self.environment = self.inherited_environment | self.setup_environment
 
     async def write_setup_output(self, data):
-        if self.setup_sink is not None:
-            await self.setup_sink(data)
-        elif self.setup_output is not None:
+        if self.setup_output is not None:
             self.setup_output.append(data)
         else:
             await self.diagnostics.write_async(data if isinstance(data, bytes) else (data + "\n").encode())
@@ -731,8 +728,7 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
                         transcript.extend(safe_subprocess_details(text))
                 else:
                     transcript.extend(data for data in (result.stdout, result.stderr) if data)
-                if name != "copy":  # The local transfer reports its concrete error.
-                    transcript.append(remote_outcome("Setup failed", f"{description} (exit {result.returncode})."))
+                transcript.append(remote_outcome("Setup failed", f"{description} (exit {result.returncode})."))
                 # Publishing the result to its dependents never waits for
                 # this or another job's diagnostic output.
                 if transcript:

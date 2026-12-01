@@ -262,7 +262,7 @@ class ManagedGroup:
                 break
             except OSError as exc:
                 last_error = exc
-                # Match execvp: a later executable can win even if an
+                # Match Python's subprocess lookup: a later executable can win even if an
                 # earlier candidate was present but could not be executed.
                 if first_useful_error is None and not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
                     first_useful_error = exc

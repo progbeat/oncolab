@@ -493,7 +493,7 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
         async def run(label, _):
             return subprocess.CompletedProcess([], 7, label.encode() + b" stdout", label.encode() + b" stderr")
 
-        lifecycle.setup_sink = sink
+        lifecycle.write_setup_output = sink
         setup = {name: {"description": name, "argv": ["true"], "needs": []} for name in ("left", "right")}
         self.assertEqual(await remote.setup_all(run, {"setup": setup}, None, lifecycle), 7)
         self.assertEqual(len(output), 6)
@@ -518,7 +518,7 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
             await writing.wait()
             raise FileNotFoundError("second command")
 
-        lifecycle.setup_sink = sink
+        lifecycle.write_setup_output = sink
         setup = {name: {"description": name, "argv": ["true"], "needs": []} for name in ("failed", "missing")}
         with self.assertRaisesRegex(FileNotFoundError, "second command"):
             await remote.setup_all(run, {"setup": setup}, None, lifecycle)
@@ -557,7 +557,7 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
                 finally:
                     peer_finished.set()
 
-        lifecycle.setup_sink = report
+        lifecycle.write_setup_output = report
         drive = Mock(seal=sealed.set, start=lambda: wait_forever(daemon),
                      rc=AsyncMock(side_effect=RuntimeError("rclone stopped")))
         drive.socket.exists.return_value = cancel
