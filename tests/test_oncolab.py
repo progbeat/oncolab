@@ -1599,9 +1599,81 @@ target = "/mnt/work"
         self.assertEqual(status, 7)
         complete.assert_awaited_once_with(True, 2)
 
+    def test_interrupted_ssh_timing_ends_at_bootstrap(self):
+        async def exercise(cancel_stage):
+            now = interruptions = 0
+            after_backoff = cancel_stage == "after backoff"
+            during_backoff = cancel_stage == "during backoff"
+            rejection = b"mux_client_request_session: session request failed: Session open refused by peer"
+
+            async def bootstrap(*args, **kwargs):
+                nonlocal now
+                now = 2
+                return subprocess.CompletedProcess([], 0)
+
+            async def launch(*args, **kwargs):
+                nonlocal now
+                now = 42
+                if cancel_stage == "admission":
+                    raise asyncio.CancelledError
+                return 255, rejection, True
+
+            async def cleanup(*args, **kwargs):
+                nonlocal now
+                now = 47 if now == 42 else 57
+                if cancel_stage == "cleanup":
+                    raise asyncio.CancelledError
+                return 0
+
+            def check_interrupted():
+                nonlocal now, interruptions
+                if now == 47 and not during_backoff:
+                    interruptions += 1
+                    if interruptions == (3 if after_backoff else 2 if cancel_stage == "at retry boundary" else 1):
+                        if after_backoff:
+                            now = 48
+                        raise asyncio.CancelledError
+
+            async def cancel_wait(_delay):
+                nonlocal now
+                now = 48
+                raise asyncio.CancelledError
+
+            real_step = cli.run_step
+
+            async def step(label, command, *args, **kwargs):
+                nonlocal now
+                if during_backoff and label() == cli.WAITING:
+                    try:
+                        with patch.object(cli.asyncio, "sleep", side_effect=cancel_wait):
+                            return await command()
+                    finally:
+                        now = 57
+                return await real_step(label, command, *args, **kwargs)
+
+            args = SimpleNamespace(timings=True, attempts=2, retry_backoff=.001 if after_backoff or during_backoff else 0,
+                                   forward_agent=False, debug=False)
+            config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
+            with (connected_ssh(cleanup=cleanup), patch.object(cli, "bootstrap_ssh", side_effect=bootstrap),
+                  patch.object(cli, "monotonic", side_effect=lambda: now), patch.object(cli, "run_step", side_effect=step),
+                  patch.object(cli, "call_command_ssh", side_effect=launch),
+                  patch.object(cli, "diagnostic_bytes_async", new_callable=AsyncMock) as output):
+                with self.assertRaises(asyncio.CancelledError):
+                    await cli.retry_ssh("test", args, config, None, None, ["true"], [], {},
+                                        False, False, None, Event(), check_interrupted=check_interrupted)
+            output.assert_awaited_once()
+            expected = b"48.0s" if during_backoff else b"47.0s" if after_backoff else b"2.0s"
+            self.assertEqual(output.await_args.args[0].split()[-1], expected)
+
+        for cancel_stage in ("admission", "cleanup", "before retry", "at retry boundary", "after backoff", "during backoff"):
+            with self.subTest(cancel_stage=cancel_stage):
+                asyncio.run(exercise(cancel_stage))
+
     def test_named_setup_copy_only_reports_failures_from_kept_ssh_attempts(self):
         async def exercise(case):
             interrupted = case == "interrupted-refusal"
+            cancelled_in_ssh = case == "cancelled-in-ssh"
+            signalled = case == "signalled-after-refusal"
             refused = interrupted or case == "refused"
             attempted = Event()
             copies = [(Path("/cli-source"), "/content/cli-target")] if case == "cli-copy" else []
@@ -1637,7 +1709,10 @@ target = "/mnt/work"
                 if case == "runner":
                     await asyncio.wait_for(reported.wait(), 2)
                     peer.write.assert_called_once_with(b"1")
-                return attempts.pop(0)
+                if cancelled_in_ssh:
+                    log.write_bytes(rejection)
+                    raise asyncio.CancelledError
+                return (-15, rejection, True) if signalled else attempts.pop(0)
 
             reported = asyncio.Event()
 
@@ -1656,20 +1731,24 @@ target = "/mnt/work"
                   patch.object(cli, "write_diagnostic_async", side_effect=write_report) as report):
                 run = cli.retry_ssh("test", args, config, None, None, ["true"], copies, task_copies,
                                     interrupted, False, None, attempted)
-                if interrupted:
+                if interrupted or cancelled_in_ssh:
                     with self.assertRaises(asyncio.CancelledError):
                         await run
                     self.assertFalse(attempted.is_set())
                     report.assert_not_awaited()
+                    self.assertEqual(ssh.await_count, 1)
                     return
                 status = await run
-            self.assertEqual((status, ssh.await_count), (0, 2) if refused else (1, 1))
-            if refused:
+            self.assertEqual((status, ssh.await_count), (0, 2) if refused else (-15 if signalled else 1, 1))
+            if signalled:
+                self.assertFalse(attempted.is_set())
+            if refused or signalled:
                 report.assert_not_awaited()
             else:
                 report.assert_awaited_once_with("[Copy failed] could not start copy broker")
 
-        for case in ("refused", "interrupted-refusal", "kept", "cli-copy", "admitted", "runner"):
+        for case in ("refused", "interrupted-refusal", "cancelled-in-ssh", "signalled-after-refusal",
+                     "kept", "cli-copy", "admitted", "runner"):
             with self.subTest(case=case):
                 asyncio.run(exercise(case))
 

@@ -761,7 +761,8 @@ async def reverse_port(ssh, target, port):
 
 async def run_session(name, config, rclone_ini, known_hosts, command, forward, terminal, color, attempted, *,
                 copies=(), task_copies=None, store=None, debug=False, connect_label=CONNECTING, unclaimed=None, timings=False, finish_connect=None,
-                volumes=None, transfers=None, on_remote_exit=None, check_interrupted=lambda: None):
+                volumes=None, transfers=None, on_remote_exit=None, check_interrupted=lambda: None,
+                on_connect_end=lambda _when: None):
     proxy, identity, public = ssh_options(name, store)
     target = "root@colab-runtime"
     drive_stage = "/dev/shm/oncolab-" + secrets.token_hex(12)
@@ -891,6 +892,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         channels = CopyChannels() if sources or groups else None
         transfer = task_upload = None
         normal_release = False
+        connected_at = None
 
         async def close_master():
             try:
@@ -902,8 +904,6 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                         unclaimed.update(pending)
             finally:
                 await ssh_cleanup([*ssh, "-O", "exit", target])
-
-        resources.push_async_callback(lambda: finish_ssh_cleanup(close_master()))
 
         def stop_transfers():
             if volumes:
@@ -930,14 +930,21 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 volumes.dispatched = False
 
         async def connect():
-            connected = await bootstrap_ssh([*ssh, *connect_options, target, stage], staged_input)
+            nonlocal connected_at
             check_interrupted()
-            if not connected.returncode and volumes:
-                config["setup"] = await volumes.setup(
-                    lambda port: reverse_port(ssh, target, port), config["setup"], drive_stage + "-volumes",
-                    conditional="setup_roots" in config,
-                )
-            return connected
+            resources.push_async_callback(lambda: finish_ssh_cleanup(close_master()))
+            try:
+                connected = await bootstrap_ssh([*ssh, *connect_options, target, stage], staged_input)
+                check_interrupted()
+                if not connected.returncode and volumes:
+                    config["setup"] = await volumes.setup(
+                        lambda port: reverse_port(ssh, target, port), config["setup"], drive_stage + "-volumes",
+                        conditional="setup_roots" in config,
+                    )
+                return connected
+            finally:
+                connected_at = monotonic()
+                on_connect_end(connected_at)
 
         try:
             with without_echo(terminal_connect):
@@ -958,7 +965,6 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             # CLI copies can publish before the runner starts. Named setup
             # copies cannot: the broker waits for a request from the runner.
             retry_payload = not sources
-            connected_at = monotonic()
             ssh_log = Path(tmp) / "payload-ssh.log"
             runner_acknowledged = False
             deferred_failure = None
@@ -1008,15 +1014,18 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             try:
                 status, ssh_error, refused = await call_command_ssh(argv, ssh_log, transfer, terminal=tty == "-t")
             except asyncio.CancelledError:
-                if timings and b"master session id:" in log_tail(ssh_log):
+                log = log_tail(ssh_log)
+                if retry_payload and (session_open_refused(log) or control_master_unavailable(log)):
+                    refuse_dispatch()
+                if timings and b"master session id:" in log:
                     await finish_ssh(True)
                 raise
-            command_channel_missing = refused or status == 255 and control_master_unavailable(ssh_error)
-            if retry_payload and status == 255 and command_channel_missing:
+            if retry_payload and (refused or control_master_unavailable(ssh_error)):
                 refuse_dispatch()
-                if handoff:
-                    await erase_remote_handoff()
-                raise SSHBootstrapError(status, ssh_error, stopped_at=connected_at)
+                if status == 255:
+                    if handoff:
+                        await erase_remote_handoff()
+                    raise SSHBootstrapError(status, ssh_error)
             remote_exit = not refused and ssh_exit_confirmed(status, ssh_error)
             if timings or not live_payload:
                 await finish_ssh(remote_exit or b"master session id:" in ssh_error)
@@ -1055,10 +1064,6 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             # an orderly launch. Recover this VM before joining host I/O.
             normal_release = remote_exit and not local_failure
             return status
-        except SSHBootstrapError as exc:
-            if exc.stopped_at is None:
-                exc.stopped_at = monotonic()
-            raise
         finally:
             if summary_reader is not None:
                 summary_reader.cancel()
@@ -1162,8 +1167,7 @@ def staging_error(text):
 
 
 class SSHBootstrapError(Exception):
-    def __init__(self, status, stderr, *, retry=None, stopped_at=None):
-        self.stopped_at = stopped_at
+    def __init__(self, status, stderr, *, retry=None):
         self.status = status
         self.stderr = stderr
         text = (stderr or b"").decode(errors="replace")
@@ -1311,14 +1315,20 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
     number = 0
     started = monotonic()
     timing_output = None
+    connect_end = None
+
+    def record_connect_end(when):
+        nonlocal connect_end
+        connect_end = when
 
     async def finish_connect(ok, connected_at=None):
         nonlocal timing_output
         if not args.timings:
             return
         if timing_output is None:
+            end = connect_end if connected_at is None else connected_at
             rows = completed_rows(
-                [(0, CONNECTING, started, monotonic() if connected_at is None else connected_at)],
+                [(0, CONNECTING, started, monotonic() if end is None else end)],
                 labels, color, failed=not ok)
             timing_output = asyncio.create_task(diagnostic_bytes_async(rows))
         # The setup-summary reader and the launcher's finally both call
@@ -1339,12 +1349,13 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
                                    connect_label=connection, unclaimed=unclaimed, timings=args.timings, finish_connect=finish_connect,
                                    **({"volumes": volumes} if volumes else {}),
                                    **({"transfers": transfers} if transfers is not None else {}),
-                                   on_remote_exit=on_remote_exit, check_interrupted=check_interrupted)
+                                   on_remote_exit=on_remote_exit, check_interrupted=check_interrupted,
+                                   on_connect_end=record_connect_end)
             except SSHBootstrapError as exc:
                 if attempted.is_set():
                     raise
                 if not exc.retry or (args.attempts and number >= args.attempts):
-                    await finish_connect(False, exc.stopped_at)
+                    await finish_connect(False)
                     await show_ssh_error(exc.stderr, args.debug, status=exc.status)
                     return exc.status
                 delay = min(120, args.retry_backoff * 2 ** min(number - 1, 16))
@@ -1353,7 +1364,11 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
                     wait.state = (WAITING, reason, monotonic() + delay, prefix)
 
                     async def backoff():
-                        await asyncio.sleep(delay)
+                        check_interrupted()
+                        try:
+                            await asyncio.sleep(delay)
+                        finally:
+                            record_connect_end(monotonic())
 
                     with without_echo(terminal):
                         await run_step(wait, backoff, terminal, color, labels=labels)
