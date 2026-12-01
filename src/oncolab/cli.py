@@ -648,23 +648,26 @@ async def read_setup_summary(path, labels, color, finish_connect=None):
         try:
             stream, peer = await asyncio.open_unix_connection(path, limit=16 * 1024 * 1024)
             try:
-                raw = await stream.readuntil(b"\n")
-                rows = json.loads(raw)
-                if not isinstance(rows, list) or any(
-                    not isinstance(row, list) or len(row) != 4 or type(row[0]) is not int or row[0] not in (0, 2)
-                    or not isinstance(row[1], str)
-                    or any(type(n) not in (int, float) or not math.isfinite(n) for n in row[2:])
-                    or row[2] > row[3] for row in rows
-                ):
-                    return
-                try:
-                    if finish_connect is not None:
-                        await finish_connect(True)
-                    await diagnostic_bytes_async(completed_rows(rows, labels, color))
-                finally:
-                    peer.write(b"1")
-                    await peer.drain()
-                return
+                while True:
+                    rows = json.loads(await stream.readuntil(b"\n"))
+                    if rows is not None and (not isinstance(rows, list) or any(
+                        not isinstance(row, list) or len(row) != 4 or type(row[0]) is not int or row[0] not in (0, 2)
+                        or not isinstance(row[1], str)
+                        or any(type(n) not in (int, float) or not math.isfinite(n) for n in row[2:])
+                        or row[2] > row[3] for row in rows
+                    )):
+                        return
+                    try:
+                        if finish_connect is not None:
+                            await finish_connect(True)
+                            finish_connect = None
+                        if rows is not None:
+                            await diagnostic_bytes_async(completed_rows(rows, labels, color))
+                    finally:
+                        peer.write(b"1")
+                        await peer.drain()
+                    if rows is not None:
+                        return
             finally:
                 peer.close()
                 await peer.wait_closed()
@@ -898,18 +901,18 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             retry_payload = not (sources or groups)
             connected_at = monotonic()
 
-            async def finish_headless(ok):
-                if not live_payload and finish_connect is not None:
+            async def finish_ssh(ok):
+                if finish_connect is not None:
                     await finish_connect(ok, connected_at)
 
-            if live_payload and finish_connect is not None:
-                await finish_connect(True)  # Print before handing the terminal to SSH.
-            handoff = live_payload and await show_remote_handoff(color)
+            if live_payload and not timings and finish_connect is not None:
+                await finish_connect(True)
+            handoff = live_payload and not timings and await show_remote_handoff(color)
             if local_summary:
                 summary_reader = asyncio.create_task(read_setup_summary(
-                    local_summary, labels, color, finish_headless))
-            if handoff:
-                config["terminal_handoff"] = STARTING_RUNNER
+                    local_summary, labels, color, finish_ssh))
+            if handoff or live_payload and timings:
+                config["terminal_handoff" if handoff else "terminal_idle"] = STARTING_RUNNER
             payload = shlex.join(["uv", "run", "--no-project", "python3", "-c", remote,
                                   drive_stage, str(int(color)), json.dumps(config), *command])
             # No replay after dispatch becomes possible: a lost mux response
@@ -929,17 +932,19 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             status, ssh_error, refused = await call_command_ssh(
                 argv, ssh_log, transfer, terminal=tty == "-t",
             )
-            if retry_payload and status == 255 and (refused or control_master_unavailable(ssh_error)):
+            command_channel_missing = refused or status == 255 and control_master_unavailable(ssh_error)
+            if retry_payload and status == 255 and command_channel_missing:
                 if handoff:
                     await erase_remote_handoff()
                 refuse_dispatch()
                 raise SSHBootstrapError(status, ssh_error)
-            await finish_headless(not refused)
+            remote_exit = not refused and ssh_exit_confirmed(status, ssh_error)
+            if timings or not live_payload:
+                await finish_ssh(remote_exit or b"master session id:" in ssh_error)
             if handoff and refused:
                 await erase_remote_handoff()
             if status == 255 and (error := ssh_transport_error(ssh_error)):
                 await show_ssh_error(error, debug)
-            remote_exit = not refused and ssh_exit_confirmed(status, ssh_error)
             wait_for_copies = status == 0
             if wait_for_copies:
                 pending.clear()

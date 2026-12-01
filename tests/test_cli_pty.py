@@ -135,7 +135,7 @@ if "-T" in argv:
 assert "-t" in argv and os.isatty(0)
 root = Path(os.environ["XDG_CONFIG_HOME"])
 # The delay ends only when the terminal reader observes the indicator.
-while not (root / "finish-bootstrap").exists():
+while not os.environ.get("TEST_TTY_TIMINGS") and not (root / "finish-bootstrap").exists():
     time.sleep(.02)
 if os.environ.get("TEST_TTY_START_FAILURE"):
     print("oops", file=sys.stderr)
@@ -233,7 +233,7 @@ raise SystemExit(namespace["main"]())
     def test_serial_retries_only_confirmed_control_socket_loss(self):
         for mode, budget, count, status, marker in (
             ("missing", 2, 2, 0, "✓"), ("stale", 2, 2, 0, "✓"),
-            ("stale", 1, 1, 255, "✗"), ("ambiguous", 2, 1, 255, "✓"),
+            ("stale", 1, 1, 255, "✗"), ("ambiguous", 2, 1, 255, "✗"),
         ):
             with self.subTest(mode=mode, budget=budget), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -248,6 +248,23 @@ raise SystemExit(namespace["main"]())
                 self.assertEqual(result.stderr.count("Connecting via SSH…".encode()), 1, result.stderr)
                 self.assertEqual(result.stdout, b"done\n" if not status else b"")
                 self.assertEqual((root / "released").exists(), status != 0)
+
+    def test_interactive_ssh_timing_reports_refused_and_unconfirmed_entry(self):
+        for mode in ("stale", "ambiguous"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                oncolab, env = self.fake_commands(root)
+                env.update(TEST_SERIAL_RETRY=mode, COLAB_CLI_RETRY_BACKOFF="0")
+                master, slave = pty.openpty()
+                try:
+                    result = subprocess.run([oncolab, "--timings", "--attempts", "1", "--", "true"], env=env,
+                                            stdin=slave, stdout=slave, stderr=subprocess.PIPE, timeout=12)
+                finally:
+                    os.close(slave)
+                    os.close(master)
+                self.assertEqual(result.returncode, 255, result.stderr)
+                self.assertEqual(result.stderr.count("Connecting via SSH…".encode()), 1)
+                self.assertIn("✗ Connecting via SSH…".encode(), result.stderr)
 
     def test_serial_does_not_retry_after_independent_copy_publishes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -491,6 +508,7 @@ raise SystemExit(namespace["main"]())
                 if outcome == "success":
                     env.update(TEST_SSH_AUTH_PROMPT="1", HOME=str(root), PYTHONIOENCODING="ascii")
                 if outcome == "timings":
+                    env["TEST_TTY_TIMINGS"] = "1"
                     import socket
 
                     with socket.socket(socket.AF_UNIX) as probe:
@@ -547,7 +565,8 @@ raise SystemExit(namespace["main"]())
                         self.fail(f"PTY timed out: {output!r}")
                     _, status = os.waitpid(pid, 0)
                     pid = None
-                    self.assertTrue(saw_handoff, output)
+                    if outcome != "timings":
+                        self.assertTrue(saw_handoff, output)
                     expected = {"success": 0, "failure": 7, "interrupt": 130, "raw": 19,
                                 "setup-failure": 7, "timings": 0}[outcome]
                     self.assertEqual(os.waitstatus_to_exitcode(status), expected, output)

@@ -190,9 +190,15 @@ completed_steps([(0, "Setting up…", 0, 2), (2, "Mounting Drive…", 1, 2)],
             with patch("sys.stderr", stderr), contextmanager(setup_summary_socket)(path) as send:
                 async def transcript():
                     async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
-                        tasks.create_task(read_setup_summary(path, ["Setting up…"], False))
+                        async def connected(ok):
+                            self.assertTrue(ok)
+                            stderr.write("connected\n")
+
+                        tasks.create_task(read_setup_summary(path, ["Setting up…"], False, connected))
+                        await send(None)
+                        self.assertEqual(stderr.getvalue(), "connected\n")
                         await send([(0, "Setting up…", 0, 2)])
-                        self.assertRegex(stderr.getvalue(), r"^✓ Setting up… +2\.0s\n$")
+                        self.assertRegex(stderr.getvalue(), r"^connected\n✓ Setting up… +2\.0s\n$")
 
                 asyncio.run(transcript())
             self.assertFalse(os.path.exists(path))

@@ -182,7 +182,7 @@ def setup_summary_socket(path):
     import socket
     from contextlib import suppress
 
-    listener = None
+    listener = peer = None
     bound = False
     try:
         if path:
@@ -199,20 +199,26 @@ def setup_summary_socket(path):
                 listener = None
 
         async def send(rows):
-            if listener is not None:
-                loop = asyncio.get_running_loop()
-                with suppress(OSError):
+            nonlocal peer
+            if listener is None:
+                return
+            loop = asyncio.get_running_loop()
+            try:
+                if peer is None:
                     async with asyncio.timeout(1):
                         peer, _ = await loop.sock_accept(listener)
-                    with peer:
-                        async with asyncio.timeout(.5):
-                            await loop.sock_sendall(peer, json.dumps(rows).encode() + b"\n")
-                        # Do not release a command into a stale frame.
-                        async with asyncio.timeout(.5):
-                            await loop.sock_recv(peer, 1)
+                async with asyncio.timeout(.5):
+                    await loop.sock_sendall(peer, json.dumps(rows).encode() + b"\n")
+                    await loop.sock_recv(peer, 1)
+            except OSError:
+                if peer is not None:
+                    peer.close()
+                    peer = None
 
         yield send if path else None
     finally:
+        if peer is not None:
+            peer.close()
         if listener is not None:
             listener.close()
         if bound:
@@ -235,6 +241,10 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
         send_summary = outer.enter_context(contextmanager(setup_summary_socket)(summary_path)) if summary_path else None
         bar = None
         if live:
+            # The forwarded timing stream can confirm that SSH actually
+            # entered the runner before we render setup on its terminal.
+            if send_summary is not None:
+                await send_summary(None)
             from prompt_toolkit.filters import Condition
             from prompt_toolkit.layout import ConditionalContainer, Dimension, FormattedTextControl, HSplit, Window
             from prompt_toolkit.utils import get_cwidth

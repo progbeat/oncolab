@@ -18,7 +18,7 @@ from asyncio.subprocess import DEVNULL
 from contextlib import asynccontextmanager, redirect_stderr
 from functools import partial
 from pathlib import Path
-from signal import SIGHUP, SIGINT, SIGTERM, SIGTTOU, SIG_IGN, signal
+from signal import SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTTOU, SIG_IGN, signal
 from tempfile import TemporaryFile
 
 if __package__:
@@ -475,7 +475,7 @@ class Lifecycle:
             await self.diagnostics.write_async(data if isinstance(data, bytes) else (data + "\n").encode())
 
     def interrupt(self, number, _):
-        if self.payload_admitted and number == SIGINT and sys.stdin.isatty():
+        if self.payload_admitted and number in (SIGINT, SIGQUIT) and sys.stdin.isatty():
             return  # The native PTY already delivered Ctrl+C to its foreground command.
         if not self.interrupted:
             self.interrupted = number
@@ -937,7 +937,7 @@ async def run_remote():
     setup_env, command_env, profile_command_env = {}, {}, {}
     lifecycle = Lifecycle()
     status = 1
-    previous = {n: signal(n, lifecycle.interrupt) for n in (SIGINT, SIGHUP, SIGTERM)}
+    previous = {n: signal(n, lifecycle.interrupt) for n in (SIGINT, SIGQUIT, SIGHUP, SIGTERM)}
     try:
         try:
             if plan["mounts"]:
@@ -960,7 +960,7 @@ async def run_remote():
             try:
                 status = await progress_async(
                     lambda run: lifecycle.prepare(run, plan, drive), live, _ONCOLAB_COLOR,
-                    capture=True, idle=handoff, takeover=partial(takeover, False), setup=True,
+                    capture=True, idle=handoff or plan.get("terminal_idle"), takeover=partial(takeover, False), setup=True,
                     timings=plan.get("timings", False), summary_path=plan.get("summary_path"), **options,
                 )
             finally:
@@ -1063,10 +1063,14 @@ async def run_payload(argv, environment, lifecycle):
         command = process
         lifecycle.payload_admitted = True
 
-    try:
+    async def spawn():
+        # A queued signal can run after finish_spawn schedules this coroutine.
         if lifecycle.interrupted:
-            return -lifecycle.interrupted
-        await finish_spawn(asyncio.create_subprocess_exec(*argv, env=environment), own)
+            raise asyncio.CancelledError
+        return await asyncio.create_subprocess_exec(*argv, env=environment)
+
+    try:
+        await finish_spawn(spawn(), own)
         code = await command.wait()
         lifecycle.payload_lost = bool(lifecycle.interrupted)
         lifecycle.payload_completed = not lifecycle.payload_lost

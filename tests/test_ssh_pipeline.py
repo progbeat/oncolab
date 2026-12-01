@@ -183,6 +183,32 @@ remote.queue_vm_release()
             self.assertEqual(asyncio.run(remote.run_payload(["true"], {}, state)), -signal.SIGTERM)
         spawn.assert_not_called()
 
+    def test_interrupt_queued_before_child_creation_never_spawns(self):
+        from oncolab import remote
+
+        async def check():
+            state = remote.Lifecycle()
+            asyncio.get_running_loop().call_soon(state.interrupt, signal.SIGINT, None)
+            with patch.object(remote.asyncio, "create_subprocess_exec") as spawn:
+                self.assertEqual(await remote.run_payload(["true"], {}, state), -signal.SIGINT)
+            spawn.assert_not_called()
+
+        asyncio.run(check())
+
+    def test_native_quit_goes_to_the_payload_and_keeps_teardown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = teardown_plan(directory, "from pathlib import Path; Path('teardown').touch()")
+            command = ("import signal, sys; from pathlib import Path; "
+                       "signal.signal(signal.SIGQUIT, lambda *_: sys.exit(42)); "
+                       "Path('ready').touch(); signal.pause()")
+            argv = ["-m", "oncolab.remote", "/unused", "0", json.dumps(plan), sys.executable, "-c", command]
+            with forked_pty(argv) as (pid, fd):
+                wait_file(root / "ready")
+                os.write(fd, b"\x1c")
+                wait_file(root / "teardown")
+                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 42)
+
     def test_native_payload_returns_the_foreground_group_before_teardown(self):
         with tempfile.TemporaryDirectory() as directory:
             plan = teardown_plan(directory, "print('teardown visible', flush=True)")
