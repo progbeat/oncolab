@@ -79,9 +79,10 @@ def spawn_with_fds(argv, *, env=None, file_actions=(), keep=(), setsid=False, ex
                 if os.get_inheritable(fd):
                     actions.append((os.POSIX_SPAWN_CLOSE, fd))
     env = os.environ if env is None else env
+    if executable is not None:
+        # VM-side hooks need synchronous exec errors for the PATH search.
+        return os.posix_spawn(executable, argv, env, file_actions=actions, setsid=setsid, **options)
     try:
-        if executable is not None:
-            return os.posix_spawn(executable, argv, env, file_actions=actions, **options)
         return os.posix_spawnp(argv[0], argv, env, file_actions=actions, setsid=setsid, **options)
     except NotImplementedError:
         if not setsid:
@@ -137,7 +138,7 @@ class ManagedGroup:
         for path in paths:
             try:
                 self.pid = spawn_with_fds(argv, env=env, file_actions=actions,
-                                          executable=os.path.join(path, argv[0]), setpgroup=0, setsigdef=defaults)
+                                          executable=os.path.join(path, argv[0]), setsid=True, setsigdef=defaults)
                 break
             except (FileNotFoundError, NotADirectoryError):
                 pass

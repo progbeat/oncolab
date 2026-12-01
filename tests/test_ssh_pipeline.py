@@ -68,6 +68,12 @@ def wait_file(path):
 
 
 
+NO_VM_RUNNER = (
+    "from oncolab import remote; remote.queue_vm_release = lambda **_: None; "
+    "raise SystemExit(remote.main())"
+)
+
+
 class RemoteSSH(unittest.TestCase):
     def test_release_worker_starts_python_outside_the_command_workdir(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -195,6 +201,21 @@ remote.queue_vm_release()
 
         asyncio.run(check())
 
+    def test_headless_payload_can_signal_its_group_without_cancelling_runner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = teardown_plan(directory, "from pathlib import Path; Path('teardown').touch()")
+            command = ("import os, signal, sys; "
+                       "signal.signal(signal.SIGINT, lambda *_: sys.exit(42)); "
+                       "os.killpg(os.getpgrp(), signal.SIGINT)")
+            result = subprocess.run(
+                [sys.executable, "-c", NO_VM_RUNNER, "/unused", "0", json.dumps(plan),
+                 sys.executable, "-c", command],
+                stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=6,
+            )
+            self.assertEqual(result.returncode, 42, result.stderr)
+            self.assertTrue((root / "teardown").exists())
+
     def test_native_quit_goes_to_the_payload_and_keeps_teardown(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -208,6 +229,23 @@ remote.queue_vm_release()
                 os.write(fd, b"\x1c")
                 wait_file(root / "teardown")
                 self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 42)
+
+    def test_teardown_does_not_inherit_the_payload_controlling_terminal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            hook = """
+import os
+try:
+    tty = os.open("/dev/tty", os.O_RDONLY)
+except OSError:
+    print("teardown has no controlling terminal", flush=True)
+else:
+    os.read(tty, 1)
+"""
+            argv = ["-c", NO_VM_RUNNER, "/unused", "0", json.dumps(teardown_plan(directory, hook)), "true"]
+            with forked_pty(argv) as (pid, fd):
+                marker = b"teardown has no controlling terminal"
+                self.assertIn(marker, read_pty(fd, marker, timeout=3))
+                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
 
     def test_native_payload_returns_the_foreground_group_before_teardown(self):
         with tempfile.TemporaryDirectory() as directory:

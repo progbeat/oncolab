@@ -1062,6 +1062,7 @@ def restore_foreground_group():
 async def run_payload(argv, environment, lifecycle):
     lifecycle.payload = asyncio.current_task()
     command = None
+    terminal = sys.stdin.isatty()
 
     def own(process):
         nonlocal command
@@ -1072,7 +1073,7 @@ async def run_payload(argv, environment, lifecycle):
         # A queued signal can run after finish_spawn schedules this coroutine.
         if lifecycle.interrupted:
             raise asyncio.CancelledError
-        return await asyncio.create_subprocess_exec(*argv, env=environment)
+        return await asyncio.create_subprocess_exec(*argv, env=environment, process_group=None if terminal else 0)
 
     try:
         await finish_spawn(spawn(), own)
@@ -1093,7 +1094,7 @@ async def run_payload(argv, environment, lifecycle):
     finally:
         lifecycle.payload = None
         lifecycle.payload_admitted = False
-        if command is not None and not lifecycle.payload_lost:
+        if terminal and command is not None and not lifecycle.payload_lost:
             restore_foreground_group()
 
 

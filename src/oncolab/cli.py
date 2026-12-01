@@ -449,7 +449,7 @@ async def call_command_ssh(argv, log_path, transfer, *, terminal=False):
     # Preserve OpenSSH's own restore on ordinary exit, including suspend/resume.
     with terminal_settings(terminal, restore_if=lambda: interrupted or status is None or status < 0):
         status = await call_with_upload(argv, transfer, on_interrupt=interrupt_terminal)
-    log = log_tail(log_path) if status == 255 else b""
+    log = log_tail(log_path) if status == 255 or status < 0 else b""
     return status, log, session_open_refused(log)
 
 
