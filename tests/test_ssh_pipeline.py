@@ -19,6 +19,7 @@ from oncolab import ssh_pipeline
 from oncolab.cli import call_command_ssh, embedded_gate
 from oncolab.duration import format_duration
 from oncolab.progress import SetupTimeline, completed_steps, display_label, progress, setup_summary_socket
+from oncolab.remote import run_teardown
 from oncolab.ssh_pipeline import SETUP_LISTENING, packet
 
 
@@ -363,6 +364,28 @@ print("teardown finished", flush=True)
                     except ProcessLookupError:
                         pass
                     os.waitpid(pid, 0)
+
+    def test_serial_teardown_log_does_not_depend_on_spool_writes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            hook = (
+                "import os, resource; from pathlib import Path; "
+                "resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0)); "
+                "os.write(2, b'x' * 131072 + b'teardown log'); Path('finished').touch()"
+            )
+            plan = {"mounts": {}, "workdir": directory, "entrypoint": [], "setup": {
+                "job": {"description": "fixture", "needs": [], "argv": ["true"],
+                        "teardown": [sys.executable, "-c", hook]},
+            }}
+            runner = subprocess.run([sys.executable, "-m", "oncolab.remote", "/unused",
+                                     "0", json.dumps(plan), "true"], capture_output=True, timeout=8)
+            self.assertEqual(runner.returncode, 0, runner.stderr)
+            self.assertTrue(Path(directory, "finished").exists())
+            self.assertEqual(runner.stderr, b"x" * 131072 + b"teardown log")
+
+    def test_teardown_continues_when_the_spool_rejects_writes(self):
+        hook = [sys.executable, "-c", "import os; os.write(2, b'x' * 131072)"]
+        with open(os.devnull, "rb") as unwritable:
+            self.assertTrue(run_teardown(hook, os.environ, spool=unwritable))
 
     def test_serial_teardown_finishes_when_optional_stderr_is_not_read(self):
         with tempfile.TemporaryDirectory() as directory:

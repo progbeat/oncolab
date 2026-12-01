@@ -317,8 +317,11 @@ def session_open_refused(log):
 def control_master_unavailable(log):
     # The owner disables direct fallback. These local connect and hello
     # failures happen before the mux client can request a remote session.
-    return any(re.search(rb'muxclient(?:\(\))?:.*(?:master hello exchange failed|'
-                         rb'Control socket (?:".+" does not exist|connect\(.+\): Connection refused))\s*$', line)
+    if b"master session id:" in log or b"Received exit status from master" in log:
+        return False
+    return any(re.fullmatch(rb'(?:(?:.*muxclient(?:\(\))?:.*)?Control socket connect\(.+\): Connection refused'
+                            rb'|.*muxclient(?:\(\))?:.*(?:master hello exchange failed|'
+                            rb'Control socket ".+" does not exist))\s*', line)
                for line in log.splitlines())
 
 
@@ -523,7 +526,7 @@ def feed_staging(stream, data):
             pass
 
 
-def read_setup_summary(path, stop, labels, color):
+def read_setup_summary(path, stop, labels, color, before_rows=None):
     while not stop.is_set():
         try:
             with socket.socket(socket.AF_UNIX) as peer:
@@ -550,6 +553,8 @@ def read_setup_summary(path, stop, labels, color):
                         ):
                             return
                         try:
+                            if before_rows is not None:
+                                before_rows()
                             completed_steps(rows, labels, color)
                         finally:
                             peer.sendall(b"1")
@@ -917,12 +922,21 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                             return 127
                         show_ssh_error(log, debug, status=status)
                     return status
-            if finish_connect is not None:
+            # Once independent file transfers can have published, a
+            # refused command channel is not evidence the launch is safe to retry.
+            serial_retry = not parallel and not sources and not groups
+            if not serial_retry and finish_connect is not None:
                 finish_connect(True)
+            connected_at = monotonic()
+
+            def serial_connected():
+                if serial_retry and finish_connect is not None:
+                    finish_connect(True, connected_at)
+
             handoff = live_payload and show_remote_handoff(color)
             if local_summary:
                 summary_reader = Thread(target=read_setup_summary,
-                                        args=(local_summary, summary_stop, labels, color), daemon=True)
+                                        args=(local_summary, summary_stop, labels, color, serial_connected), daemon=True)
                 summary_reader.start()
             if parallel:
                 if handoff:
@@ -955,13 +969,19 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             # Force only mux-status logging. Globally raising LogLevel
             # would make OpenSSH print its TTY close footer to the user.
             mux_status_logging = ["-o", "IgnoreUnknown=LogVerbose",
-                                  "-o", "LogVerbose=*:mux_client_request_session():*"]
+                                  "-o", "LogVerbose=*:mux_client_request_session():*,*:muxclient():*"]
             argv = [*ssh, *mux_status_logging, "-E", str(ssh_log), "-o", "ProxyCommand=false",
                     "-o", "ControlMaster=no", tty, target, payload]
             status, ssh_error, refused = call_command_ssh(
                 argv, ssh_log, transfer, owner, terminal=tty == "-t",
                 on_wait_cancel=erase_remote_handoff if handoff else None,
             )
+            if serial_retry and status == 255 and (refused or control_master_unavailable(ssh_error)):
+                if handoff:
+                    erase_remote_handoff()
+                refuse_dispatch()
+                raise SSHBootstrapError(status, ssh_error)
+            serial_connected()
             if handoff and refused:
                 erase_remote_handoff()
             if status == 255:
@@ -1044,6 +1064,8 @@ def ssh_failure_reason(text):
         ("[colab] Error: No active sessions found.", "Colab no longer has an active session for this VM."),
         ("Host key verification failed", "SSH host key verification failed; check the trusted host key."),
         ("REMOTE HOST IDENTIFICATION HAS CHANGED", "SSH host key changed; verify it before reconnecting."),
+        ("Port forwarding is disabled to avoid man-in-the-middle attacks",
+         "SSH host key checks disabled port forwarding; verify the trusted host key."),
         ("Address already in use", "A local port is already in use; choose a different port with -p."),
         ("Could not request local forwarding", "SSH could not set up local port forwarding."),
         ("Bad configuration option:", "OpenSSH rejected a local connection option."),
@@ -1062,6 +1084,8 @@ def ssh_failure_reason(text):
     # recognize a positive OpenSSH authentication rejection here.
     if re.search(r"(?m)^(?:[^\s]+: )?Permission denied(?:[.!]?$| \(|, please try again)", text):
         return "SSH permission denied; check your SSH key.", True
+    if control_master_unavailable(text.encode()):
+        return "SSH lost its control connection before opening the command channel.", False
     transient = (
         ("Already-active SSH session", "Colab already has an active SSH connection to this VM."),
         ("SSH session limit reached", "This VM has reached the Colab SSH session limit."),
@@ -1241,12 +1265,17 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
     number = 0
     started = monotonic()
     settled = False
+    timing_lock = Lock()
 
-    def finish_connect(ok):
+    def finish_connect(ok, ended=None):
         nonlocal settled
-        if args.timings and not settled:
-            settled = True
-            completed_steps([(0, CONNECTING, started, monotonic())], labels, color, failed=not ok)
+        if not args.timings:
+            return
+        with timing_lock:
+            if not settled:
+                settled = True
+                completed_steps([(0, CONNECTING, started, monotonic() if ended is None else ended)],
+                                labels, color, failed=not ok)
 
     try:
         while True:

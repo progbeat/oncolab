@@ -409,9 +409,16 @@ def stop_owned_vm(endpoint, grant):
         if not grant or release_grant(session) != grant:
             # Authentication may finish late. Give ownership lookup its own
             # window, while reserving time for the stop and verification.
-            lookup_deadline = min(monotonic() + 3, release_deadline - 5.5)
+            now = monotonic()
+            remaining = release_deadline - now
+            if remaining <= 0:
+                return STOP_LOOKUP
+            # Keep the normal stop reserve when possible; if auth ran
+            # long, still give lookup a bounded share of what remains.
+            lookup_window = min(3, max(remaining - 5.5, remaining / 4))
             assignments = retry_stop_preflight(
-                lambda remaining: backend.assignments(timeout=min(2, remaining)), lookup_deadline)
+                lambda budget: backend.assignments(timeout=min(2, budget)),
+                now + lookup_window)
             if endpoint not in assignments:
                 return STOP_NOT_VISIBLE
     except (Failure, OSError):

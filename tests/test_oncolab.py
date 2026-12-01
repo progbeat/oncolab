@@ -858,6 +858,15 @@ target = "/mnt/work"
                     self.assertIn("Overlapping --copy destination", stderr.getvalue())
                 allocate.assert_not_called()
 
+    def test_host_key_forwarding_refusal_is_permanent(self):
+        refusal = b"Port forwarding is disabled to avoid man-in-the-middle attacks."
+        result = subprocess.CompletedProcess([], 255, b"", refusal)
+        with (patch.object(cli, "bootstrap_ssh", return_value=result),
+              self.assertRaises(cli.SSHBootstrapError) as caught):
+            asyncio.run(cli.reverse_port(["ssh"], "vm", 1234))
+        self.assertFalse(caught.exception.retry)
+        self.assertIn("host key", caught.exception.reason)
+
     def test_disconnect_stops_original_vm_without_replaying_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "sessions.json"

@@ -70,7 +70,8 @@ if "-M" in argv:
             raise SystemExit(255)
     if os.environ.get("TEST_SSH_FAILURE"):
         raise SystemExit(255)
-    assert not sys.stdin.buffer.read(), "SSH bootstrap consumed payload stdin"
+    staged = sys.stdin.buffer.read()
+    assert not staged or os.environ.get("TEST_SERIAL_RETRY") == "copied", "SSH bootstrap consumed payload stdin"
     if os.environ.get("TEST_SSH_AUTH_PROMPT"):
         assert "BatchMode=yes" not in argv
         with open("/dev/tty") as terminal:
@@ -80,6 +81,36 @@ if "-M" in argv:
 if os.environ.get("TEST_OWNER_DIAGNOSTICS"):
     sys.stderr.write("[Remote preparation failed] fixture\n" * 40)
     raise SystemExit(7)
+if mode := os.environ.get("TEST_SERIAL_RETRY"):
+    root = Path(os.environ["XDG_CONFIG_HOME"])
+    published = root / "copy-published"
+    if "-E" not in argv:
+        parts = shlex.split(argv[-1])
+        if parts[:2] == ["python3", "-c"] and "oncolab-copy:" in parts[2]:
+            sys.stdin.buffer.read()
+            with published.open("a") as copies:
+                copies.write("published\n")
+        raise SystemExit(0)
+    attempts = root / "serial-attempts"
+    count = int(attempts.read_text()) if attempts.exists() else 0
+    attempts.write_text(str(count + 1))
+    if count == 0:
+        log = Path(argv[argv.index("-E") + 1])
+        if mode == "stale":
+            log.write_text("Control socket connect(/tmp/fixture-mux): Connection refused")
+        elif mode == "missing" and '*:muxclient():*' in ' '.join(argv):
+            log.write_text('debug1: mux.c:muxclient(): example: Control socket "/tmp/fixture-mux" does not exist')
+        elif mode == "ambiguous":
+            log.write_text("mux_client_request_session: read from master failed: Broken pipe")
+        elif mode == "copied":
+            deadline = time.monotonic() + 3
+            while not published.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert published.exists()
+            log.write_text("mux_client_request_session: session request failed: Session open refused by peer")
+        raise SystemExit(255)
+    print("done")
+    raise SystemExit(0)
 if retry_owner := os.environ.get("TEST_OWNER_REFUSE"):
     root = Path(os.environ["XDG_CONFIG_HOME"])
     log = Path(argv[argv.index("-E") + 1])
@@ -127,7 +158,8 @@ if "-T" in argv:
                                                      "read from master failed: Broken pipe")
         raise SystemExit(255)
     if shlex.split(argv[-1])[-1] == "transport-lost":
-        assert "LogLevel=ERROR" in argv and "LogVerbose=*:mux_client_request_session():*" in argv
+        assert "LogLevel=ERROR" in argv
+        assert any(arg.startswith("LogVerbose=") and "*:mux_client_request_session():*" in arg for arg in argv)
         Path(argv[argv.index("-E") + 1]).write_text("debug2: mux_client_request_session: master session id: 2\n"
                                                      "debug2: Control master terminated unexpectedly")
         raise SystemExit(255)
@@ -235,6 +267,41 @@ raise SystemExit(namespace["main"]())
                 else:
                     self.assertIn(message, result.stderr)
                 self.assertNotIn(b"fixture-secret", result.stderr)
+
+    def test_serial_retries_only_confirmed_control_socket_loss(self):
+        for mode, budget, count, status, marker in (
+            ("missing", 2, 2, 0, "✓"), ("stale", 2, 2, 0, "✓"),
+            ("stale", 1, 1, 255, "✗"), ("ambiguous", 2, 1, 255, "✓"),
+        ):
+            with self.subTest(mode=mode, budget=budget), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                oncolab, env = self.fake_commands(root)
+                env.update(TEST_SERIAL_RETRY=mode, COLAB_CLI_RETRY_BACKOFF="0",
+                           ONCOLAB_PARALLEL_SETUP="0", TEST_RELEASE_MARKER=str(root / "released"))
+                result = subprocess.run([oncolab, "--timings", "--attempts", str(budget), "--", "true"], env=env,
+                                        stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual((root / "serial-attempts").read_text(), str(count))
+                self.assertEqual(result.stderr.count(f"{marker} Connecting via SSH".encode()), 1, result.stderr)
+                self.assertEqual(result.stderr.count("Connecting via SSH…".encode()), 1, result.stderr)
+                self.assertEqual(result.stdout, b"done\n" if not status else b"")
+                self.assertTrue((root / "released").exists())
+
+    def test_serial_does_not_retry_after_independent_copy_publishes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oncolab, env = self.fake_commands(root)
+            source = root / "source"
+            source.write_text("fixture")
+            env.update(TEST_SERIAL_RETRY="copied", ONCOLAB_PARALLEL_SETUP="0",
+                       COLAB_CLI_RETRY_BACKOFF="0", TEST_RELEASE_MARKER=str(root / "released"))
+            result = subprocess.run([oncolab, "--copy", str(source), "--attempts", "2", "--", "true"],
+                                    env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 255, result.stderr)
+            self.assertEqual(result.stdout, b"")
+            self.assertEqual((root / "serial-attempts").read_text(), "1")
+            self.assertEqual((root / "copy-published").read_text(), "published\n")
+            self.assertTrue((root / "released").exists())
 
     def test_owner_refusal_retries_and_timings_keeps_only_the_final_result(self):
         for refusals, status, marker in (("2", 0, "✓"), ("3", 255, "✗")):

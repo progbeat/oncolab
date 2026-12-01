@@ -486,21 +486,30 @@ class Protocol(unittest.TestCase):
         self.assertEqual(backend.stop.call_count, 1)
 
     def test_slow_auth_does_not_use_entire_ownership_lookup_window(self):
-        now = 0
-        backend = Mock()
-        backend.assignments.return_value = {"own-vm"}
+        for auth_time, lookup_limit in ((3.1, 2), (7.4, 1.4), (7.6, 1.35)):
+            with self.subTest(auth_time=auth_time):
+                now = 0
+                backend = Mock()
 
-        def connect():
-            nonlocal now
-            now = 3.1
-            return None, None
+                def connect():
+                    nonlocal now
+                    now = auth_time
+                    return None, None
 
-        with (patch.object(worker, "monotonic", side_effect=lambda: now),
-              patch.object(worker, "connect", side_effect=connect),
-              patch.object(worker, "Allocation", return_value=backend)):
-            self.assertEqual(worker.stop_owned_vm("own-vm", None), 0)
-        backend.assignments.assert_called_once_with(timeout=2)
-        backend.stop.assert_called_once_with("own-vm", timeout=9.9)
+                def assignments(*, timeout):
+                    nonlocal now
+                    now += timeout
+                    return {"own-vm"}
+
+                backend.assignments.side_effect = assignments
+                with (patch.object(worker, "monotonic", side_effect=lambda: now),
+                      patch.object(worker, "connect", side_effect=connect),
+                      patch.object(worker, "Allocation", return_value=backend)):
+                    self.assertEqual(worker.stop_owned_vm("own-vm", None), 0)
+                backend.assignments.assert_called_once()
+                self.assertAlmostEqual(backend.assignments.call_args.kwargs["timeout"], lookup_limit)
+                backend.stop.assert_called_once()
+                self.assertAlmostEqual(backend.stop.call_args.kwargs["timeout"], 13 - auth_time - lookup_limit)
 
     def test_cancellation_does_not_reconcile_before_server_holdoff(self):
         backend = worker.Allocation(None, "NONE", "DEFAULT", False)

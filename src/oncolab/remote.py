@@ -3,6 +3,7 @@ import base64
 import fcntl
 import json
 import os
+import selectors
 import shutil
 import stat
 import subprocess as sp
@@ -46,15 +47,50 @@ def spool_diagnostics(diagnostics):
             os.dup2(spool.fileno(), fd)
         except (AttributeError, OSError, ValueError):
             # Optional diagnostic capture must never skip actual cleanup.
-            yield
+            yield None
             return
         try:
-            yield
+            yield spool
         finally:
             os.dup2(original.fileno(), fd)
             spool.seek(0)
             while diagnostics.remaining > 0 and (chunk := spool.read(65536)):
                 diagnostics.write(chunk)
+
+
+def run_teardown(hook, environment, *, spool):
+    # The hook writes to a pipe, never to the optional log file. If the
+    # spool stops accepting diagnostics, drain and discard without failing
+    # the hook or making it wait for a terminal reader.
+    sink = spool.fileno() if spool is not None else None
+    with sp.Popen(hook, env=environment, stdin=sp.DEVNULL, stdout=sp.PIPE,
+                  stderr=sp.STDOUT, start_new_session=True) as child, selectors.DefaultSelector() as ready:
+        fd = child.stdout.fileno()
+        ready.register(fd, selectors.EVENT_READ)
+        # Drain already queued output at exit, but don't follow a detached
+        # descendant that keeps writing (or holds the pipe open).
+        post_exit = 1024 * 1024
+        while post_exit:
+            exited = child.poll() is not None
+            if not ready.select(0 if exited else .05):
+                if exited:
+                    break
+                continue
+            block = os.read(fd, min(65536, post_exit))
+            if not block:
+                break
+            if exited:
+                post_exit -= len(block)
+            while sink is not None and block:
+                try:
+                    written = os.write(sink, block)
+                    if not written:
+                        sink = None
+                    block = block[written:]
+                except OSError:
+                    sink = None
+        return child.wait() == 0
+
 
 # On Ubuntu 24.04 x86-64, rclone only needs the mount helper, not an apt upgrade.
 FUSE = r'''
@@ -524,7 +560,7 @@ class Lifecycle:
             if service.poll() is not None:
                 raise RuntimeError(f"{self.nodes[name][0]['description']} exited before the main command")
 
-    def cleanup(self, drive):
+    def cleanup(self, drive, *, run_hook=None):
         held = set()
         failed = False
 
@@ -566,8 +602,9 @@ class Lifecycle:
                     # Hooks are noninteractive. An independent process group
                     # protects them from the foreground terminal, without
                     # changing how they handle explicitly sent signals.
-                    ok = sp.call(hook, env=self.environment, stdin=sp.DEVNULL,
-                                 stdout=sys.stderr, start_new_session=True) == 0
+                    ok = (run_hook(hook, self.environment) if run_hook else
+                          sp.call(hook, env=self.environment, stdin=sp.DEVNULL,
+                                  stdout=sys.stderr, start_new_session=True) == 0)
                 if ok and (service := self.services.get(name)) is not None:
                     ok = stop_process(service)
                 if ok and (target := step.get("mount_target")) is not None:
@@ -1050,9 +1087,9 @@ def main():
                 gate.send("failed")
             except (OSError, ValueError):
                 pass
-        with spool_diagnostics(lifecycle.diagnostics) if gate is None else nullcontext():
+        with spool_diagnostics(lifecycle.diagnostics) if gate is None else nullcontext(owner_reports) as spool:
             try:
-                cleanup_ok = command_stopped and lifecycle.cleanup(drive)
+                cleanup_ok = command_stopped and lifecycle.cleanup(drive, run_hook=partial(run_teardown, spool=spool))
                 if jobdir and command_stopped:
                     shutil.rmtree(jobdir, ignore_errors=True)
             except OSError as exc:
