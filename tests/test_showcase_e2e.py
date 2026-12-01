@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -104,7 +105,8 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
                    "XDG_CONFIG_HOME": str(root), "NO_COLOR": "1"}
             env.pop("ONCOLAB_PARALLEL_SETUP", None)
             if missing_uv:
-                env.update(TEST_OWNER_UV_MISSING="1", TEST_RELEASE_MARKER=str(root / "released"))
+                env.update(TEST_OWNER_UV_MISSING="1", TEST_RELEASE_MARKER=str(root / "foreground"),
+                           TEST_BACKGROUND_RELEASE_MARKER=str(root / "background"))
             result = subprocess.run([executable, "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",
                                      "sh", "-ec", 'test "$VALUE" = override; test "$SHARED" = profile; test -z "$(find "$FAKE_RAM" -name "*env.json")"; cat'],
                                     env=env, input="main stdin\n", text=True, capture_output=True, timeout=20)
@@ -112,7 +114,11 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
                 self.assertEqual(result.returncode, 127, result.stderr)
                 self.assertIn("[Setup could not start] uv is not available on the Colab VM.", result.stderr)
                 self.assertNotIn("[SSH connection failed]", result.stderr)
-                self.assertTrue((root / "released").exists())
+                deadline = time.monotonic() + 3
+                while not (root / "background").exists() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue((root / "background").exists())
+                self.assertFalse((root / "foreground").exists())
                 return
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, "main stdin\n")

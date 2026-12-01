@@ -16,6 +16,9 @@ if Path(sys.argv[1]).name == "colab":
     del sys.argv[1]
 assert sys.argv[1] == "-I" and sys.argv[2].endswith("/allocation_worker.py")
 if sys.argv[3:4] == ["--stop-if-assigned"]:
+    if marker := os.environ.get("TEST_BACKGROUND_RELEASE_MARKER"):
+        assert sys.argv[4] == "fixture-vm" and sys.stdin.read() == "a" * 64
+        Path(marker).touch()
     raise SystemExit(0)
 if sys.argv[3:4] == ["--stop"]:
     assert sys.argv[4] == "fixture-vm" and sys.stdin.read() == "a" * 64

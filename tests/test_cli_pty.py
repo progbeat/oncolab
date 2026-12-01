@@ -138,6 +138,8 @@ if retry_owner := os.environ.get("TEST_OWNER_REFUSE"):
         print("oncolab-setup-listening", flush=True)
         while not (root / "payload-entered").exists():
             time.sleep(.01)
+        if os.environ.get("TEST_OWNER_LATE_RESULT"):
+            time.sleep(4)
     else:
         (root / "payload-entered").touch()
         print("done")
@@ -364,7 +366,7 @@ raise SystemExit(namespace["main"]())
                     if proc.poll() is None:
                         proc.kill()
 
-    def test_spooled_owner_errors_use_one_budget_before_vm_release(self):
+    def test_spooled_owner_errors_use_one_budget_before_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             oncolab, env = self.fake_commands(root)
@@ -380,7 +382,7 @@ raise SystemExit(namespace["main"]())
                 result = subprocess.run([oncolab, "--", "true"], env=env, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.DEVNULL, stderr=writer, timeout=6)
                 self.assertEqual(result.returncode, 7)
-                self.assertTrue((root / "released").exists())
+                self.assertFalse((root / "released").exists())
             finally:
                 os.close(writer)
                 os.close(reader)
@@ -449,6 +451,48 @@ raise SystemExit(namespace["main"]())
                     finally:
                         if proc.poll() is None:
                             proc.kill()
+
+    def test_final_payload_status_does_not_wait_for_owner_ssh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oncolab, env = self.fake_commands(root)
+            env.update(TEST_OWNER_REFUSE="0", TEST_OWNER_LATE_RESULT="1", ONCOLAB_PARALLEL_SETUP="1",
+                       TEST_RELEASE_MARKER=str(root / "released"))
+            result = subprocess.run([oncolab, "--attempts", "1", "--", "true"],
+                                    env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"done\n", b""))
+            self.assertFalse((root / "released").exists())
+
+    def test_cancel_during_ssh_agent_probe_stops_vm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oncolab, env = self.fake_commands(root)
+            env.update(HOME=str(root), TEST_RELEASE_MARKER=str(root / "released"))
+            (root / ".ssh").mkdir()
+            (root / ".ssh" / "id_ed25519.pub").write_text("ssh-ed25519 fixture")
+            probe = root / "probe"
+            ssh_add = root / "ssh-add"
+            ssh_add.write_text(f"#!{sys.executable}\nfrom pathlib import Path\n"
+                               f"Path({str(probe)!r}).touch()\nimport time; time.sleep(10)\n")
+            ssh_add.chmod(0o755)
+            master, slave = pty.openpty()
+            try:
+                with subprocess.Popen([oncolab, "--attempts", "1", "--", "true"],
+                                      env=env, stdin=slave, stdout=slave, stderr=subprocess.PIPE) as proc:
+                    try:
+                        deadline = time.monotonic() + 6
+                        while not probe.exists() and time.monotonic() < deadline and proc.poll() is None:
+                            time.sleep(.01)
+                        self.assertTrue(probe.exists())
+                        proc.send_signal(signal.SIGINT)
+                        self.assertEqual(proc.wait(timeout=4), 130)
+                        self.assertTrue((root / "released").exists())
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+            finally:
+                os.close(master)
+                os.close(slave)
 
     def test_signal_during_ssh_cleanup_still_reaps_owner(self):
         with tempfile.TemporaryDirectory() as tmp:

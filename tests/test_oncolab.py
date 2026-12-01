@@ -940,6 +940,9 @@ target = "/mnt/work"
         self.assertFalse(caught.exception.retry)
         self.assertIn("host key", caught.exception.reason)
 
+    def test_unrelated_mux_status_does_not_confirm_local_copy_abort(self):
+        self.assertFalse(cli.ssh_exit_confirmed(255, b"debug2: Received exit status from master 7\n"))
+
     def test_remote_exit_does_not_wait_for_local_release(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "sessions.json"
@@ -950,7 +953,7 @@ target = "/mnt/work"
                 (0, b"", OSError("cannot start release worker")),
                 (2, b"", None),
                 (125, b"", None),
-                (255, b"Received exit status from master", None),
+                (255, b"Received exit status from master 255", None),
             ):
                 with (self.subTest(status=status), patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
                       patch.object(cli, "allocate", return_value=("vm", 0)),

@@ -328,6 +328,12 @@ def show_owner_errors(stream, debug):
     return bool(messages)
 
 
+def ssh_exit_confirmed(status, log):
+    # OpenSSH also uses 255 when it did not receive an exit status.
+    return status is not None and status >= 0 and (
+        status != 255 or b"Received exit status from master 255" in log)
+
+
 def session_open_refused(log):
     # OpenSSH reports this MUX_S_FAILURE before sending the remote command.
     # A broken pipe or missing reply does not establish that boundary.
@@ -742,17 +748,20 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             connect_options.extend(("-L", f"127.0.0.1:{local}:127.0.0.1:{remote_port}"))
         terminal_connect = False
         if terminal and public:
-            keys = sp.run(["ssh-add", "-L"], capture_output=True).stdout.splitlines()
             advertised = public.read_bytes().split()[:2]
-            terminal_connect = bool(advertised) and any(key.split()[:2] == advertised for key in keys)
+            try:
+                async with asyncio.timeout(2):
+                    keys = (await bootstrap_ssh(["ssh-add", "-L"], b"")).stdout.splitlines()
+                terminal_connect = bool(advertised) and any(key.split()[:2] == advertised for key in keys)
+            except (OSError, TimeoutError):
+                pass  # Let the native SSH prompt handle unavailable agent keys.
             private = public.with_suffix("")
             if not terminal_connect and private.is_file():
                 try:
-                    terminal_connect = not sp.run(
-                        ["ssh-keygen", "-y", "-P", "", "-f", str(private)], stdin=sp.DEVNULL,
-                        stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=2,
-                    ).returncode
-                except (OSError, sp.TimeoutExpired):
+                    async with asyncio.timeout(2):
+                        key = await bootstrap_ssh(["ssh-keygen", "-y", "-P", "", "-f", str(private)], b"")
+                    terminal_connect = key.returncode == 0
+                except (OSError, TimeoutError):
                     pass
         if terminal_connect:
             connect_options.extend(("-o", "BatchMode=yes"))
@@ -763,6 +772,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         master_closed = False
         owner = None
         owner_transport = None
+        remote_exit = False
 
         channels = CopyChannels() if sources or groups else None
         channel_options = {"channels": channels} if channels else {}
@@ -797,10 +807,11 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             if owner is None:
                 return
             try:
-                await asyncio.wait_for(owner.communicate(), timeout=5)
+                # A final payload status needs no second confirmation.
+                if not remote_exit:
+                    await asyncio.wait_for(owner.communicate(), timeout=5)
             except TimeoutError:
-                with suppress(ProcessLookupError):
-                    owner.kill()
+                pass
             finally:
                 owner_transport.close()
             with suppress(TimeoutError):
@@ -909,14 +920,17 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                                      labels=labels, started_at=connect_started)
                 check_interrupted()
                 if not ready:
-                    log = log_tail(owner_log)
                     try:
                         status = await asyncio.wait_for(owner.wait(), timeout=1)
                     except TimeoutError:
                         status = None
+                    log = log_tail(owner_log)
                     if session_open_refused(log) or (status == 255 and control_master_unavailable(log)):
                         refuse_dispatch()
                         raise SSHBootstrapError(status or 255, log)
+                    remote_exit = ssh_exit_confirmed(status, log)
+                    if on_remote_exit is not None and remote_exit:
+                        on_remote_exit()
                     status = status or 255
                     if finish_connect is not None:
                         finish_connect(False)
@@ -993,22 +1007,12 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 erase_remote_handoff()
             if status == 255 and (error := ssh_transport_error(ssh_error)):
                 show_ssh_error(error, debug)
-            # 255 can be a real remote exit status. Without the native mux
-            # acknowledgement, it does not establish that the runner finished.
-            remote_exit = status >= 0 and not refused and (
-                status != 255 or b"Received exit status from master" in ssh_error)
-            if owner is not None:
-                try:
-                    # A rejected payload can't join the gate. Let the owner
-                    # time out and clean up before closing its transport.
-                    owner_status = await asyncio.wait_for(owner.wait(), timeout=25 if refused else 2)
-                except TimeoutError:
-                    owner_status = None
-                remote_exit = remote_exit and owner_status == status
-                if owner_status != status and status != 130:
-                    write_diagnostic(outcome("SSH setup outcome unconfirmed",
-                                             "The remote runner did not confirm its exit status.", color=color))
-                    status = status or 125
+            remote_exit = not refused and ssh_exit_confirmed(status, ssh_error)
+            if owner is not None and refused:
+                # A rejected payload can't join the gate. Let the owner
+                # time out and clean up before closing its transport.
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(owner.wait(), timeout=25)
             if owner is not None and status:
                 # The runner can fail before the display channel connects.
                 # Never replay raw first-channel ProxyCommand diagnostics.
