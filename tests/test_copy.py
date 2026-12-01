@@ -374,7 +374,7 @@ async def fail_copy():
 child = "import signal, sys, time, tty; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); tty.setraw(0); Path(sys.argv[1]).touch(); time.sleep(30)"
 async def run():
     return await call_command_ssh([sys.executable, "-c", child, str(ready)],
-                                  root / "ssh.log", asyncio.create_task(fail_copy()), None, terminal=True)
+                                  root / "ssh.log", asyncio.create_task(fail_copy()), terminal=True)
 status, _, _ = asyncio.run(run())
 assert status == 255
 after = termios.tcgetattr(0)

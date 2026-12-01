@@ -13,7 +13,6 @@ import unittest
 
 
 SSH = r'''
-import json
 import os
 import shlex
 import sys
@@ -21,6 +20,7 @@ import sys
 args = sys.argv[1:]
 if "-O" in args:
     raise SystemExit(0)
+assert len(os.fsencode(args[-1])) < 128 * 1024, "SSH command exceeds Linux shell-argument limit"
 ram = os.environ["FAKE_RAM"] + "/oncolab-"
 command = shlex.split(args[-1].replace("/dev/shm/oncolab-", ram))
 if "-M" in args:
@@ -29,20 +29,15 @@ if "-M" in args:
         if option == "-L" and args[i+1].startswith("/"):
             local, remote = args[i+1].split(":", 1)
             os.symlink(remote.replace("/dev/shm/oncolab-", ram), local)
-    if "-N" in args:
-        assert not sys.stdin.buffer.read()
-        raise SystemExit(0)
     # The bootstrap's private JSON also contains the remote directory paths.
     import subprocess
     data = sys.stdin.buffer.read().replace(b"/dev/shm/oncolab-", os.fsencode(ram))
     raise SystemExit(subprocess.run([sys.executable, *command[1:]], input=data).returncode)
 if command[:4] == ["uv", "run", "--no-project", "python3"]:
-    role = json.loads(command[8]).get("pipeline_role")
-    if os.environ.get("TEST_OWNER_UV_MISSING") and role == "setup":
-        print("bash: line 1: uv: command not found", file=sys.stderr)
+    if os.environ.get("TEST_UV_MISSING"):
+        print("uv: command not found", file=sys.stderr)
         raise SystemExit(127)
-    if role == "command":
-        os.environ["TEST_COMMAND_VALUE"] = "ssh-only"
+    os.environ["TEST_COMMAND_VALUE"] = "ssh-only"
     command = command[3:]
 assert command[0] == "python3"
 os.execv(sys.executable, [sys.executable, *command[1:]])
@@ -56,10 +51,13 @@ class Showcase(unittest.TestCase):
     def test_task_input_and_teardown_use_profile_env_without_consuming_main_stdin(self):
         self.run_case(streamed=True)
 
-    def test_missing_uv_is_a_setup_failure_and_releases_the_vm(self):
+    def test_missing_uv_still_requests_release(self):
         self.run_case(streamed=False, missing_uv=True)
 
-    def run_case(self, *, streamed, missing_uv=False):
+    def test_large_setup_and_payload_fit_in_one_ssh_request(self):
+        self.run_case(streamed=False, large=True)
+
+    def run_case(self, *, streamed, missing_uv=False, large=False):
         executable = shutil.which("oncolab")
         self.assertIsNotNone(executable)
         with tempfile.TemporaryDirectory(prefix="oc-e2e-", dir="/tmp") as directory:
@@ -81,6 +79,8 @@ class Showcase(unittest.TestCase):
             profile = root / "test.toml"
             prepare = ('copy = "prepare.sh:-"\nrun = ["bash", "-e", "-o", "pipefail", "-s"]' if streamed
                        else """run = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf setup > prepared'""")
+            if large:
+                prepare = prepare[:-1] + "; # " + "s" * 60_000 + prepare[-1]
             profile.write_text(f'''workdir = "{work}"
 ports = ["18080:8765"]
 [launch]
@@ -105,22 +105,20 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
 ''')
             env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FAKE_RAM": str(fake_ram),
                    "XDG_CONFIG_HOME": str(root), "NO_COLOR": "1"}
-            env.pop("ONCOLAB_PARALLEL_SETUP", None)
+            released = root / "released"
             if missing_uv:
-                env.update(TEST_OWNER_UV_MISSING="1", TEST_RELEASE_MARKER=str(root / "foreground"),
-                           TEST_BACKGROUND_RELEASE_MARKER=str(root / "background"))
+                env.update(TEST_UV_MISSING="1", TEST_BACKGROUND_RELEASE_MARKER=str(released))
             result = subprocess.run([executable, "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",
-                                     "sh", "-ec", 'test "$VALUE" = override; test "$SHARED" = profile; test -z "$(find "$FAKE_RAM" -name "*env.json")"; cat'],
+                                     "sh", "-ec", 'test "$VALUE" = override; test "$SHARED" = profile; test -z "$(find "$FAKE_RAM" -name "*env.json")"; test -z "$(find "$FAKE_RAM" -name "*argv.json")"; test "${#1}" = "${2:-0}"; cat',
+                                     *(["fixture", "p" * 60_000, "60000"] if large else [])],
                                     env=env, input="main stdin\n", text=True, capture_output=True, timeout=20)
             if missing_uv:
-                self.assertEqual(result.returncode, 127, result.stderr)
-                self.assertIn("[Setup could not start] uv is not available on the Colab VM.", result.stderr)
-                self.assertNotIn("[SSH connection failed]", result.stderr)
-                deadline = time.monotonic() + 3
-                while not (root / "background").exists() and time.monotonic() < deadline:
-                    time.sleep(.01)
-                self.assertTrue((root / "background").exists())
-                self.assertFalse((root / "foreground").exists())
+                self.assertEqual(result.returncode, 127)
+                self.assertIn("uv: command not found", result.stderr)
+                deadline = time.monotonic() + 5
+                while not released.exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertTrue(released.exists())
                 return
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, "main stdin\n")

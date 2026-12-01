@@ -515,7 +515,5 @@ def progress(*args, **kwargs):
 
 
 async def run_step(label, command, live, color, *, labels=(), timed=True, started_at=None):
-    async def step(run):
-        return await run(label, command, started_at=started_at)
-
-    return await progress_async(step, live, color, labels=labels, timed=timed)
+    return await progress_async(lambda run: run(label, command, started_at=started_at),
+                                live, color, labels=labels, timed=timed)

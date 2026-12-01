@@ -68,7 +68,7 @@ class Progress(unittest.TestCase):
         reader, writer = os.pipe()
         os.close(reader)
         with os.fdopen(writer, "w") as closed, patch("sys.stderr", closed):
-            lifecycle.flush_setup_output()
+            asyncio.run(lifecycle.flush_setup_output())
         self.assertIsNone(lifecycle.setup_output)
 
     def test_closed_summary_destination_does_not_replace_command_exit(self):

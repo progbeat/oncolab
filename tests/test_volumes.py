@@ -421,8 +421,7 @@ class VolumeLifecycleTests(unittest.TestCase):
         def exchange(argv, data):
             return next(results) if "forward" in argv else subprocess.CompletedProcess(argv, 0)
 
-        with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
-              patch.object(cli, "ssh_options", return_value=(["colab", "ssh"], [], None)),
+        with (patch.object(cli, "ssh_options", return_value=(["colab", "ssh"], [], None)),
               patch.object(cli, "bootstrap_ssh", side_effect=exchange) as ssh,
               patch.object(cli, "call_command_ssh", return_value=(0, b"", False)) as payload,
               patch("sys.stderr", new_callable=io.StringIO) as summary,
@@ -485,8 +484,7 @@ class VolumeLifecycleTests(unittest.TestCase):
             local.state = cache
             local.tokens = {"fixture": Mock(flushed=False)}
             local.close_mount_admission = Mock(side_effect=KeyboardInterrupt)
-            with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
-                  patch.object(cli, "ssh_options", return_value=(["colab", "ssh"], [], None)),
+            with (    patch.object(cli, "ssh_options", return_value=(["colab", "ssh"], [], None)),
                   patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
                   patch.object(cli, "call_command_ssh", return_value=(125, b"", False)),
                   patch.object(cli, "ssh_cleanup", return_value=0),
@@ -516,8 +514,7 @@ class VolumeLifecycleTests(unittest.TestCase):
 
         config = {"setup": {"reader": {"description": "Reader", "needs": []}},
                   "workdir": "/content", "entrypoint": [], "mounts": {}}
-        with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
-              patch.object(cli, "ssh_options", return_value=(["colab", "ssh"], [], None)),
+        with (patch.object(cli, "ssh_options", return_value=(["colab", "ssh"], [], None)),
               patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
               patch.object(cli, "upload_tasks", side_effect=pending_copy),
               patch.object(cli, "call_command_ssh", side_effect=failed_teardown),

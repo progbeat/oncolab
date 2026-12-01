@@ -38,27 +38,26 @@ from contextlib import suppress
 
 async def supervise():
     loop = asyncio.get_running_loop()
-    reader = asyncio.StreamReader()
-    transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
+    owner_closed = loop.create_future()
+    def lost_owner():
+        loop.remove_reader(0)
+        owner_closed.set_result(None)
+    loop.add_reader(0, lost_owner)
     try:
         child = await asyncio.create_subprocess_exec(*sys.argv[1:], stdin=asyncio.subprocess.DEVNULL)
         done = asyncio.create_task(child.wait())
-        owner = asyncio.create_task(reader.read(1))
-        try:
-            await asyncio.wait((owner, done), return_when=asyncio.FIRST_COMPLETED)
-            if not done.done():
+        await asyncio.wait((owner_closed, done), return_when=asyncio.FIRST_COMPLETED)
+        if not done.done():
+            with suppress(ProcessLookupError):
+                child.terminate()
+            try:
+                return await asyncio.wait_for(asyncio.shield(done), 4)
+            except TimeoutError:
                 with suppress(ProcessLookupError):
-                    child.terminate()
-                try:
-                    await asyncio.wait_for(asyncio.shield(done), 4)
-                except TimeoutError:
-                    with suppress(ProcessLookupError):
-                        child.kill()
-            return await done
-        finally:
-            owner.cancel()
+                    child.kill()
+        return await done
     finally:
-        transport.close()
+        loop.remove_reader(0)
 
 sys.exit(asyncio.run(supervise()))
 """

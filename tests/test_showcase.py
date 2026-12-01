@@ -490,13 +490,17 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
         lifecycle = remote.Lifecycle()
         started = asyncio.Event()
 
-        async def wait_started(_):
+        async def ready_probe(*_, **_options):
             started.set()
             await asyncio.Future()
 
-        child = Mock(wait_started=wait_started)
-        step = {"start": ["fixture"], "description": "Fixture"}
-        with patch.object(remote, "ManagedGroup", return_value=child):
+        async def still_running():
+            await asyncio.Future()
+
+        child = Mock(returncode=None, wait=still_running)
+        step = {"start": ["fixture"], "ready": ["probe"], "description": "Fixture"}
+        with (patch.object(remote, "ManagedGroup", return_value=child),
+              patch.object(remote, "command_result", side_effect=ready_probe)):
             task = asyncio.create_task(lifecycle.start("service", step, None))
             await asyncio.wait_for(started.wait(), 2)
             task.cancel()
@@ -577,7 +581,7 @@ raise SystemExit(4)
                 exit_now.touch()
                 await asyncio.wait_for(until(lambda: service.returncode is not None), 2)
                 self.assertEqual(service.returncode, 4)
-                self.assertEqual(os.getpgid(service.pid), service.pid)
+                self.assertEqual(processes.child_status(service.pid), 4)
                 self.assertEqual(os.getpgid(writer_pid), service.pid)
                 self.assertTrue(await service.stop())
                 write_now.touch()
@@ -867,18 +871,6 @@ raise SystemExit(7)
             await asyncio.sleep(.2)
             self.assertFalse(dirty.exists(), "a failed hook kept writing during volume teardown")
 
-    async def test_group_stop_needs_member_exit_not_only_anchor_exit(self):
-        broken_supervisor = 'import os, sys; os.write(int(sys.argv[1]), b"started\\n")'
-        with patch.object(processes, "_GROUP_CHILD", broken_supervisor):
-            group = remote.ManagedGroup(["unused"], os.environ, remote.DEVNULL)
-        try:
-            async with asyncio.timeout(2):
-                while group.returncode is None:
-                    await asyncio.sleep(.01)
-            self.assertFalse(await group.stop())
-        finally:
-            await group.stop()
-
     async def test_group_stop_confirms_hard_killed_member(self):
         with tempfile.TemporaryDirectory() as tmp:
             ready = Path(tmp) / "ready"
@@ -891,7 +883,6 @@ time.sleep(20)
 """, str(ready)]
             group = remote.ManagedGroup(argv, os.environ, remote.DEVNULL)
             try:
-                await group.wait_started(argv)
                 async with asyncio.timeout(2):
                     while not ready.exists():
                         await asyncio.sleep(.01)

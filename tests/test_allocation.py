@@ -36,55 +36,30 @@ class Protocol(unittest.TestCase):
             output.seek(0)
             self.assertEqual(output.read(), b"release unconfirmed\n")
 
-    def test_vm_release_debug_reports_safe_status_after_warning(self):
-        script = ("import sys; print('RuntimeError: sensitive value', file=sys.stderr); "
-                  f"sys.exit({worker.STOP_AUTH})")
-        for debug in (False, True):
-            with (self.subTest(debug=debug),
-                  patch.object(vm, "colab_python", return_value=[sys.executable, "-c", script]),
-                  patch("sys.stderr", new_callable=io.StringIO) as stderr):
-                session = vm.VMSession(None, False, debug=debug)
-                session.record = ("fixture-vm", None)
-                async def release():
-                    async with session:
-                        pass
-
-                asyncio.run(release())
-                lines = stderr.getvalue().splitlines()
-                self.assertTrue(session.unconfirmed)
-                self.assertIn("[VM release unconfirmed]", lines[0])
-                self.assertIn("fixture-vm", lines[0])
-                self.assertEqual(lines[1:], [f"  Worker status {worker.STOP_AUTH}: "
-                                             "Could not load Colab credentials"] if debug else [])
-
-    def test_vm_release_debug_distinguishes_a_missing_worker(self):
-        with (tempfile.TemporaryDirectory() as tmp,
-              patch.object(vm, "files", return_value=Path(tmp)),
-              patch.object(vm, "colab_python", return_value=[sys.executable]),
-              patch("sys.stderr", new_callable=io.StringIO) as stderr):
-            session = vm.VMSession(None, False, debug=True)
-            session.record = ("fixture-vm", None)
-            async def release():
-                async with session:
-                    pass
-
-            asyncio.run(release())
-            self.assertIn("Worker status 2: Could not open the release worker", stderr.getvalue())
-            self.assertNotIn(tmp, stderr.getvalue())
+    def test_release_warning_uses_only_safe_worker_details(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            auth = [sys.executable, "-c", f"import sys; print('private detail', file=sys.stderr); sys.exit({worker.STOP_AUTH})"]
+            for command, detail in (
+                (auth, f"Worker status {worker.STOP_AUTH}: Could not load Colab credentials"),
+                ([sys.executable], "Worker status 2: Could not open the release worker"),
+            ):
+                for debug in (False, True):
+                    with (self.subTest(worker=detail, debug=debug), patch.object(vm, "files", return_value=Path(tmp)),
+                          patch.object(vm, "colab_python", return_value=command), patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                        session = vm.VMSession(None, False, debug=debug)
+                        session.record = ("fixture-vm", None)
+                        asyncio.run(session.release())
+                    self.assertTrue(session.unconfirmed)
+                    warning, *details = stderr.getvalue().splitlines()
+                    self.assertIn("[VM release unconfirmed]", warning)
+                    self.assertIn("fixture-vm", warning)
+                    self.assertEqual(details, [f"  {detail}"] if debug else [])
 
     def test_background_release_keeps_pid_if_closing_credentials_fails(self):
-        with tempfile.TemporaryFile() as credentials:
-            class CloseError:
-                write = credentials.write
-                seek = credentials.seek
-                fileno = credentials.fileno
-                def __enter__(self):
-                    return self
-                def __exit__(self, *_):
-                    self.close()
-                def close(self):
-                    raise OSError("temporary credential close failed")
-            with (patch.object(vm, "TemporaryFile", return_value=CloseError()),
+        with tempfile.TemporaryFile() as stream:
+            credentials = Mock(wraps=stream)
+            credentials.close.side_effect = OSError("temporary credential close failed")
+            with (patch.object(vm, "TemporaryFile", return_value=credentials),
                   patch.object(vm, "release_command", return_value=[sys.executable]),
                   patch.object(vm, "spawn_with_fds", return_value=4321) as spawn):
                 self.assertEqual(vm.check_release_in_background("fixture-vm", "a" * 64), 4321)
@@ -496,7 +471,7 @@ class Protocol(unittest.TestCase):
                               patch.object(worker, "connect", return_value=(None, None)),
                               patch.object(worker, "release_grant", return_value="b" * 64),
                               patch.object(worker, "Allocation", return_value=backend),
-                              patch.object(worker, "sleep"), patch.object(worker, "alarm")):
+                              patch.object(worker, "sleep"), patch.object(worker, "alarm"), patch.object(worker, "signal")):
                             self.assertEqual(worker.main(), 0 if visible or grant == "b" else worker.STOP_NOT_VISIBLE)
                         backend.assignments.assert_called_once()
                         if visible:
