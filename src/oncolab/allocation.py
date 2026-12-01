@@ -11,8 +11,8 @@ import os
 import re
 import shlex
 import shutil
-import subprocess as sp
 import sys
+from asyncio.subprocess import DEVNULL, PIPE
 from contextlib import nullcontext, suppress
 from importlib.resources import files
 from pathlib import Path
@@ -20,7 +20,7 @@ from signal import SIGINT, SIGKILL
 from tempfile import TemporaryFile
 from time import monotonic
 
-from .diagnostics import diagnostic_bytes, outcome, safe_subprocess_details
+from .diagnostics import diagnostic_bytes, diagnostic_bytes_async, outcome, safe_subprocess_details
 from .duration import format_duration
 from .progress import CHECKING_LOGIN, WAITING, run_step
 
@@ -69,28 +69,37 @@ def colab_python():
     raise AllocationError("Cannot identify the Colab CLI's Python. Install it with 'uv tool install google-colab-cli'.")
 
 
-def write_diagnostic(message, *, stream=None, end="\n"):
-    stream = sys.stderr if stream is None else stream
-    if stream is None:
-        return False
+def diagnostic_line(message, stream, end):
     data = (message + end).encode(getattr(stream, "encoding", None) or "utf-8", "replace")
-    return diagnostic_bytes(data if len(data) <= 512 else data[:511] + b"\n", stream)
+    return data if len(data) <= 512 else data[:511] + b"\n"
 
 
-def write_diagnostics(messages):
+def write_diagnostic(message, *, stream=None, end="\n"):
+    return diagnostic_bytes(diagnostic_line(message, stream or sys.stderr, end), stream)
+
+
+async def write_diagnostic_async(message, *, stream=None, end="\n"):
+    return await diagnostic_bytes_async(diagnostic_line(message, stream or sys.stderr, end), stream)
+
+
+def diagnostic_batch(messages):
     # One budget for replaying a diagnostic transcript, not one per line.
-    stream = sys.stderr
-    if stream is None:
-        return
-    encoding = getattr(stream, "encoding", None) or "utf-8"
+    encoding = getattr(sys.stderr, "encoding", None) or "utf-8"
     batch = bytearray()
     for message in messages:
         data = message.encode(encoding, "replace")
         batch.extend(data[:511] + b"\n")
         if len(batch) >= 16_384:
             break
-    if batch:
-        diagnostic_bytes(bytes(batch), stream)
+    return bytes(batch)
+
+
+def write_diagnostics(messages):
+    diagnostic_bytes(diagnostic_batch(messages))
+
+
+async def write_diagnostics_async(messages):
+    await diagnostic_bytes_async(diagnostic_batch(messages))
 
 
 async def launch(argv, label, diagnostics, *, debug, budget):
@@ -99,8 +108,8 @@ async def launch(argv, label, diagnostics, *, debug, budget):
         loop = asyncio.get_running_loop()
         spawn = asyncio.create_task(loop.subprocess_exec(
             lambda: asyncio.subprocess.SubprocessStreamProtocol(limit=64 * 1024, loop=loop),
-            *argv, stdin=sp.DEVNULL, stdout=sp.PIPE,
-            stderr=error_stream if error_stream is not None else sp.DEVNULL, start_new_session=True,
+            *argv, stdin=DEVNULL, stdout=PIPE,
+            stderr=error_stream if error_stream is not None else DEVNULL, start_new_session=True,
         ))
         interrupted = False
         try:
@@ -242,7 +251,7 @@ async def run_allocator(args, store, name, terminal, color, labels):
         status = await run_step(label, allocate, terminal, color, labels=labels)
     finally:
         # Do not write diagnostics over the live prompt-toolkit renderer.
-        write_diagnostics(outcome(*message, color=color) if isinstance(message, tuple) else message
+        await write_diagnostics_async(outcome(*message, color=color) if isinstance(message, tuple) else message
                           for message in diagnostics)
     if status == 0 and not store.is_file():
         raise AllocationError("The Colab allocator did not store the new session. " + CHECK)

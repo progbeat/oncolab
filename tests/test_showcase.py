@@ -7,10 +7,11 @@ import socket
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
-from signal import SIGINT
+from signal import SIGINT, SIGKILL
 from threading import Event, Thread
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from oncolab import cli, copy, remote
 from oncolab.config import ConfigError, plan
@@ -136,17 +137,18 @@ class Transfers(unittest.TestCase):
                     cancelling.set()
                     raise
 
-            def hook(*args, **kwargs):
+            async def hook(*args, **kwargs):
                 self.assertEqual(destination.read_bytes(), b"complete")
                 destination.unlink()
-                return 0
+                return True
 
             with (patch.object(copy.os, "link", side_effect=OSError(errno.EXDEV, "cross-device")),
                   patch.object(copy.shutil, "copyfileobj", side_effect=transfer),
-                  patch.object(remote.fcntl, "flock", side_effect=flock),
-                  patch.object(remote.sp, "call", side_effect=hook) as teardown):
+                  patch.object(remote.fcntl, "flock", side_effect=flock)):
+                teardown = AsyncMock(side_effect=hook)
                 writer = Thread(target=receiver, daemon=True)
-                cleanup = Thread(target=lambda: outcomes.append(lifecycle.cleanup(None)), daemon=True)
+                cleanup = Thread(target=lambda: outcomes.append(
+                    asyncio.run(lifecycle.cleanup(None, run_hook=teardown))), daemon=True)
                 writer.start()
                 try:
                     self.assertTrue(publishing.wait(2))
@@ -172,10 +174,10 @@ class Transfers(unittest.TestCase):
                 "independent": ({"description": "Independent", "teardown": ["cleanup-other"]}, ()),
             })
             lifecycle.began.update(lifecycle.nodes)
+            hook = AsyncMock(return_value=True)
             with (patch.object(remote, "quiesce_archive", return_value=False),
-                  patch.object(remote.sp, "call", return_value=0) as hook,
                   patch("sys.stderr", new_callable=io.StringIO)):
-                self.assertFalse(lifecycle.cleanup(None))
+                self.assertFalse(asyncio.run(lifecycle.cleanup(None, run_hook=hook)))
             self.assertTrue((Path(tmp) / "cancelled").exists())
             self.assertEqual([call.args[0] for call in hook.call_args_list], [["cleanup-other"]])
 
@@ -186,64 +188,69 @@ class Transfers(unittest.TestCase):
         blockers = [Event() for _ in range(5)]
 
         class Broker:
-            stdout = iter(tuple(f"{name}\n" for name in groups))
+            def __init__(self):
+                self.stdout = asyncio.StreamReader()
+                for name in groups:
+                    self.stdout.feed_data(f"{name}\n".encode())
+                self.stdout.feed_eof()
+                self.returncode = 0
 
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_):
-                pass
-
-            def wait(self):
+            async def wait(self):
                 return 0
 
-        def archive(*_, debug=False):
-            if not all(started.wait(1) for started in blockers):
+        async def archive(*_, **__):
+            if not await asyncio.to_thread(lambda: all(started.wait(1) for started in blockers)):
                 return "input streams did not start", True
             archived.set()
             return None, True
 
-        def stream(_endpoint, _key, source):
+        def stream(_endpoint, _key, source, *, channels=None):
             blockers[int(source.name[-1])].set()
             return (None if archived.wait(2) else "archive starved by stdin streams"), True
 
-        with (
-            patch.object(cli.sp, "Popen", return_value=Broker()),
-            patch.object(cli, "upload", archive),
-            patch.object(cli, "upload_stream", stream),
-        ):
-            self.assertEqual(cli.upload_tasks([], "the-peer", "/job", groups, "/forwarded"), [])
+        async def exercise():
+            with (
+                patch.object(cli, "copy_process", return_value=nullcontext(Broker())),
+                patch.object(cli, "upload", archive),
+                patch.object(cli, "upload_stream", stream),
+            ):
+                self.assertEqual(await cli.upload_tasks([], "the-peer", "/job", groups, "/forwarded"), [])
+
+        asyncio.run(exercise())
 
     def test_late_stream_failure_is_reported_before_the_broker_exits(self):
-        reported = Event()
+        async def exercise():
+            reported = asyncio.Event()
 
-        def lines():
-            yield "stream\n"
-            if not reported.wait(2):
-                raise AssertionError("stream failure must be printed while SSH can still be active")
+            class Broker:
+                returncode = 0
 
-        class Broker:
-            stdout = lines()
+                def __init__(self):
+                    self.stdout = self
+                    self.first = True
 
-            def __enter__(self):
-                return self
+                async def readline(self):
+                    if self.first:
+                        self.first = False
+                        return b"stream\n"
+                    await asyncio.wait_for(reported.wait(), timeout=2)
+                    return b""
 
-            def __exit__(self, *_):
-                pass
+                async def wait(self):
+                    return 0
 
-            def wait(self):
-                return 0
+            async def printing(message, **_):
+                self.assertEqual(message, "[Copy failed] test stream failure")
+                reported.set()
 
-        def printing(message, **_):
-            self.assertEqual(message, "[Copy failed] test stream failure")
-            reported.set()
+            with (patch.object(cli, "copy_process", return_value=nullcontext(Broker())),
+                  patch.object(cli, "upload_stream", return_value=("test stream failure", True)),
+                  patch.object(cli, "write_diagnostic_async", side_effect=printing) as output):
+                self.assertEqual(await cli.upload_tasks([], "peer", "/job", {"stream": ((), Path("input"))},
+                                                        "/forwarded"), ["test stream failure"])
+            output.assert_awaited_once()
 
-        with (patch.object(cli.sp, "Popen", return_value=Broker()),
-              patch.object(cli, "upload_stream", return_value=("test stream failure", True)),
-              patch.object(cli, "write_diagnostic", side_effect=printing) as output):
-            self.assertEqual(cli.upload_tasks([], "peer", "/job", {"stream": ((), Path("input"))},
-                                              "/forwarded"), ["test stream failure"])
-        output.assert_called_once()
+        asyncio.run(exercise())
 
     def test_streamlocal_upload_framing_with_socketpair(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -419,10 +426,10 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
             patch.dict(os.environ, {}),
             patch.object(remote.sys, "argv", args),
             patch.object(remote, "enter_workdir"),
-            patch.object(remote, "progress", return_value=0, create=True),
+            patch.object(remote, "progress_async", return_value=0),
             patch.object(remote.Lifecycle, "check_services", side_effect=RuntimeError("service exited")),
             patch("sys.stderr", new_callable=io.StringIO) as stderr,
-            patch.object(remote.sp, "Popen") as payload,
+            patch.object(remote, "run_payload") as payload,
             patch.object(remote, "queue_vm_release") as release,
         ):
             self.assertEqual(remote.main(), 1)
@@ -444,7 +451,122 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
                 await lifecycle.prepare(run, {"setup": graph}, None)
             self.assertNotIn("setup:after", lifecycle.began)
         finally:
-            self.assertTrue(lifecycle.cleanup(None))
+            self.assertTrue(await lifecycle.cleanup(None))
+
+    async def test_cancelled_service_spawn_is_owned_by_teardown(self):
+        lifecycle = remote.Lifecycle()
+        started = asyncio.Event()
+
+        async def wait_started(_):
+            started.set()
+            await asyncio.Future()
+
+        child = Mock(wait_started=wait_started)
+        step = {"start": ["fixture"], "description": "Fixture"}
+        with patch.object(remote, "ManagedGroup", return_value=child):
+            task = asyncio.create_task(lifecycle.start("service", step, None))
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertIs(lifecycle.services["service"], child)
+
+    async def test_cancelled_setup_does_not_wait_for_detached_output_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "escaped"
+            command = [sys.executable, "-c", """
+import os, sys, time
+from pathlib import Path
+if not os.fork():
+    os.setsid()
+    path = Path(sys.argv[1])
+    pending = path.with_suffix(".tmp")
+    pending.write_text(str(os.getpid()))
+    pending.rename(path)
+time.sleep(20)
+""", str(pid_file)]
+            run = asyncio.create_task(remote.command_result(command, os.environ))
+
+            async def started():
+                while not pid_file.exists():
+                    await asyncio.sleep(.01)
+
+            try:
+                await asyncio.wait_for(started(), 2)
+                run.cancel()
+                done, _ = await asyncio.wait((run,), timeout=1)
+                self.assertIn(run, done)
+                self.assertTrue(run.cancelled())
+            finally:
+                if pid_file.exists():
+                    try:
+                        os.kill(int(pid_file.read_text()), SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if not run.done():
+                    run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+
+    async def test_service_group_stays_owned_after_the_service_exits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ready, exit_now, write_now, written = (root / name for name in
+                                                  ("ready", "exit", "write", "written"))
+            lifecycle = remote.Lifecycle()
+            lifecycle.environment = os.environ.copy()
+            step = {"description": "service", "start": [sys.executable, "-c", """
+import os, signal, sys, time
+from pathlib import Path
+ready, exit_now, write_now, written = map(Path, sys.argv[1:])
+if not os.fork():
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    pending = ready.with_suffix(".tmp")
+    pending.write_text(str(os.getpid()))
+    pending.rename(ready)
+    while not write_now.exists():
+        time.sleep(.01)
+    written.touch()
+    raise SystemExit(0)
+while not exit_now.exists():
+    time.sleep(.01)
+raise SystemExit(4)
+""", *map(str, (ready, exit_now, write_now, written))]}
+
+            async def until(condition):
+                while not condition():
+                    await asyncio.sleep(.01)
+
+            try:
+                await lifecycle.start("service", step, remote.DEVNULL)
+                service = lifecycle.services["service"]
+                await asyncio.wait_for(until(ready.exists), 2)
+                writer_pid = int(ready.read_text())
+                exit_now.touch()
+                await asyncio.wait_for(until(lambda: service.returncode is not None), 2)
+                self.assertEqual(service.returncode, 4)
+                self.assertEqual(os.getpgid(service.pid), service.pid)
+                self.assertEqual(os.getpgid(writer_pid), service.pid)
+                self.assertTrue(await service.stop())
+                write_now.touch()
+                await asyncio.sleep(.15)
+                self.assertFalse(written.exists())
+            finally:
+                if service := lifecycle.services.get("service"):
+                    await service.stop()
+
+
+    async def test_service_launch_failure_reports_actual_exec_error(self):
+        lifecycle = remote.Lifecycle()
+        lifecycle.environment = os.environ.copy()
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = str(Path(tmp) / "missing")
+            try:
+                with self.assertRaises(FileNotFoundError) as missing_error:
+                    await lifecycle.start("service", {"description": "service", "start": [missing]}, remote.DEVNULL)
+                self.assertEqual(missing_error.exception.filename, missing)
+            finally:
+                if service := lifecycle.services.get("service"):
+                    await service.stop()
 
     async def test_ready_attempt_can_use_more_than_two_seconds(self):
         lifecycle = remote.Lifecycle()
@@ -455,10 +577,10 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
             "ready": [sys.executable, "-c", "import time; time.sleep(2.1)"],
         }
         try:
-            await asyncio.wait_for(lifecycle.start("service", step, remote.sp.DEVNULL), 5)
+            await asyncio.wait_for(lifecycle.start("service", step, remote.DEVNULL), 5)
         finally:
             if service := lifecycle.services.get("service"):
-                remote.stop_process(service)
+                await service.stop()
 
     async def test_cancelled_task_input_unblocks_a_waiting_producer(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -500,7 +622,7 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
                 peer(), lifecycle.prepare(run, {"setup": graph, "jobdir": tmp}, None),
             ), 5)
             self.assertEqual(status, 130)
-            self.assertTrue(lifecycle.cleanup(None))
+            self.assertTrue(await lifecycle.cleanup(None))
             self.assertTrue(cleanup.exists())
 
     async def test_cancelled_partial_task_runs_teardown_and_keeps_transitive_resources_on_failure(self):
@@ -531,13 +653,13 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
                     interrupt(), lifecycle.prepare(run, {"setup": graph}, None),
                 ), 5)
                 self.assertEqual(code, 130)
-                self.assertFalse(lifecycle.cleanup(None))
+                self.assertFalse(await lifecycle.cleanup(None))
                 self.assertTrue((root / "partial-cleaned").exists())
                 self.assertFalse((root / "middle-cleaned").exists())
-                self.assertIsNone(lifecycle.services["setup:service"].poll())
+                self.assertIsNone(lifecycle.services["setup:service"].returncode)
             finally:
                 if service := lifecycle.services.get("setup:service"):
-                    remote.stop_process(service)
+                    await service.stop()
 
     async def test_broker_death_fails_promptly_even_while_queued(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -673,7 +795,7 @@ time.sleep(30)
                 if sender is not None and sender.returncode is None:
                     sender.kill()
                     await sender.communicate()
-                self.assertTrue(lifecycle.cleanup(None))
+                self.assertTrue(await lifecycle.cleanup(None))
 
     def test_failed_dependent_hook_flushes_only_if_no_managed_writer_can_remain(self):
         for writer in (None, "application", "prerequisite", "rclone_mount"):
@@ -694,8 +816,8 @@ time.sleep(30)
                 lifecycle.began = set(lifecycle.nodes)
                 if writer in ("application", "prerequisite"):
                     lifecycle.services[writer] = Mock()
-                hook = Mock(side_effect=[False, True])
-                self.assertFalse(lifecycle.cleanup(None, run_hook=hook))
+                hook = AsyncMock(side_effect=[False, True])
+                self.assertFalse(asyncio.run(lifecycle.cleanup(None, run_hook=hook)))
                 expected = [["failed"]] if writer else [["failed"], ["flush-volume"]]
                 self.assertEqual([c.args[0] for c in hook.call_args_list], expected)
 
@@ -708,7 +830,7 @@ time.sleep(30)
             "setup:render": ({"description": "Render", "teardown": ["false"]}, ("setup:work",)),
         }
         lifecycle.began = set(lifecycle.nodes)
-        drive = Mock()
-        self.assertFalse(lifecycle.cleanup(drive))
+        drive = Mock(close=AsyncMock(return_value=True))
+        self.assertFalse(asyncio.run(lifecycle.cleanup(drive)))
         drive.detach.assert_not_called()
         drive.close.assert_called_once_with({Path("/content/work")}, keep_daemon=True)

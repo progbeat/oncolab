@@ -4,20 +4,26 @@ Safe diagnostic formatting and bounded output belong here. The component
 that encounters a failure decides its outcome, retry, or cleanup.
 """
 
+import asyncio
 import os
 import sys
 import re
 
 DIAGNOSTIC_SECONDS = 5
 
+
 def diagnostic_bytes(data, stream=None, *, deadline=None):
+    return asyncio.run(diagnostic_bytes_async(data, stream, deadline=deadline))
+
+
+async def diagnostic_bytes_async(data, stream=None, *, deadline=None):
     """Best-effort output without changing the caller's descriptor flags."""
+    from contextlib import suppress
     from io import UnsupportedOperation
-    from subprocess import DEVNULL, TimeoutExpired, run
     from time import monotonic
 
     stream = sys.stderr if stream is None else stream
-    if stream is None:
+    if stream is None or not data:
         return False
     try:
         try:
@@ -29,8 +35,19 @@ def diagnostic_bytes(data, stream=None, *, deadline=None):
         timeout = .2 if deadline is None else deadline - monotonic()
         if timeout <= 0:
             return False
-        return run(["/bin/cat"], input=data, stdout=fd, stderr=DEVNULL, timeout=timeout).returncode == 0
-    except (OSError, ValueError, TimeoutExpired):
+        # Do not change the inherited terminal/pipe flags, or leave a blocked
+        # writer alive when the deadline expires or the launcher is cancelled.
+        proc = await asyncio.create_subprocess_exec("/bin/cat", stdin=asyncio.subprocess.PIPE,
+                                                    stdout=fd, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            await asyncio.wait_for(proc.communicate(data), timeout)
+        finally:
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                await proc.wait()
+        return proc.returncode == 0
+    except (OSError, ValueError):
         return False
 
 
@@ -45,6 +62,16 @@ class Diagnostics:
         if self.remaining > 0:
             started = monotonic()
             if diagnostic_bytes(data, deadline=started + self.remaining):
+                self.remaining -= monotonic() - started
+            else:
+                self.remaining = 0
+
+    async def write_async(self, data):
+        from time import monotonic
+
+        if self.remaining > 0:
+            started = monotonic()
+            if await diagnostic_bytes_async(data, deadline=started + self.remaining):
                 self.remaining -= monotonic() - started
             else:
                 self.remaining = 0

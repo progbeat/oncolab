@@ -37,13 +37,15 @@ STOP_DETAILS = {
 
 
 class Failure(Exception):
-    def __init__(self, message, *, retry=False, delay=0, uncertain=False, detail=None, retry_after_hint=False):
+    def __init__(self, message, *, retry=False, delay=0, uncertain=False, detail=None, retry_after_hint=False,
+                 refresh_before_stop=False):
         super().__init__(message)
         self.retry = retry
         self.delay = delay
         self.uncertain = uncertain
         self.detail = detail or message
         self.retry_after_hint = retry_after_hint
+        self.refresh_before_stop = refresh_before_stop
 
 
 def emit(**event):
@@ -201,7 +203,8 @@ class Allocation:
             can_retry = code in retry_details or (code == 429 and (release_request or reconciling))
             raise Failure(f"HTTP {code}: {reason}", retry=can_retry,
                           delay=delay, retry_after_hint=show_holdoff and bool(delay),
-                          uncertain=method == "POST" and code >= 500, detail=retry_details.get(code))
+                          uncertain=method == "POST" and code >= 500, detail=retry_details.get(code),
+                          refresh_before_stop=code == 401 and method == "POST" and path.startswith("/unassign/"))
         raw = response.text.removeprefix(")]}'\n")
         try:
             data = json.loads(raw) if raw.strip() else {}
@@ -302,12 +305,35 @@ class Allocation:
             raise Failure("Google Colab returned an invalid assignment list")
         return {row["endpoint"] for row in rows}
 
+    def refresh_credentials(self, timeout):
+        from google.auth.exceptions import RefreshError, TransportError
+        from google.auth.transport.requests import Request
+        from requests import Session
+
+        deadline = monotonic() + timeout
+        with Session() as session:
+            transport = Request(session)
+
+            def request(url, method="GET", body=None, headers=None, timeout=120, **kwargs):
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TransportError("Colab credential refresh deadline elapsed")
+                return transport(url, method, body, headers, min(timeout, remaining), **kwargs)
+
+            try:
+                # The read and write sessions share this credential object.
+                # Never reopen the login flow or select a different account.
+                self.session.credentials.refresh(request)
+            except (RefreshError, TransportError):
+                return False
+        return True
+
     def stop(self, endpoint, *, timeout=10):
         """Request release, then confirm this exact endpoint is absent."""
         deadline = monotonic() + timeout
         path = "/unassign/" + endpoint
         holdoff = 0
-        # Retry when the stop was not sent or explicitly throttled.
+        # Retry only when the stop was not sent or explicitly rejected.
         # After an ambiguous POST, only verify the result.
         for attempt in range(2):
             if (remaining := deadline - monotonic()) <= 0:
@@ -317,10 +343,18 @@ class Allocation:
                 if isinstance(token, str) and token and (remaining := deadline - monotonic()) > 0:
                     self.request("POST", path, token=token, timeout=min(3, remaining * .65))
             except Failure as exc:
-                if attempt or exc.uncertain or not exc.retry or exc.delay + 2 >= deadline - monotonic():
+                if (attempt or exc.uncertain or not (exc.retry or exc.refresh_before_stop)
+                        or exc.delay + 2 >= deadline - monotonic()):
                     holdoff = exc.delay
                     break
-                sleep(max(.25, exc.delay))
+                if exc.refresh_before_stop:
+                    if exc.delay:
+                        sleep(exc.delay)
+                    remaining = deadline - monotonic()
+                    if remaining <= 0 or not self.refresh_credentials(min(3, remaining * .4)):
+                        break
+                else:
+                    sleep(max(.25, exc.delay))
             else:
                 break
         while (remaining := deadline - monotonic()) > 0:

@@ -3,6 +3,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 from oncolab import cli, remote, volume_hook
 from oncolab.cli import CopyChannels, prepare_copies
 from oncolab.config import ConfigError, plan
-from oncolab.volumes import Export, LocalVolumes, state_filter
+from oncolab.volumes import SUPERVISE, Export, LocalVolumes, state_filter
 
 
 class VolumePlanTests(unittest.TestCase):
@@ -136,7 +137,7 @@ class VolumeLifecycleTests(unittest.TestCase):
                     self.assertTrue(local.has_unflushed_writes)
 
                 with patch.object(volume_hook, "mounted", return_value=None), patch.object(
-                    volume_hook.subprocess, "run", side_effect=mount,
+                    volume_hook, "mount_command", side_effect=mount,
                 ) as run:
                     volume_hook.run(*argv)
                     run.assert_called_once()
@@ -173,7 +174,7 @@ class VolumeLifecycleTests(unittest.TestCase):
 
     def test_unmount_before_host_flush_and_no_flush_on_failure(self):
         with (patch.object(volume_hook, "mounted", return_value=("127.0.0.1:/", "nfs", ["port=9001"])),
-              patch.object(volume_hook.subprocess, "run") as command,
+              patch.object(volume_hook, "mount_command") as command,
               patch.object(volume_hook, "build_opener") as opener):
             response = opener.return_value.open.return_value.__enter__.return_value
             response.status = 204
@@ -195,7 +196,7 @@ class VolumeLifecycleTests(unittest.TestCase):
             target = str(Path(directory).resolve() / "mount")
             with (patch.dict(os.environ, {"PATH": "/opt/venv/bin"}),
                   patch.object(volume_hook, "mounted", return_value=None),
-                  patch.object(volume_hook.subprocess, "run") as command):
+                  patch.object(volume_hook, "mount_command") as command):
                 volume_hook.run("mount", target, "9001", "ro", "0", "")
                 self.assertEqual(command.call_args.args[0][0], "/usr/bin/mount")
                 self.assertEqual(command.call_args.args[0][-1], target)
@@ -216,7 +217,7 @@ class VolumeLifecycleTests(unittest.TestCase):
             local.dispatched = True
             local.tokens = {"token": Mock(flushed=False)}
             with patch("oncolab.volumes.write_diagnostic") as diagnostic:
-                local.__exit__(None, None, None)
+                asyncio.run(local.__aexit__(None, None, None))
                 self.assertIn(str(state), diagnostic.call_args.args[0])
             self.assertEqual((state / "dirty.bin").read_bytes(), b"data")
 
@@ -240,32 +241,96 @@ class VolumeLifecycleTests(unittest.TestCase):
             with (patch.dict("os.environ", {"XDG_STATE_HOME": str(state)}),
                   patch("oncolab.volumes.shutil.which", return_value="/rclone"),
                   patch("oncolab.volumes.Export") as export):
-                with LocalVolumes({"home": volume}, False):
-                    self.assertEqual(export.call_args.args[-1],
-                                     ["--exclude", r"/.local/state\[one\]/oncolab/volumes/**"])
+                export.return_value.start = AsyncMock()
+                export.return_value.wait_ready = AsyncMock()
+                export.return_value.close = AsyncMock()
 
-    def test_interruption_aborts_readiness_before_joining_workers(self):
-        from concurrent.futures import ThreadPoolExecutor
+                async def check():
+                    async with LocalVolumes({"home": volume}, False):
+                        export.return_value.start.assert_awaited_once_with(
+                            "/rclone", ["--exclude", r"/.local/state\[one\]/oncolab/volumes/**"],
+                        )
 
-        pool = Mock(spec=ThreadPoolExecutor)
-        pool.submit.return_value.result.side_effect = KeyboardInterrupt
+                asyncio.run(check())
 
-        def expect_cancel(**kwargs):
-            _, cancelled = pool.submit.call_args.args
-            self.assertTrue(cancelled.is_set())
-            self.assertTrue(kwargs["cancel_futures"])
+    def test_export_supervisor_terminates_child_when_owner_closes(self):
+        async def check():
+            child = ("import signal, sys; "
+                     "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
+                     "print('ready', flush=True); signal.pause()")
+            owner = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", SUPERVISE, sys.executable, "-c", child,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            )
+            try:
+                self.assertEqual(await asyncio.wait_for(owner.stdout.readline(), 5), b"ready\n")
+            finally:
+                owner.stdin.close()
+                self.assertEqual(await asyncio.wait_for(owner.wait(), 6), 0)
 
-        pool.shutdown.side_effect = expect_cancel
-        with tempfile.TemporaryDirectory() as name:
+        asyncio.run(check())
+
+    def test_interrupted_export_spawn_closes_supervisor_owner_pipe(self):
+        async def check(directory):
+            export = Export({}, Path(directory), None)
+            started = asyncio.Event()
+            finish = asyncio.Event()
+            child = Mock(wait=AsyncMock(return_value=0))
+
+            async def spawn(*_args, **_kwargs):
+                started.set()
+                await finish.wait()
+                return child
+
+            with patch("oncolab.volumes.asyncio.create_subprocess_exec", side_effect=spawn):
+                launch = asyncio.create_task(export.start("/rclone", []))
+                await started.wait()
+                launch.cancel()
+                finish.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await launch
+            child.stdin.close.assert_called_once()
+            child.wait.assert_awaited_once()
+
+        with tempfile.TemporaryDirectory() as path:
+            asyncio.run(check(path))
+
+    def test_interruption_cancels_readiness_before_closing_export(self):
+        async def check(name):
             volume = {"source": name, "target": "/mnt/data", "read_only": True}
+            started = asyncio.Event()
+            order = []
+
+            async def ready():
+                try:
+                    started.set()
+                    await asyncio.Future()
+                finally:
+                    order.append("readiness cancelled")
+
+            async def close():
+                order.append("export closed")
+
             with (patch.dict("os.environ", {"XDG_STATE_HOME": name}),
                   patch("oncolab.volumes.shutil.which", return_value="/rclone"),
-                  patch("oncolab.volumes.Export"),
-                  patch("oncolab.volumes.ThreadPoolExecutor", return_value=pool)):
-                with self.assertRaises(KeyboardInterrupt):
-                    with LocalVolumes({"home": volume}, False):
+                  patch("oncolab.volumes.Export") as export):
+                export.return_value.start = AsyncMock()
+                export.return_value.wait_ready = ready
+                export.return_value.close = close
+
+                async def enter():
+                    async with LocalVolumes({"home": volume}, False):
                         self.fail("cancelled volume was admitted")
-        pool.shutdown.assert_called_once()
+
+                launch = asyncio.create_task(enter())
+                await started.wait()
+                launch.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await launch
+            self.assertEqual(order, ["readiness cancelled", "export closed"])
+
+        with tempfile.TemporaryDirectory() as name:
+            asyncio.run(check(name))
 
     def test_state_filter_uses_the_spelling_rclone_sees_on_disk(self):
         with tempfile.TemporaryDirectory() as name:
@@ -314,7 +379,7 @@ class VolumeLifecycleTests(unittest.TestCase):
             close = Mock()
             local.stack.callback(close)
             with patch("oncolab.volumes.write_diagnostic") as warn:
-                local.__exit__(None, None, None)
+                asyncio.run(local.__aexit__(None, None, None))
             close.assert_called_once()
             self.assertFalse(temporary.exists())
             self.assertTrue(cache.exists())
@@ -345,8 +410,7 @@ class VolumeLifecycleTests(unittest.TestCase):
               patch.object(cli, "bootstrap_ssh", side_effect=exchange) as ssh,
               patch.object(cli, "call_command_ssh", return_value=(0, b"", False)) as payload,
               patch("sys.stderr", new_callable=io.StringIO) as summary,
-              patch.object(cli.sp, "run", side_effect=lambda argv, **options: (
-                  subprocess.CompletedProcess(argv, int(argv[-1].startswith("rm "))))),
+              patch.object(cli, "ssh_cleanup", side_effect=lambda argv, **options: int(argv[-1].startswith("rm "))),
               ):
             results = iter((subprocess.CompletedProcess([], 255, b"", b"master closed"),
                             subprocess.CompletedProcess([], 0, b"8000", b"")))
@@ -409,29 +473,29 @@ class VolumeLifecycleTests(unittest.TestCase):
                   patch.object(cli, "ssh_options", return_value=(["colab", "ssh"], [], None)),
                   patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
                   patch.object(cli, "call_command_ssh", return_value=(125, b"", False)),
-                  patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)),
+                  patch.object(cli, "ssh_cleanup", return_value=0),
                   patch("sys.stderr", new_callable=io.StringIO),
                   self.assertRaises(KeyboardInterrupt)):
                 try:
                     asyncio.run(cli.run_session("vm", config, None, None, ["true"], False, False, False, Event(), volumes=local))
                 finally:
-                    local.__exit__(None, None, None)
+                    asyncio.run(local.__aexit__(None, None, None))
             self.assertTrue(marker.is_file())
 
     def test_failed_volume_teardown_cancels_pending_copy_and_closes_master(self):
-        started, stopped = Event(), Event()
+        started, stopped = asyncio.Event(), asyncio.Event()
         local = LocalVolumes({}, False)
         local.tokens = {"token": Mock(flushed=False)}
         local.setup = AsyncMock(side_effect=lambda _forward, steps, _private, *, conditional: steps)
 
-        def pending_copy(*_args, channels=None, **_kwargs):
+        async def pending_copy(*_args, channels=None, **_kwargs):
             with channels.track(stopped.set):
                 started.set()
-                self.assertTrue(stopped.wait(2), "the copy channel was not cancelled")
+                await stopped.wait()
             return []
 
-        def failed_teardown(*_args, **_kwargs):
-            self.assertTrue(started.wait(2))
+        async def failed_teardown(*_args, **_kwargs):
+            await asyncio.wait_for(started.wait(), 2)
             return 125, b"", False
 
         config = {"setup": {"reader": {"description": "Reader", "needs": []}},
@@ -441,7 +505,7 @@ class VolumeLifecycleTests(unittest.TestCase):
               patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
               patch.object(cli, "upload_tasks", side_effect=pending_copy),
               patch.object(cli, "call_command_ssh", side_effect=failed_teardown),
-              patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
+              patch.object(cli, "ssh_cleanup", return_value=0) as run):
             self.assertEqual(asyncio.run(cli.run_session(
                 "vm", config, None, None, ["true"], False, False, False, Event(),
                 task_copies={"reader": [(Path("/fixture"), "-", 0o600)]}, volumes=local,

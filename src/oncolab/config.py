@@ -5,14 +5,16 @@ syntax and expansion belong to env.py, runtime readiness to remote.py.
 Do not allocate a VM, start SSH, or execute setup here.
 """
 
+import asyncio
 import graphlib
 import os
 import re
-import subprocess
 import tomllib
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from shutil import which
+
+from .processes import command_result
 
 
 STANDARD_SETUP = {"std:fusermount3": "Preparing FUSE…", "std:rclone": "Preparing rclone…"}
@@ -390,9 +392,11 @@ def default_rclone_config():
 
     if executable := which("rclone"):
         try:
-            output = subprocess.run([executable, "config", "file"], stdin=subprocess.DEVNULL,
-                                    capture_output=True, check=True, timeout=5).stdout
-        except (OSError, subprocess.SubprocessError):
+            result = asyncio.run(command_result([executable, "config", "file"], timeout=5))
+            if result.returncode:
+                raise OSError("rclone config file failed")
+            output = result.stdout
+        except OSError:
             raise ConfigError("Could not query the local rclone config; set [rclone].config for mounts") from None
         header = b"Configuration file is stored at:\n"
         if output.startswith(header) and (path := output[len(header):].removesuffix(b"\n")):

@@ -5,6 +5,7 @@ writeback belong here. Describe the corresponding VM hooks; execute remote
 mount operations in volume_hook.py. Do not decide when to stop the VM.
 """
 
+import asyncio
 import http.client
 import http.server
 import json
@@ -14,38 +15,64 @@ import secrets
 import shutil
 import signal
 import socket
-import subprocess
 import sys
 import time
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import AsyncExitStack, ExitStack, suppress
 from math import isfinite
 from importlib.resources import files
 from pathlib import Path
 from tempfile import mkdtemp
-from threading import Event, Lock, Thread
+from threading import Lock, Thread
 
 from .allocation import write_diagnostic
 from .config import directory_span
 from .diagnostics import outcome
+from .processes import finish_spawn
 
 
 # Internal hooks run on the Colab VM, independently of the user's PATH.
 SYSTEM_PYTHON = "/usr/bin/python3"
-SUPERVISE = """import select, subprocess, sys
-with subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL) as child:
-    while child.poll() is None:
-        if select.select([sys.stdin], [], [], .2)[0]:
-            if child.poll() is None:
-                child.terminate()
+SUPERVISE = """import asyncio, sys
+from contextlib import suppress
+
+async def supervise():
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader()
+    transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
+    try:
+        child = await asyncio.create_subprocess_exec(*sys.argv[1:], stdin=asyncio.subprocess.DEVNULL)
+        done = asyncio.create_task(child.wait())
+        owner = asyncio.create_task(reader.read(1))
+        try:
+            await asyncio.wait((owner, done), return_when=asyncio.FIRST_COMPLETED)
+            if not done.done():
+                with suppress(ProcessLookupError):
+                    child.terminate()
                 try:
-                    child.wait(timeout=4)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-            break
-sys.exit(child.returncode)
+                    await asyncio.wait_for(asyncio.shield(done), 4)
+                except TimeoutError:
+                    with suppress(ProcessLookupError):
+                        child.kill()
+            return await done
+        finally:
+            owner.cancel()
+    finally:
+        transport.close()
+
+sys.exit(asyncio.run(supervise()))
 """
+
+
+async def finish_io(call):
+    """Join an in-flight blocking filesystem/listener operation before unwinding."""
+    task = asyncio.create_task(asyncio.to_thread(call))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with suppress(Exception):
+            await task
+        raise
 
 
 class UnixHTTP(http.client.HTTPConnection):
@@ -115,24 +142,34 @@ def valid_upload(item):
 
 
 class Export:
-    def __init__(self, rclone, volume, temporary, cache, filter_args):
+    def __init__(self, volume, temporary, cache):
         self.volume = volume
+        self.temporary = temporary
         self.rc_path = temporary / "rc.sock"
         self.cache = cache
         self.flushed = False
         self.lock = Lock()
-        options = ["--cache-dir", str(cache)] if cache is not None else []
-        with (temporary / "server.log").open("wb") as output:
-            self.process = subprocess.Popen(
-                [sys.executable, "-c", SUPERVISE, rclone, "rcd", "--config", os.devnull,
-                 "--rc-no-auth", "--rc-addr", "unix://" + str(self.rc_path), *options, *filter_args],
-                stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
-                # Keep the host cache alive while the foreground command handles Ctrl+C.
-                start_new_session=True,
-                env={key: value for key, value in os.environ.items() if not key.startswith("RCLONE_")},
-            )
+        self.process = None
 
-    def wait_ready(self, cancelled):
+    async def start(self, rclone, filter_args):
+        options = ["--cache-dir", str(self.cache)] if self.cache is not None else []
+        with (self.temporary / "server.log").open("wb") as output:
+            try:
+                await finish_spawn(asyncio.create_subprocess_exec(
+                    sys.executable, "-c", SUPERVISE, rclone, "rcd", "--config", os.devnull,
+                    "--rc-no-auth", "--rc-addr", "unix://" + str(self.rc_path), *options, *filter_args,
+                    stdin=asyncio.subprocess.PIPE, stdout=output, stderr=asyncio.subprocess.STDOUT,
+                    # Keep the host cache alive while the foreground command handles Ctrl+C.
+                    start_new_session=True,
+                    env={key: value for key, value in os.environ.items() if not key.startswith("RCLONE_")},
+                ), lambda child: setattr(self, "process", child))
+            except asyncio.CancelledError:
+                # Shut down through the owner pipe, including if rclone is starting.
+                if self.process is not None:
+                    await self.close()
+                raise
+
+    async def wait_ready(self):
         params = {"type": "nfs", "fs": self.volume["source"], "addr": "127.0.0.1:0"}
         if self.cache is None:
             params["read_only"] = True
@@ -140,11 +177,11 @@ class Export:
             params["vfs_cache_mode"] = "full"
         deadline = time.monotonic() + 8
         problem = "RC socket did not become available"
-        while not cancelled.is_set() and self.process.poll() is None and time.monotonic() < deadline:
+        while self.process.returncode is None and time.monotonic() < deadline:
             try:
-                server = self.rc("serve/start", params)
+                server = await asyncio.to_thread(self.rc, "serve/start", params)
             except (FileNotFoundError, ConnectionRefusedError):
-                cancelled.wait(.05)
+                await asyncio.sleep(.05)
                 continue
             except (OSError, ValueError, http.client.HTTPException) as exc:
                 problem = str(exc)
@@ -156,8 +193,6 @@ class Export:
                 return
             problem = "invalid serve/start response"
             break
-        if cancelled.is_set():
-            return
         raise OSError(f"Could not start local NFS export ({problem}). "
                       "Install rclone 1.76.0 or newer with NFS support on this computer.")
 
@@ -206,16 +241,14 @@ class Export:
                 time.sleep(.2)
             raise TimeoutError("rclone did not confirm writeback to the source directory")
 
-    def close(self):
+    async def close(self):
         self.process.stdin.close()
         try:
-            self.process.wait(timeout=6)
-        except subprocess.TimeoutExpired:
-            try:
+            await asyncio.wait_for(self.process.wait(), 6)
+        except TimeoutError:
+            with suppress(ProcessLookupError):
                 os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            self.process.wait()
+            await self.process.wait()
 
 
 class LocalVolumes:
@@ -230,51 +263,59 @@ class LocalVolumes:
         self.state = None
         self.temporary = None
         self.stack = ExitStack()
+        self.processes = AsyncExitStack()
 
-    def __enter__(self):
-        if not self.plans:
-            return self
+    def prepare(self):
         rclone = shutil.which("rclone")
         if not rclone:
             raise OSError("Local volumes require rclone on this computer. Install rclone and try again.")
+        root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "oncolab/volumes"
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        root = root.resolve()
+        filters = {name: state_filter(root, Path(volume["source"]))
+                   for name, volume in self.plans.items()}
+        tmp = self.temporary = Path(mkdtemp(prefix="oc-vol-", dir="/tmp"))
+        if any(not volume["read_only"] for volume in self.plans.values()):
+            self.state = Path(mkdtemp(prefix="session-", dir=root))
+        for number, (name, volume) in enumerate(self.plans.items()):
+            directory = tmp / str(number)
+            directory.mkdir()
+            cache = self.state / str(number) if not volume["read_only"] else None
+            if cache is not None:
+                cache.mkdir(mode=0o700)
+            self.exports[name] = Export(volume, directory, cache)
+        if self.state:
+            (self.state / "recovery.json").write_text(json.dumps({
+                name: {**export.volume, "cache": export.cache.name}
+                for name, export in self.exports.items() if export.cache is not None
+            }, indent=2) + "\n")
+        return rclone, filters
+
+    async def __aenter__(self):
+        if not self.plans:
+            return self
         try:
-            root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "oncolab/volumes"
-            root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            root = root.resolve()
-            filters = {name: state_filter(root, Path(volume["source"]))
-                       for name, volume in self.plans.items()}
-            tmp = self.temporary = Path(mkdtemp(prefix="oc-vol-", dir="/tmp"))
-            if any(not volume["read_only"] for volume in self.plans.values()):
-                self.state = Path(mkdtemp(prefix="session-", dir=root))
-            for number, (name, volume) in enumerate(self.plans.items()):
-                directory = tmp / str(number)
-                directory.mkdir()
-                cache = self.state / str(number) if not volume["read_only"] else None
-                if cache is not None:
-                    cache.mkdir(mode=0o700)
-                export = self.exports[name] = Export(rclone, volume, directory, cache, filters[name])
-                self.stack.callback(export.close)
-            if self.state:
-                (self.state / "recovery.json").write_text(json.dumps({
-                    name: {**export.volume, "cache": export.cache.name}
-                    for name, export in self.exports.items() if export.cache is not None
-                }, indent=2) + "\n")
-            cancelled = Event()
-            workers = ThreadPoolExecutor()
+            rclone, filters = await finish_io(self.prepare)
+            for name, export in self.exports.items():
+                await export.start(rclone, filters[name])
+                self.processes.push_async_callback(export.close)
+            # Join every startup even if one fails, without treating errors as
+            # concurrently raised exceptions with a different public message.
+            startup = [asyncio.create_task(export.wait_ready()) for export in self.exports.values()]
             try:
-                for startup in [workers.submit(export.wait_ready, cancelled) for export in self.exports.values()]:
-                    startup.result()
+                await asyncio.gather(*startup)
             finally:
-                cancelled.set()
-                workers.shutdown(cancel_futures=True)
+                for task in startup:
+                    task.cancel()
+                await asyncio.gather(*startup, return_exceptions=True)
             if self.state:
                 for ex in self.exports.values():
                     if not ex.volume["read_only"]:
                         self.tokens[secrets.token_hex(24)] = ex
-                self.start_flush_listener()
+                await finish_io(self.start_flush_listener)
             return self
         except BaseException:
-            self.__exit__(None, None, None)
+            await self.__aexit__(None, None, None)
             raise
 
     def start_flush_listener(self):
@@ -367,15 +408,21 @@ class LocalVolumes:
     def unconfirmed(self):
         return self.dispatched and self.has_unflushed_writes
 
-    def __exit__(self, *exc):
+    async def __aexit__(self, *exc):
         try:
-            self.stack.close()
+            try:
+                await finish_io(self.stack.close)
+            finally:
+                await self.processes.aclose()
         finally:
-            if self.temporary:
-                shutil.rmtree(self.temporary, ignore_errors=True)
-            if self.state:
-                if self.unconfirmed:
-                    write_diagnostic(outcome("Volume writes unconfirmed", f"Kept the local cache at {self.state}.",
-                                             color=self.color))
-                else:
-                    shutil.rmtree(self.state, ignore_errors=True)
+            await finish_io(self.remove_state)
+
+    def remove_state(self):
+        if self.temporary:
+            shutil.rmtree(self.temporary, ignore_errors=True)
+        if self.state:
+            if self.unconfirmed:
+                write_diagnostic(outcome("Volume writes unconfirmed", f"Kept the local cache at {self.state}.",
+                                         color=self.color))
+            else:
+                shutil.rmtree(self.state, ignore_errors=True)

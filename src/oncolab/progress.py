@@ -4,9 +4,10 @@ Live rows, elapsed times, and retained summaries belong here. Progress
 must not decide whether a command ran or whether a VM was released.
 """
 
-import subprocess as sp
 import sys
 
+from .diagnostics import diagnostic_bytes, diagnostic_bytes_async
+from .processes import command_result
 from .duration import format_duration
 
 ALLOCATING = "Creating Colab VM…"
@@ -106,6 +107,10 @@ class SetupTimeline:
 
 
 def completed_steps(rows, labels, color, *, failed=False):
+    diagnostic_bytes(completed_rows(rows, labels, color, failed=failed))
+
+
+def completed_rows(rows, labels, color, *, failed=False):
     """Write the retained transcript apart from both live UI and stdout."""
     import os
     import termios
@@ -122,7 +127,7 @@ def completed_steps(rows, labels, color, *, failed=False):
 
     stream = sys.stderr
     if stream is None:
-        return
+        return b""
     rows = [(indent, display_label(label), started, ended) for indent, label, started, ended in rows]
     terminal = stream.isatty()
     tty = terminal and os.environ.get("TERM", "dumb") != "dumb"
@@ -141,8 +146,8 @@ def completed_steps(rows, labels, color, *, failed=False):
             flags = termios.tcgetattr(fd)[1]
             if not (flags & termios.OPOST and flags & termios.ONLCR):
                 newline = "\r\n"
-    with suppress(OSError, ValueError, sp.TimeoutExpired):
-        lines = bytearray()
+    lines = bytearray()
+    with suppress(OSError, ValueError):
         for indent, label, started, ended in rows:
             duration = format_duration(ended - started)
             padding = width - indent - get_cwidth(label)
@@ -165,20 +170,13 @@ def completed_steps(rows, labels, color, *, failed=False):
                 label = f"\x1b[2m{label}\x1b[0m"
                 timer = f"\x1b[36m{timer}\x1b[0m"
             line = f"{' ' * indent}{mark} {label}{' ' * max(0, padding)}  {timer}{newline}"
-            if fd is None:
-                stream.write(line)
-                stream.flush()
-                continue
             lines.extend(line.encode("utf-8"))
-        if lines:
-            # Any diagnostic sink can stop draining. Bound the write
-            # without changing the caller's shared file descriptor flags
-            # or buffering data Python would retry at process shutdown.
-            sp.run(["/bin/cat"], input=bytes(lines), stdout=fd, stderr=sp.DEVNULL, timeout=.2)
+    return bytes(lines)
 
 
 def setup_summary_socket(path):
     """A separate SSH stream keeps retained rows off the command's PTY."""
+    import asyncio
     import json
     import os
     import socket
@@ -194,22 +192,24 @@ def setup_summary_socket(path):
                 bound = True
                 os.chmod(path, 0o600)
                 listener.listen(1)
-                listener.settimeout(1)
+                listener.setblocking(False)
             except OSError:
                 if listener is not None:
                     listener.close()
                 listener = None
 
-        def send(rows):
+        async def send(rows):
             if listener is not None:
+                loop = asyncio.get_running_loop()
                 with suppress(OSError):
-                    peer, _ = listener.accept()
+                    async with asyncio.timeout(1):
+                        peer, _ = await loop.sock_accept(listener)
                     with peer:
-                        peer.settimeout(.5)
-                        peer.sendall(json.dumps(rows).encode() + b"\n")
-                        # The local writer acknowledges after rendering to
-                        # stderr. Do not release a command into a stale frame.
-                        peer.recv(1)
+                        async with asyncio.timeout(.5):
+                            await loop.sock_sendall(peer, json.dumps(rows).encode() + b"\n")
+                        # Do not release a command into a stale frame.
+                        async with asyncio.timeout(.5):
+                            await loop.sock_recv(peer, 1)
 
         yield send if path else None
     finally:
@@ -226,8 +226,6 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
     import os
     from contextlib import ExitStack, contextmanager, suppress
     from inspect import iscoroutinefunction
-    from os import killpg
-    from signal import SIGKILL
     from time import monotonic
 
     # The remote runner receives this function and the duration formatter without their modules.
@@ -446,7 +444,7 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
                 waiting.started = monotonic()
                 bar.counters.append(waiting)
             if takeover:
-                takeover()
+                await takeover()
             stack.enter_context(bar)
 
         def reserve(label):
@@ -471,20 +469,7 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
             try:
                 if iscoroutinefunction(command):
                     return await command()
-                output = sp.PIPE if capture or live else None
-                proc = await asyncio.create_subprocess_exec(
-                    *command, stdin=sp.DEVNULL, stdout=output, stderr=output, start_new_session=True,
-                )
-                try:
-                    stdout, stderr = await proc.communicate()
-                except asyncio.CancelledError:
-                    try:
-                        killpg(proc.pid, SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    await proc.communicate()
-                    raise
-                return sp.CompletedProcess(command, proc.returncode, stdout, stderr)
+                return await command_result(command, capture=capture or live)
             finally:
                 if counter is not None:
                     counter.done = True
@@ -517,9 +502,9 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
         if timings and timeline is not None and timeline.status == 0:
             rows = timeline.rows(True)
             if send_summary is not None:
-                send_summary(rows)
+                await send_summary(rows)
             else:
-                completed_steps(rows, labels, color)
+                await diagnostic_bytes_async(completed_rows(rows, labels, color))
         return result
 
 

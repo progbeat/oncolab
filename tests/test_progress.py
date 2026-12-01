@@ -191,7 +191,7 @@ completed_steps([(0, "Setting up…", 0, 2), (2, "Mounting Drive…", 1, 2)],
                 async def transcript():
                     async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
                         tasks.create_task(read_setup_summary(path, ["Setting up…"], False))
-                        await asyncio.to_thread(send, [(0, "Setting up…", 0, 2)])
+                        await send([(0, "Setting up…", 0, 2)])
                         self.assertRegex(stderr.getvalue(), r"^✓ Setting up… +2\.0s\n$")
 
                 asyncio.run(transcript())

@@ -313,7 +313,7 @@ class Teardown(unittest.TestCase):
             argv = ["remote.py", str(Path(tmp) / "drive"), "0", json.dumps(plan), "unused"]
             with (patch("sys.argv", argv), patch.dict(os.environ),
                   patch.object(remote, "enter_workdir") as enter,
-                  patch.object(remote, "progress", create=True) as progress,
+                  patch.object(remote, "progress_async") as progress,
                   patch("sys.stderr", new_callable=io.StringIO) as stderr):
                 self.assertEqual(remote.main(), 1)
                 self.assertIn("Staged environment is missing", stderr.getvalue())
@@ -380,7 +380,7 @@ class Teardown(unittest.TestCase):
             argv = ["remote.py", str(root / "drive"), "0", json.dumps(plan)]
             with (patch("sys.argv", argv), patch.dict(os.environ), patch.object(remote, "enter_workdir"),
                   patch.object(remote, "SetupGate", return_value=gate),
-                  patch.object(remote, "progress", return_value=(0, {}, {}, {})),
+                  patch.object(remote, "progress_async", return_value=(0, {}, {}, {})),
                   patch.object(remote, "send_setup_output"), patch.object(remote, "receive", return_value=["drained"]),
                   patch.object(remote.Lifecycle, "cleanup") as cleanup,
                   tempfile.TemporaryFile(mode="w+") as stderr, patch("sys.stderr", stderr),
@@ -452,12 +452,12 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             drive = remote.DriveMounts(tmp)
             drive.environment = {"PATH": "/profile/bin:/usr/bin", "MODE": "shared"}
-            with (patch.object(remote.sp, "Popen") as daemon, patch.object(Path, "is_socket", return_value=True),
+            with (patch.object(remote, "ManagedGroup", return_value=Mock(wait_started=AsyncMock())) as daemon, patch.object(Path, "is_socket", return_value=True),
                   patch.object(remote, "command_result", new_callable=AsyncMock) as client):
                 client.return_value = subprocess.CompletedProcess([], 0)
                 await drive.start()
                 await drive.rc("config/setpath", path="/dev/null")
-            self.assertIs(daemon.call_args.kwargs["env"], drive.environment)
+            self.assertIs(daemon.call_args.args[1], drive.environment)
             self.assertIs(client.await_args.args[1], drive.environment)
 
     async def test_parallel_setup_and_dependencies(self):
@@ -485,9 +485,11 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
             drive = remote.DriveMounts(tmp)
             drive.server = Mock()
             drive.attached = [Path("/mnt/a"), Path("/mnt/b")]
-            with patch("oncolab.remote.sp.call", side_effect=[1, 0]) as call:
-                self.assertFalse(drive.close())
-                self.assertEqual(call.call_count, 2)
+            commands = [Mock(wait=AsyncMock(return_value=code)) for code in (1, 0)]
+            with (patch.object(remote.asyncio, "create_subprocess_exec", side_effect=commands) as launch,
+                  patch.object(remote, "report_async")):
+                self.assertFalse(await drive.close())
+                self.assertEqual(launch.await_count, 2)
             drive.server.terminate.assert_not_called()
 
 
@@ -735,7 +737,7 @@ target = "/mnt/work"
 
                 with (patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
                       patch.object(cli, "bootstrap_ssh", side_effect=lambda argv, data: run(argv, input=data)),
-                      patch.object(cli.sp, "run", side_effect=run), patch.object(cli, "call_with_upload", return_value=255),
+                      patch.object(cli, "ssh_cleanup", side_effect=lambda argv, **kw: run(argv, **kw).returncode), patch.object(cli, "call_with_upload", return_value=255),
                       patch("sys.stderr", new_callable=io.StringIO) as stderr):
                     result = asyncio.run(cli.run_session("failed-session", {"setup": {}, "env": {"TEST_SECRET": "fixture"}},
                                              b"private", None,
@@ -764,7 +766,7 @@ target = "/mnt/work"
               patch.object(cli, "allocate", return_value=("session", 0)) as allocate,
               patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
               patch.object(cli, "bootstrap_ssh", side_effect=lambda argv, data: ssh(argv, input=data)),
-              patch.object(cli.sp, "run", side_effect=ssh),
+              patch.object(cli, "ssh_cleanup", side_effect=lambda argv, **kw: ssh(argv, **kw).returncode),
               patch.object(cli, "call_with_upload", return_value=0) as run_payload,
               patch("sys.stderr", new_callable=io.StringIO) as stderr):
             self.assertEqual(cli.main(), 0)
@@ -831,7 +833,7 @@ target = "/mnt/work"
                   patch("oncolab.config.which", return_value=None),
                   patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
                   patch.object(cli, "bootstrap_ssh", side_effect=lambda argv, data: run(argv, input=data)),
-                  patch.object(cli.sp, "run", side_effect=run),
+                  patch.object(cli, "ssh_cleanup", side_effect=lambda argv, **kw: run(argv, **kw).returncode),
                   patch.object(cli, "call_with_upload", side_effect=lambda argv, *_args, **_kwargs: run(argv).returncode),
                   patch("sys.stderr", new_callable=io.StringIO) as stderr):
                 self.assertEqual(cli.main(), 0)
@@ -943,6 +945,36 @@ target = "/mnt/work"
     def test_unrelated_mux_status_does_not_confirm_local_copy_abort(self):
         self.assertFalse(cli.ssh_exit_confirmed(255, b"debug2: Received exit status from master 7\n"))
 
+    def test_cancellation_during_master_close_still_sends_the_exit_request(self):
+        async def exercise():
+            entered, finish = asyncio.Event(), asyncio.Event()
+            exited = []
+
+            async def close(argv):
+                self.assertIn("-O", argv)
+                entered.set()
+                await finish.wait()
+                exited.append(True)
+                return 0
+
+            config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
+            with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
+                  patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+                  patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+                  patch.object(cli, "call_command_ssh", return_value=(0, b"", False)),
+                  patch.object(cli, "ssh_cleanup", side_effect=close)):
+                run = asyncio.create_task(cli.run_session("vm", config, None, None, ["true"],
+                                                          False, False, False, Event()))
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                run.cancel()
+                await asyncio.sleep(0)
+                finish.set()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(run, timeout=2)
+            self.assertEqual(exited, [True])
+
+        asyncio.run(exercise())
+
     def test_confirmed_payload_reaps_ssh_owner_before_closing_transport(self):
         async def exercise():
             owner = Mock(stdout=SimpleNamespace(readline=AsyncMock(return_value=cli.ssh_pipeline.SETUP_LISTENING)),
@@ -956,7 +988,7 @@ target = "/mnt/work"
                   patch.object(asyncio.get_running_loop(), "subprocess_exec", return_value=(transport, Mock())),
                   patch.object(asyncio.subprocess, "Process", return_value=owner),
                   patch.object(cli, "call_command_ssh", return_value=(42, b"", False)),
-                  patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0))):
+                  patch.object(cli, "ssh_cleanup", return_value=0)):
                 self.assertEqual(await cli.run_session("vm", config, None, None, ["true"],
                                                        False, False, False, Event()), 42)
             transport.close.assert_called_once()
@@ -981,12 +1013,11 @@ target = "/mnt/work"
                       patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
                       patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
                       patch.object(cli, "call_command_ssh", return_value=(status, log, False)),
-                      patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)),
-                      patch.object(cli, "ThreadPoolExecutor") as transfers,
+                      patch.object(cli, "ssh_cleanup", return_value=0),
+                      patch.object(cli, "upload", return_value=(None, True)),
                       patch("oncolab.vm.stop_vm", return_value=0) as stop,
                       patch("oncolab.vm.check_release_in_background", side_effect=backup_error) as backup):
                     copies = [(Path("/fixture"), "/content/file")] if status == 2 else ()
-                    transfers.return_value.__enter__.return_value.submit.return_value = Future()
                     result = cli.execute(args, ["true"], config, None, None, copies, {}, False, False, store)
                 self.assertEqual(result, status)
                 stop.assert_not_called()
@@ -1144,17 +1175,25 @@ target = "/mnt/work"
             with (patch("sys.argv", argv), patch.object(cli, "LocalVolumes") as volumes,
                   patch.object(cli, "allocate") as allocate,
                   patch("sys.stderr", new_callable=io.StringIO) as stderr):
-                volumes.return_value.__enter__.side_effect = start_export
+                volumes.return_value.__aenter__.side_effect = start_export
                 self.assertEqual(cli.main(), 130)
             allocate.assert_not_called()
             self.assertIn("[cancelled]", stderr.getvalue())
             self.assertNotIn("exporter readiness expired", stderr.getvalue())
 
     def test_local_signal_during_volume_close_stops_vm_before_exporter_finishes(self):
+        for scope in ("volume", "session directory"):
+            with self.subTest(scope=scope):
+                self.check_release_before_local_close(scope)
+
+    def check_release_before_local_close(self, scope):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.toml"
             config.touch()
-            argv = ["oncolab", "--config", str(config), "-v", f"{tmp}:/content/export", "--", "true"]
+            argv = ["oncolab", "--config", str(config)]
+            if scope == "volume":
+                argv += ["-v", f"{tmp}:/content/export"]
+            argv += ["--", "true"]
             closing, released, unblock = Event(), Event(), Event()
             released_before_close = []
 
@@ -1162,12 +1201,19 @@ target = "/mnt/work"
                 def __init__(self, *args):
                     pass
 
-                def __enter__(self):
+                async def __aenter__(self):
                     return self
 
-                def __exit__(self, *args):
+                async def __aexit__(self, *args):
                     closing.set()
-                    unblock.wait()
+                    await asyncio.to_thread(unblock.wait)
+
+            class SessionDirectory(tempfile.TemporaryDirectory):
+                def cleanup(self):
+                    if scope == "session directory" and Path(self.name).name.startswith("oncolab-session-"):
+                        closing.set()
+                        unblock.wait(5)
+                    super().cleanup()
 
             def allocate(args, terminal, color, store, labels):
                 store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
@@ -1191,6 +1237,7 @@ target = "/mnt/work"
             sender.start()
             try:
                 with (patch("sys.argv", argv), patch.object(cli, "LocalVolumes", Exports),
+                      patch.object(cli, "TemporaryDirectory", SessionDirectory),
                       patch.object(cli, "allocate", side_effect=allocate),
                       patch.object(cli, "retry_ssh", side_effect=confirmed),
                       patch("oncolab.vm.check_release_in_background", side_effect=OSError("fixture")),
@@ -1263,7 +1310,7 @@ target = "/mnt/work"
               patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
               patch.object(cli, "show_remote_handoff", return_value=False) as handoff,
               patch.object(cli, "terminal_settings", return_value=nullcontext((None, None))),
-              patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)),
+              patch.object(cli, "ssh_cleanup", return_value=0),
               patch.object(cli, "call_command_ssh", return_value=(0, b"", False)) as launch):
             self.assertEqual(asyncio.run(cli.run_session("test", config, None, None, ["true"], False, True, False, Event())), 0)
         handoff.assert_called_once()
@@ -1299,13 +1346,22 @@ target = "/mnt/work"
                 store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
                 return "test", 0
 
-            def upload(*args, **kwargs):
+            def archive(*args, **kwargs):
                 started.set()
                 unblock.wait(5)
-                return "destination exists", False
 
-            def lose_connection(*args, **kwargs):
-                self.assertTrue(started.wait(1))
+            from contextlib import asynccontextmanager
+            @asynccontextmanager
+            async def copy_process(*args, **stdio):
+                proc = await asyncio.create_subprocess_exec("/bin/cat", **stdio)
+                try:
+                    yield proc
+                finally:
+                    if proc.returncode is None:
+                        await cli.terminate_ssh(proc)
+
+            async def lose_connection(*args, **kwargs):
+                self.assertTrue(await asyncio.to_thread(started.wait, 2))
                 return 255, b"Control master terminated unexpectedly", False
 
             def stop_vm(*_):
@@ -1325,15 +1381,16 @@ target = "/mnt/work"
                       patch.object(cli, "allocate", side_effect=allocate),
                       patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
                       patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
-                      patch.object(cli, "upload", side_effect=upload),
+                      patch.object(cli, "send_archive", side_effect=archive),
+                      patch.object(cli, "copy_process", copy_process),
                       patch.object(cli, "call_command_ssh", side_effect=lose_connection),
                       patch("oncolab.vm.stop_vm", side_effect=stop_vm),
-                      patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)),
+                      patch.object(cli, "ssh_cleanup", return_value=0),
                       patch("sys.stderr", new_callable=io.StringIO) as stderr):
                     status = cli.execute(args, ["true"], config, None, None, [(Path("/fixture"), "/content/file")],
                                          {}, False, False, store)
                 self.assertEqual(status, 255)
-                self.assertIn("[Copy failed] destination exists", stderr.getvalue())
+                self.assertIn("[SSH connection failed]", stderr.getvalue())
             finally:
                 unblock.set()
                 probe.join()

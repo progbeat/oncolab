@@ -3,11 +3,14 @@ import errno
 import io
 import os
 import shlex
+import signal
 import stat
 import subprocess
 import tarfile
 import sys
+from threading import Event
 from concurrent.futures import Future
+from contextlib import suppress
 import tempfile
 import unittest
 from pathlib import Path
@@ -154,7 +157,9 @@ class Copy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             local_ssh = root / "ssh"
-            local_ssh.write_text(f"#!/bin/sh\nfor arg; do command=$arg; done\n"
+            calls = root / "calls"
+            local_ssh.write_text(f"#!/bin/sh\necho invoked >> {shlex.quote(str(calls))}\n"
+                                 "for arg; do command=$arg; done\n"
                                  f"export PATH={shlex.quote(str(Path(sys.executable).parent))}:$PATH\n"
                                  'exec sh -c "$command"\n')
             local_ssh.chmod(0o755)
@@ -165,8 +170,8 @@ class Copy(unittest.TestCase):
             occupied = root / "remote"
             occupied.touch()
             # This must not open a fallback SSH channel after failure was reported.
-            with patch("oncolab.cli.sp.run", side_effect=AssertionError("fallback attempted")):
-                error, notified = upload([str(local_ssh)], "target", str(result), [source], [str(occupied)])
+            error, notified = asyncio.run(upload([str(local_ssh)], "target", str(result), [source], [str(occupied)]))
+            self.assertEqual(calls.read_text().splitlines(), ["invoked"])
             self.assertIn("already exists", error)
             self.assertTrue(notified)
             self.assertEqual(result.read_text(), "failed")
@@ -178,6 +183,73 @@ class Copy(unittest.TestCase):
                                       future))
             self.assertEqual(status, 1)
             self.assertTrue(cleanup.exists())
+
+    def test_cancel_reaps_copy_ssh_without_waiting_for_file_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            local_ssh = root / "ssh"
+            pid_file = root / "pid"
+            local_ssh.write_text("#!/bin/sh\n"
+                                 f"echo $$ > {shlex.quote(str(pid_file))}\n"
+                                 "exec /bin/cat > /dev/null\n")
+            local_ssh.chmod(0o755)
+            started, unblock, finished = Event(), Event(), Event()
+
+            def stalled_archive(*_):
+                started.set()
+                unblock.wait(5)
+                finished.set()
+
+            async def exercise():
+                task = asyncio.create_task(upload([str(local_ssh)], "target", str(root / "result")))
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                    async with asyncio.timeout(2):
+                        while not (pid_file.exists() and pid_file.read_text().strip()):
+                            await asyncio.sleep(.01)
+                    pid = int(pid_file.read_text())
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, timeout=2)
+                    self.assertFalse(finished.is_set())
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                finally:
+                    unblock.set()
+
+            with patch("oncolab.cli.send_archive", side_effect=stalled_archive):
+                asyncio.run(exercise())
+
+    def test_cancelling_copy_does_not_wait_for_stdout_inherited_by_a_helper(self):
+        from oncolab.cli import copy_process
+
+        async def check(pid_file):
+            code = ("import os,sys,time; from pathlib import Path; "
+                    "pid=os.fork(); "
+                    "Path(sys.argv[1]).write_text(str(os.getpid())) if not pid else None; time.sleep(30)")
+
+            async def wait_for_output():
+                async with copy_process(sys.executable, "-c", code, str(pid_file),
+                                        stdout=asyncio.subprocess.PIPE) as child:
+                    await child.stdout.readline()
+
+            task = asyncio.create_task(wait_for_output())
+            try:
+                async with asyncio.timeout(2):
+                    while not pid_file.exists() or not pid_file.read_text():
+                        await asyncio.sleep(.01)
+                task.cancel()
+                done, _ = await asyncio.wait((task,), timeout=2)
+                self.assertIn(task, done)
+                self.assertTrue(task.cancelled())
+            finally:
+                if pid_file.exists() and pid_file.read_text():
+                    with suppress(ProcessLookupError):
+                        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                await asyncio.gather(task, return_exceptions=True)
+
+        with tempfile.TemporaryDirectory() as root:
+            asyncio.run(check(Path(root) / "helper"))
 
     def test_reject_links_and_truncated_stream(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -250,6 +322,7 @@ class Copy(unittest.TestCase):
             source = """
 import asyncio, sys, termios, threading, time
 from concurrent.futures import Future
+from contextlib import suppress
 from pathlib import Path
 from oncolab.cli import call_command_ssh
 root = Path(sys.argv[1])

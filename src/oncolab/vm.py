@@ -8,16 +8,18 @@ Delegate Colab API calls to allocation_worker.py.
 
 import asyncio
 import json
+import os
 import re
-import subprocess as sp
+from asyncio.subprocess import DEVNULL, PIPE
 from contextlib import suppress
 from importlib.resources import files
 from signal import SIGHUP, SIGINT, SIGTERM, SIG_IGN, getsignal, signal
 from tempfile import TemporaryFile
 
-from .allocation import AllocationError, colab_python, write_diagnostic
+from .allocation import AllocationError, colab_python, write_diagnostic_async
 from .allocation_worker import STOP_DETAILS
 from .diagnostics import outcome
+from .processes import spawn_with_fds
 
 
 def release_command(action, endpoint):
@@ -29,14 +31,19 @@ def check_release_in_background(endpoint, grant):
     with TemporaryFile() as credentials:
         credentials.write((grant or "").encode())
         credentials.seek(0)
-        sp.Popen(release_command("--stop-if-assigned", endpoint), stdin=credentials,
-                 stdout=sp.DEVNULL, stderr=sp.DEVNULL, start_new_session=True)
+        argv = release_command("--stop-if-assigned", endpoint)
+        # The fallback deliberately outlives the launcher and its event loop.
+        spawn_with_fds(argv, setsid=True, file_actions=[
+            (os.POSIX_SPAWN_DUP2, credentials.fileno(), 0),
+            (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0),
+            (os.POSIX_SPAWN_DUP2, 1, 2),
+        ])
 
 
 async def stop_vm(endpoint, grant):
     proc = await asyncio.create_subprocess_exec(
-        *release_command("--stop", endpoint), stdin=sp.PIPE,
-        stdout=sp.DEVNULL, stderr=sp.DEVNULL, start_new_session=True,
+        *release_command("--stop", endpoint), stdin=PIPE,
+        stdout=DEVNULL, stderr=DEVNULL, start_new_session=True,
     )
     try:
         await asyncio.wait_for(proc.communicate((grant or "").encode()), timeout=14)
@@ -55,6 +62,7 @@ class VMSession:
         self.unconfirmed = False
         self.remote_finished = False
         self.termination_signal = None
+        self.cancellation_delivered = False
         self.closing = False
         self.closed = False
         self.release_mode = None
@@ -76,12 +84,15 @@ class VMSession:
                 self.task.get_loop().call_soon_threadsafe(self.cancel)
 
     def cancel(self):
-        if not self.closing:
+        if not self.closing and not self.cancellation_delivered:
+            self.cancellation_delivered = True
             self.task.cancel()
 
     def check_interrupted(self):
         # Do not cross a launch boundary even if a nested await caught cancellation.
         if self.termination_signal is not None:
+            # An immediate checkpoint may run before the queued callback.
+            self.cancellation_delivered = True
             raise asyncio.CancelledError
 
     def capture(self):
@@ -132,10 +143,10 @@ class VMSession:
                 except (AllocationError, OSError) as exc:
                     detail = f"Could not start or wait for the release worker ({type(exc).__name__})"
             if self.unconfirmed:
-                write_diagnostic(outcome("VM release unconfirmed",
+                await write_diagnostic_async(outcome("VM release unconfirmed",
                                          f"Could not verify that VM {endpoint!r} stopped.", color=self.color))
                 if self.debug:
-                    write_diagnostic(f"  {detail}")
+                    await write_diagnostic_async(f"  {detail}")
         finally:
             self.closing = False
 

@@ -14,12 +14,12 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from oncolab import ssh_pipeline
 from oncolab.cli import call_command_ssh, embedded_gate
 from oncolab.duration import format_duration
-from oncolab.progress import SetupTimeline, completed_steps, display_label, progress, progress_async, setup_summary_socket
+from oncolab.progress import SetupTimeline, completed_rows, completed_steps, display_label, progress, progress_async, setup_summary_socket
 from oncolab.remote import run_teardown
 from oncolab.ssh_pipeline import SETUP_LISTENING, packet
 
@@ -39,7 +39,7 @@ class FakeDrive(remote.DriveMounts):
     async def attach(self, mount):
         pass
 
-    def close(self, *args, **kwargs):
+    async def close(self, *args, **kwargs):
         (root / "owner-cleaned").touch()
         return True
 
@@ -126,6 +126,25 @@ class ParallelSSH(unittest.TestCase):
         child.stop.assert_called_once()
         child.close.assert_called_once()
 
+    def test_backpressured_setup_packets_do_not_block_the_loop(self):
+        async def exercise():
+            peer, unread = socket.socketpair()
+            with peer, unread:
+                peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+                peer.setblocking(False)
+                gate = object.__new__(ssh_pipeline.SetupGate)
+                gate.peer, gate.setup_queue = peer, asyncio.Queue()
+                gate.send("diag", "x" * 1024 * 1024)
+                sender = asyncio.create_task(gate.send_setup_packets())
+                while not gate.setup_queue.empty():
+                    await asyncio.sleep(0)
+                self.assertFalse(sender.done())
+                sender.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(sender, .5)
+
+        asyncio.run(exercise())
+
     def test_command_channel_retries_only_a_confirmed_pre_dispatch_refusal(self):
         refused = b"mux_client_request_session: session request failed: Session open refused by peer\n"
         lost = b"mux_client_request_session: read from master failed: Broken pipe\n"
@@ -163,7 +182,7 @@ class ParallelSSH(unittest.TestCase):
 
                 def fail(*args):
                     if took_over:
-                        args[-1](erase=False)
+                        asyncio.run(args[-1]())
                     raise OSError("connection closed")
 
                 def diagnostic(data, stream=None, **_):
@@ -172,11 +191,95 @@ class ParallelSSH(unittest.TestCase):
                 with (patch.object(sys, "argv", ["gate", "/socket", "0", '{"terminal_handoff":"waiting"}', "cmd"]),
                       patch.object(sys, "stdout", terminal),
                       patch.object(ssh_pipeline, "command_gate", side_effect=fail),
+                      patch.object(ssh_pipeline, "diagnostic_bytes_async", side_effect=diagnostic),
                       patch.object(ssh_pipeline, "diagnostic_bytes", side_effect=diagnostic)):
                     self.assertEqual(ssh_pipeline.command_gate_main(None), 1)
                 prefix = "\x1b[A\r" if took_over else "\x1b[A\r\x1b[K"
                 self.assertTrue(terminal.getvalue().startswith(prefix + "[Setup channel closed]"))
                 self.assertEqual(terminal.getvalue().count("\x1b[A"), 1)
+
+    def test_stderr_backpressure_does_not_replace_the_setup_result(self):
+        from oncolab.remote import stream_setup_diag
+
+        async def check(left, right):
+            left.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            left.setblocking(False)
+            right.setblocking(False)
+            gate = object.__new__(ssh_pipeline.SetupGate)
+            gate.peer = left
+            gate.setup_queue = asyncio.Queue()
+            async def emit():
+                await stream_setup_diag(gate, b"x" * 200_000)
+                gate.send("end-output")
+                gate.send("failed")
+                gate.setup_queue.put_nowait(None)
+
+            async with asyncio.timeout(8), asyncio.TaskGroup() as tasks:
+                tasks.create_task(gate.send_setup_packets())
+                tasks.create_task(emit())
+                _, result = await ssh_pipeline.observe_setup(Mock(), right, bytearray(), False)
+                self.assertEqual(result, ["failed"])
+
+        read, write = os.pipe()
+        try:
+            with os.fdopen(write, "w") as stderr:
+                os.set_blocking(stderr.fileno(), False)
+                with self.assertRaises(BlockingIOError):
+                    while True:
+                        os.write(stderr.fileno(), b"x" * 1024)
+                os.set_blocking(stderr.fileno(), True)
+                a, b = socket.socketpair()
+                with a, b, patch("sys.stderr", stderr):
+                    asyncio.run(check(a, b))
+        finally:
+            os.close(read)
+
+    def test_release_worker_starts_python_outside_the_command_workdir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            modules = root / "modules"
+            work.mkdir()
+            (modules / "google" / "colab").mkdir(parents=True)
+            (modules / "google" / "__init__.py").touch()
+            (modules / "google" / "colab" / "__init__.py").touch()
+            (work / "sitecustomize.py").write_text(
+                f"from pathlib import Path; Path({str(root / 'started-in-workdir')!r}).touch()")
+            (modules / "google" / "colab" / "runtime.py").write_text(
+                f"from pathlib import Path\ndef unassign(): Path({str(root / 'released')!r}).touch()")
+            worker = """
+import os
+from oncolab import remote
+spawn = remote.spawn_with_fds
+def join(*args, **kwargs):
+    pid = spawn(*args, **kwargs)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+os.chdir(os.environ["TEST_WORKDIR"])
+os.environ["PYTHONPATH"] = os.pathsep.join((".", os.environ["TEST_MODULES"]))
+remote.spawn_with_fds = join
+remote.queue_vm_release()
+"""
+            subprocess.run([sys.executable, "-c", worker], check=True, timeout=8, env=dict(
+                os.environ, TEST_WORKDIR=str(work), TEST_MODULES=str(modules), TBE_RUNTIME_ADDR="fixture",
+            ))
+            self.assertTrue((root / "released").is_file())
+            self.assertFalse((root / "started-in-workdir").exists())
+
+    def test_serial_payload_does_not_lose_sigterm_while_starting(self):
+        from oncolab import remote
+
+        async def check():
+            state = remote.Lifecycle()
+            child = Mock(wait=AsyncMock(return_value=-signal.SIGTERM))
+            def spawn(*_args, **_kwargs):
+                state.interrupt(signal.SIGTERM, None)
+                return child
+
+            with patch.object(remote.asyncio, "create_subprocess_exec", side_effect=spawn):
+                self.assertEqual(await remote.run_payload(["true"], {}, state), -signal.SIGTERM)
+            child.send_signal.assert_called_once_with(signal.SIGTERM)
+
+        asyncio.run(check())
 
     def test_idle_time_between_diagnostics_does_not_drop_later_output(self):
         from oncolab import diagnostics
@@ -386,14 +489,14 @@ print("teardown finished", flush=True)
     def test_teardown_drains_after_the_shared_spool_limit(self):
         hook = [sys.executable, "-c", "import os; os.write(2, b'x' * (6 * 1024 * 1024))"]
         with tempfile.TemporaryFile() as spool:
-            self.assertTrue(run_teardown(hook, os.environ, spool=spool))
-            self.assertTrue(run_teardown(hook, os.environ, spool=spool))
+            self.assertTrue(asyncio.run(run_teardown(hook, os.environ, spool=spool)))
+            self.assertTrue(asyncio.run(run_teardown(hook, os.environ, spool=spool)))
             self.assertEqual(spool.tell(), 4 * 1024 * 1024)
 
     def test_teardown_continues_when_the_spool_rejects_writes(self):
         hook = [sys.executable, "-c", "import os; os.write(2, b'x' * 131072)"]
         with open(os.devnull, "rb") as unwritable:
-            self.assertTrue(run_teardown(hook, os.environ, spool=unwritable))
+            self.assertTrue(asyncio.run(run_teardown(hook, os.environ, spool=unwritable)))
 
     def test_serial_teardown_finishes_when_optional_stderr_is_not_read(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -430,6 +533,9 @@ print("teardown finished", flush=True)
     def test_sigint_during_setup_cancels_both_channels_with_status_130(self):
         self.run_pipeline(cancel_client=True)
 
+    def test_setup_exception_keeps_client_until_teardown_status(self):
+        self.run_pipeline(setup_raises=True)
+
     def test_failed_setup_skips_command(self):
         self.run_pipeline(setup_fails=True)
 
@@ -453,7 +559,7 @@ print("teardown finished", flush=True)
 
     def run_pipeline(self, *, disconnect=False, setup_fails=False, cancel_owner=False, cancel_client=False,
                      native_env=False, slow_stderr=False, discard_diagnostics=False, payload_status=255,
-                     preflight_fails=False, timings=False, pruned_mount=False):
+                     preflight_fails=False, timings=False, pruned_mount=False, setup_raises=False):
         with tempfile.TemporaryDirectory(prefix="ocp-", dir="/tmp") as directory:
             root = Path(directory)
             with socket.socket(socket.AF_UNIX) as probe:
@@ -475,6 +581,12 @@ print("teardown finished", flush=True)
                 "setup": {"independent": {"description": "Independent setup", "needs": [],
                                            "argv": [sys.executable, "-c", mark]}},
             }
+            if setup_raises:
+                step = config["setup"]["independent"]
+                step.pop("argv")
+                step["start"] = ["/bin/sh", "-c", "touch independent; while ! test -e control-attached; do sleep .02; done; exit 1"]
+                step["ready"] = ["/usr/bin/false"]
+                step["teardown"] = ["/bin/sh", "-c", "touch teardown; exit 1"]
             if pruned_mount:
                 config["setup_roots"] = ["cached"]
                 config["setup"] = {
@@ -521,7 +633,7 @@ print("teardown finished", flush=True)
                         'assert "ONCOLAB_MOUNT_WORK" not in os.environ'
                     )
                 gate = embedded_gate(inspect.getsource(ssh_pipeline),
-                                     tuple(inspect.getsource(fn) for fn in (format_duration, display_label, SetupTimeline, completed_steps, setup_summary_socket, progress_async, progress)))
+                                     tuple(inspect.getsource(fn) for fn in (format_duration, display_label, SetupTimeline, completed_rows, completed_steps, setup_summary_socket, progress_async, progress)))
                 command = ["/bin/sh", "-c", 'test "$PYTHONHOME" = /nonexistent && cat; exit 255'] if native_env else [
                     sys.executable, "-c", spawn]
                 if cancel_owner:
@@ -549,7 +661,8 @@ print("teardown finished", flush=True)
                 wait_file(root / "independent")
                 wait_file(root / "prerequisites")
                 self.assertFalse((root / "mount-started").exists())
-                self.assertIsNone(client.poll())
+                if not setup_raises:
+                    self.assertIsNone(client.poll())
                 early_error = b""
                 if setup_fails:
                     # In a pipe, don't hold an already failed task's error
@@ -578,6 +691,14 @@ print("teardown finished", flush=True)
                     wait_file(root / "independent-finished")
                 owner.stdin.write(b'"cHJpdmF0ZSBjb25maWd1cmF0aW9u"\n')
                 owner.stdin.flush()
+                if setup_raises:
+                    out, err = client.communicate(timeout=10)
+                    self.assertEqual((client.returncode, out), (125, b""), err)
+                    self.assertIn(b"exited before readiness", err)
+                    self.assertTrue((root / "teardown").exists())
+                    owner.wait(timeout=8)
+                    self.assertEqual(owner.returncode, 125)
+                    return
                 if cancel_owner:
                     wait_file(root / "command-active")
                     owner.terminate()

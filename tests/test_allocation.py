@@ -68,6 +68,16 @@ class Protocol(unittest.TestCase):
                 else:
                     stop.assert_not_called()
 
+    def test_detached_release_does_not_inherit_the_callers_extra_descriptors(self):
+        from oncolab.processes import spawn_with_fds
+
+        with tempfile.TemporaryFile() as extra:
+            fd = extra.fileno()
+            os.set_inheritable(fd, True)
+            code = "import os,sys\ntry: os.fstat(int(sys.argv[1]))\nexcept OSError: sys.exit(0)\nsys.exit(3)"
+            child = spawn_with_fds([sys.executable, "-c", code, str(fd)], setsid=True)
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 0)
+
     def test_default_retry_starts_at_one_second_and_respects_server_delay(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["oncolab", "true"]):
             _, args, _ = cli.parse_args()
@@ -225,25 +235,35 @@ class Protocol(unittest.TestCase):
             def ok(**payload):
                 return SimpleNamespace(status_code=200, text=json.dumps(payload))
 
-            for stop_failure, retry in (
-                (SimpleNamespace(status_code=429, headers={"Retry-After": "1"}), True),
-                (CorruptResponse(), False),
+            for stop_failure, retry, reauth in (
+                (SimpleNamespace(status_code=429, headers={"Retry-After": "1"}), True, False),
+                (SimpleNamespace(status_code=401, headers={}), True, True),
+                (CorruptResponse(), False, False),
             ):
-                with self.subTest(retry_stop=retry):
+                with self.subTest(retry_stop=retry, refresh=reauth):
                     session.request.reset_mock()
                     session.request.side_effect = [
                         ok(token="release"), stop_failure,
                         *([ok(token="fresh"), ok()] if retry else []),
                         ok(assignments=[]),
                     ]
-                    with patch.object(worker, "sleep") as sleep:
+                    with (patch.object(worker, "sleep") as sleep,
+                          patch.object(backend, "refresh_credentials", create=True) as refresh):
                         backend.stop("own-vm")
                     routes = [("GET", "/unassign/own-vm"), ("POST", "/unassign/own-vm")]
                     self.assertEqual([c.args for c in session.request.call_args_list],
                                      [(method, worker.API + route)
                                       for method, route in routes * (2 if retry else 1)
                                       + [("GET", "/assignments")]])
-                    if retry:
+                    if reauth:
+                        refresh.assert_called_once()
+                        self.assertGreater(refresh.call_args.args[0], 0)
+                        self.assertLessEqual(refresh.call_args.args[0], 3)
+                        self.assertEqual(session.request.call_args_list[3].kwargs["headers"]["X-Goog-Colab-Token"],
+                                         "fresh")
+                    else:
+                        refresh.assert_not_called()
+                    if retry and not reauth:
                         sleep.assert_called_once_with(1)
                     else:
                         sleep.assert_not_called()
@@ -598,8 +618,8 @@ class Protocol(unittest.TestCase):
                         os.kill(os.getpid(), signum)
 
                 with (patch.object(cli, "allocate", side_effect=OSError("initialization failed")),
-                      patch.object(cli, "cancel_footer"),
-                      patch.object(cli, "write_diagnostic", side_effect=report)):
+                      patch.object(cli, "cancel_footer", return_value="[cancelled]"),
+                      patch.object(cli, "write_diagnostic_async", side_effect=report)):
                     self.assertEqual(cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None,
                                                  (), {}, False, False, Path("/nonexistent")), 128 + signum)
 
@@ -615,7 +635,7 @@ class Protocol(unittest.TestCase):
 
                     with (patch.object(cli, "run_allocator", side_effect=allocated),
                           patch("oncolab.vm.stop_vm", return_value=0) as stop,
-                          patch.object(cli, "cancel_footer")):
+                          patch.object(cli, "cancel_footer", return_value="[cancelled]")):
                         self.assertEqual(cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None,
                                                      (), {}, False, False, store), 130)
                     stop.assert_awaited_once_with("fixture-vm", grant)

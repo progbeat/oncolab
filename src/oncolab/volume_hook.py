@@ -4,8 +4,8 @@ Validate the mount, sync and unmount it normally, and request host
 writeback. The cache and writeback confirmation belong to volumes.py.
 """
 
+import asyncio
 import re
-import subprocess
 import sys
 from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
@@ -29,6 +29,24 @@ def notify_host(flush_port, token, *, arm=False):
             raise ValueError("Host did not acknowledge the mount." if arm else "Host did not confirm volume writeback.")
 
 
+def mount_command(argv, *, timeout):
+    async def execute():
+        process = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL)
+        try:
+            status = await asyncio.wait_for(process.wait(), timeout)
+        except TimeoutError:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+            raise RuntimeError(f"{argv[0]} timed out after {timeout} seconds") from None
+        if status:
+            raise RuntimeError(f"{argv[0]} failed (exit {status})")
+
+    asyncio.run(execute())
+
+
 def run(action, target, port, mode, flush_port, token, arm=""):
     match = mounted(target)
     ours = match and match[:2] == ("127.0.0.1:/", "nfs") and f"port={port}" in match[2]
@@ -41,15 +59,15 @@ def run(action, target, port, mode, flush_port, token, arm=""):
                    f"addr=127.0.0.1,mountaddr=127.0.0.1,port={port},mountport={port}")
         if arm == "arm":
             notify_host(flush_port, token, arm=True)
-        subprocess.run(["/usr/bin/mount", "-i", "-t", "nfs", "-o", options, "127.0.0.1:/", target],
-                       check=True, timeout=20, stdin=subprocess.DEVNULL)
+        mount_command(["/usr/bin/mount", "-i", "-t", "nfs", "-o", options, "127.0.0.1:/", target],
+                       timeout=20)
     else:
         if match and not ours:
             raise ValueError("Volume target is no longer the expected mount; refusing to unmount it.")
         if ours:
             if mode == "rw":
-                subprocess.run(["/usr/bin/sync", "-f", target], check=True, timeout=30, stdin=subprocess.DEVNULL)
-            subprocess.run(["/usr/bin/umount", target], check=True, timeout=30, stdin=subprocess.DEVNULL)
+                mount_command(["/usr/bin/sync", "-f", target], timeout=30)
+            mount_command(["/usr/bin/umount", target], timeout=30)
         if mode == "rw":
             # The kernel's acknowledgement does not drain rclone's host-side VFS.
             notify_host(flush_port, token)
@@ -58,6 +76,6 @@ def run(action, target, port, mode, flush_port, token, arm=""):
 if __name__ == "__main__":
     try:
         run(*sys.argv[1:])
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         print(f"Volume {sys.argv[1]} failed: {exc}", file=sys.stderr)
         sys.exit(1)
