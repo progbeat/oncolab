@@ -72,31 +72,6 @@ class Protocol(unittest.TestCase):
             self.assertIn("Worker status 2: Could not open the release worker", stderr.getvalue())
             self.assertNotIn(tmp, stderr.getvalue())
 
-    def test_background_release_only_stops_the_original_vm_if_still_assigned(self):
-        for assignments in ({"other-vm"}, {"fixture-vm", "other-vm"}):
-            with (self.subTest(assignments=assignments),
-                  patch.object(worker, "connect", return_value=(Mock(), None)),
-                  patch.object(worker, "release_grant", return_value="a" * 64),
-                  patch.object(worker.Allocation, "assignments", return_value=assignments) as list_vms,
-                  patch.object(worker.Allocation, "stop") as stop):
-                self.assertEqual(worker.stop_owned_vm("fixture-vm", "a" * 64, only_if_assigned=True), 0)
-                list_vms.assert_called_once()
-                if "fixture-vm" in assignments:
-                    self.assertEqual(stop.call_args.args, ("fixture-vm",))
-                else:
-                    stop.assert_not_called()
-
-    def test_background_release_cannot_confirm_absence_under_a_different_grant(self):
-        for grant in ("a" * 64, None):
-            with (self.subTest(grant=grant),
-                  patch.object(worker, "connect", return_value=(Mock(), None)),
-                  patch.object(worker, "release_grant", return_value="b" * 64),
-                  patch.object(worker.Allocation, "assignments", return_value={"unrelated-vm"}),
-                  patch.object(worker.Allocation, "stop") as stop):
-                status = worker.stop_owned_vm("fixture-vm", grant, only_if_assigned=True)
-                self.assertEqual(status, worker.STOP_NOT_VISIBLE)
-                stop.assert_not_called()
-
     def test_background_release_keeps_pid_if_closing_credentials_fails(self):
         with tempfile.TemporaryFile() as credentials:
             class CloseError:
@@ -233,66 +208,49 @@ class Protocol(unittest.TestCase):
         with patch.dict(sys.modules, {"google.auth.exceptions": exceptions, "requests.exceptions": requests,
                                       "urllib3.exceptions": urllib3}):
             session = Mock()
-            session.request.side_effect = [
-                SimpleNamespace(status_code=503, headers={"Retry-After": "9"}),
-                SimpleNamespace(status_code=400, headers={}),
-                TimeoutError(),
-                TruncatedResponse(),
-                CertificateError("certificate verify failed"),
-                ProxyError("Tunnel connection failed: 407 Proxy Authentication Required"),
-                RefreshError("temporary identity backend error"),
-                NetworkException("refresh transport failed"),
-                SimpleNamespace(status_code=429, headers={"Retry-After": "1"}),
-                SimpleNamespace(status_code=429, headers={"Retry-After": "1"}),
-                ConnectionError(MaxRetryError(NewConnectionError())),
-                ProxyError(MaxRetryError(UrllibProxyError(NewConnectionError()))),
-                ProxyError(MaxRetryError(UrllibProxyError(TimeoutError()))),
-            ]
+            def http(status, delay=None):
+                return SimpleNamespace(status_code=status, headers={"Retry-After": str(delay)} if delay else {})
+
             backend = worker.Allocation(session, "T4", "GPU", True)
+            session.request.return_value = http(503, 9)
             with self.assertRaises(worker.Failure) as refusal:
                 backend.request("POST", "/assign", params=backend.params, token="xsrf")
-            self.assertEqual((refusal.exception.retry, refusal.exception.delay, refusal.exception.uncertain),
-                             (True, 9, True))
-            call = session.request.call_args
-            self.assertEqual(call.kwargs["params"], {"authuser": "0", **backend.params})
-            self.assertEqual(call.kwargs["headers"]["X-Goog-Colab-Token"], "xsrf")
-            self.assertFalse(call.kwargs["allow_redirects"])
-            with self.assertRaises(worker.Failure) as refusal:
-                backend.request("POST", "/assign")
-            self.assertFalse(refusal.exception.retry)
-            self.assertIn("rejected T4", str(refusal.exception))
-            for _ in range(2):
-                with self.assertRaises(worker.Failure) as refusal:
-                    backend.request("POST", "/assign")
-                self.assertTrue(refusal.exception.uncertain)
-                self.assertTrue(refusal.exception.retry)
+            self.assertEqual((refusal.exception.retry, refusal.exception.delay, refusal.exception.uncertain), (True, 9, True))
+            wire = session.request.call_args.kwargs
+            self.assertEqual(wire["params"], {"authuser": "0", **backend.params})
+            self.assertEqual(wire["headers"]["X-Goog-Colab-Token"], "xsrf")
+            self.assertFalse(wire["allow_redirects"])
 
-            for hint in ("trusted certificates", "proxy requires authentication"):
-                with self.assertRaisesRegex(worker.Failure, hint) as refusal:
-                    backend.request("POST", "/assign")
-                self.assertFalse(refusal.exception.retry)
-
-            for hint in ("sign-in service is temporarily unavailable", "Could not reach Google Colab"):
-                with self.assertRaisesRegex(worker.Failure, hint) as refusal:
-                    backend.request("POST", "/assign")
-                self.assertEqual((refusal.exception.retry, refusal.exception.uncertain), (True, False))
+            for response, hint, retry, uncertain in (
+                (http(400), "rejected T4", False, False),
+                (TimeoutError(), "timed out", True, True),
+                (TruncatedResponse(), "Could not reach Google Colab", True, True),
+                (CertificateError(), "trusted certificates", False, True),
+                (ProxyError("407 Proxy Authentication Required"), "proxy requires authentication", False, False),
+                (RefreshError(), "sign-in service is temporarily unavailable", True, False),
+                (NetworkException(), "Could not reach Google Colab", True, False),
+                (ConnectionError(MaxRetryError(NewConnectionError())), "Could not reach Google Colab", True, False),
+                (ProxyError(MaxRetryError(UrllibProxyError(NewConnectionError()))), "Could not reach Google Colab", True, False),
+                (ProxyError(MaxRetryError(UrllibProxyError(TimeoutError()))), "Could not reach Google Colab", True, True),
+            ):
+                with self.subTest(response=type(response).__name__, hint=hint, uncertain=uncertain):
+                    session.request.side_effect = [response]
+                    with self.assertRaisesRegex(worker.Failure, hint) as refusal:
+                        backend.request("POST", "/assign")
+                    self.assertEqual((refusal.exception.retry, refusal.exception.uncertain), (retry, uncertain))
 
             for path in ("/assignments", "/unassign/own-vm"):
+                session.request.side_effect = [http(429, 1)]
                 with self.assertRaises(worker.Failure) as refusal:
                     backend.request("GET", path)
                 self.assertEqual((refusal.exception.retry, refusal.exception.delay), (True, 1))
-
-            for uncertain in (False, False, True):
-                with self.assertRaises(worker.Failure) as refusal:
-                    backend.request("POST", "/assign")
-                self.assertEqual((refusal.exception.retry, refusal.exception.uncertain), (True, uncertain))
 
             def ok(**payload):
                 return SimpleNamespace(status_code=200, text=json.dumps(payload))
 
             for stop_failure, retry, reauth in (
-                (SimpleNamespace(status_code=429, headers={"Retry-After": "1"}), True, False),
-                (SimpleNamespace(status_code=401, headers={}), True, True),
+                (http(429, 1), True, False),
+                (http(401), True, True),
                 (CorruptResponse(), False, False),
             ):
                 with self.subTest(retry_stop=retry, refresh=reauth):
@@ -327,8 +285,7 @@ class Protocol(unittest.TestCase):
             # but must not trigger a second POST or change the allocation ID.
             session.request.reset_mock()
             session.request.side_effect = [
-                ok(token="assign"), SimpleNamespace(status_code=503, headers={}),
-                SimpleNamespace(status_code=429, headers={"Retry-After": "5"}),
+                ok(token="assign"), http(503), http(429, 5),
                 ok(endpoint="existing"),
             ]
             backend = worker.Allocation(session, "A100", "GPU", True)
@@ -527,36 +484,25 @@ class Protocol(unittest.TestCase):
                 self.assertEqual([item.args[0] for item in sleep.call_args_list],
                                  [.75 if uncertain else .25, 1])
 
-    def test_changed_grant_must_still_see_the_exact_vm_before_stopping(self):
-        for visible in (True, False):
-            with self.subTest(visible=visible):
-                backend = Mock()
-                backend.assignments.return_value = {"own-vm" if visible else "unrelated-vm"}
-                with (patch.object(worker.sys, "argv", ["worker", "--stop", "own-vm"]),
-                      patch.object(worker.sys, "stdin", io.StringIO("a" * 64)),
-                      patch.object(worker, "connect", return_value=(None, None)),
-                      patch.object(worker, "release_grant", return_value="b" * 64),
-                      patch.object(worker, "Allocation", return_value=backend)):
-                    self.assertEqual(worker.main(), 0 if visible else worker.STOP_NOT_VISIBLE)
-                if visible:
-                    backend.stop.assert_called_once_with("own-vm", timeout=10)
-                else:
-                    backend.stop.assert_not_called()
-
-    def test_missing_release_grant_requires_positive_assignment(self):
-        backend = Mock()
-        with (patch.object(worker.sys, "argv", ["worker", "--stop", "own-vm"]),
-              patch.object(worker.sys, "stdin", io.StringIO("")),
-              patch.object(worker, "connect", return_value=(None, None)),
-              patch.object(worker, "Allocation", return_value=backend)):
-            backend.assignments.return_value = {"unrelated-vm"}
-            self.assertEqual(worker.main(), worker.STOP_NOT_VISIBLE)
-            backend.stop.assert_not_called()
-            worker.sys.stdin.seek(0)
-            backend.assignments.return_value = {"own-vm"}
-            self.assertEqual(worker.main(), 0)
-            backend.stop.assert_called_once_with("own-vm", timeout=10)
-            self.assertEqual(backend.assignments.call_count, 2)
+    def test_release_only_stops_the_exact_visible_vm(self):
+        for action, grants in (("--stop", ("", "a")), ("--stop-if-assigned", ("", "a", "b"))):
+            for grant in grants:
+                for visible in (False, True):
+                    with self.subTest(action=action, grant=grant, visible=visible):
+                        backend = Mock()
+                        backend.assignments.return_value = {"other-vm"} | ({"own-vm"} if visible else set())
+                        with (patch.object(worker.sys, "argv", ["worker", action, "own-vm"]),
+                              patch.object(worker.sys, "stdin", io.StringIO(grant * 64)),
+                              patch.object(worker, "connect", return_value=(None, None)),
+                              patch.object(worker, "release_grant", return_value="b" * 64),
+                              patch.object(worker, "Allocation", return_value=backend),
+                              patch.object(worker, "sleep"), patch.object(worker, "alarm")):
+                            self.assertEqual(worker.main(), 0 if visible or grant == "b" else worker.STOP_NOT_VISIBLE)
+                        backend.assignments.assert_called_once()
+                        if visible:
+                            backend.stop.assert_called_once_with("own-vm", timeout=10)
+                        else:
+                            backend.stop.assert_not_called()
 
     def test_worker_release_status_identifies_failed_phase(self):
         for phase, expected in (("auth", worker.STOP_AUTH), ("lookup", worker.STOP_LOOKUP),

@@ -11,6 +11,16 @@ from signal import SIGKILL, SIGTERM, SIGUSR1
 ProcessResult = namedtuple("ProcessResult", "args returncode stdout stderr")
 
 
+async def open_process(*argv, **options):
+    """Return the asyncio process and the transport that owns its pipes."""
+    loop = asyncio.get_running_loop()
+    transport, protocol = await loop.subprocess_exec(
+        lambda: asyncio.subprocess.SubprocessStreamProtocol(limit=64 * 1024, loop=loop),
+        *argv, **options,
+    )
+    return transport, asyncio.subprocess.Process(transport, protocol, loop)
+
+
 async def finish_spawn(awaitable, own):
     """Transfer ownership even if cancellation lands while a child starts."""
     spawn = asyncio.create_task(awaitable)
@@ -27,20 +37,16 @@ async def finish_spawn(awaitable, own):
 async def command_result(argv, env=None, stdin=asyncio.subprocess.DEVNULL, *, timeout=None, on_start=None, capture=True):
     # Own the capture transports so cancellation does not wait for EOF
     # from an escaped descendant that inherited the command's output.
-    loop = asyncio.get_running_loop()
     output = asyncio.subprocess.PIPE if capture else None
     proc = transport = None
 
     def own(channel):
         nonlocal transport, proc
-        transport, protocol = channel
-        proc = asyncio.subprocess.Process(transport, protocol, loop)
+        transport, proc = channel
 
     try:
-        await finish_spawn(loop.subprocess_exec(
-            lambda: asyncio.subprocess.SubprocessStreamProtocol(limit=64 * 1024, loop=loop),
-            *argv, env=env, stdin=stdin, stdout=output, stderr=output, start_new_session=True,
-        ), own)
+        await finish_spawn(open_process(
+            *argv, env=env, stdin=stdin, stdout=output, stderr=output, start_new_session=True), own)
         if on_start:
             on_start()
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)

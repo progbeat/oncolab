@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager, suppress
 from unittest.mock import AsyncMock, Mock, patch
 
 from oncolab import ssh_pipeline
@@ -22,6 +23,48 @@ from oncolab.duration import format_duration
 from oncolab.progress import SetupTimeline, completed_rows, completed_steps, display_label, progress, progress_async, setup_summary_socket
 from oncolab.remote import run_teardown
 from oncolab.ssh_pipeline import SETUP_LISTENING, packet
+
+
+@contextmanager
+def forked_pty(args, *, inherit=None):
+    pid, fd = pty.fork()
+    if not pid:
+        if inherit is not None:
+            os.set_inheritable(inherit.fileno(), True)
+        os.execv(sys.executable, [sys.executable, *args])
+    try:
+        yield pid, fd
+    finally:
+        os.close(fd)
+        with suppress(ChildProcessError, ProcessLookupError):
+            # WNOHANG also prevents signalling a PID the test already reaped.
+            if not os.waitpid(pid, os.WNOHANG)[0]:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+
+
+def read_pty(fd, marker, timeout=3):
+    output = bytearray()
+    deadline = time.monotonic() + timeout
+    while marker not in output and time.monotonic() < deadline:
+        if select.select([fd], [], [], .1)[0]:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            output.extend(chunk)
+    return output
+
+
+def teardown_plan(directory, hook):
+    return {"mounts": {}, "workdir": directory, "entrypoint": [], "setup": {
+        "job": {"description": "fixture", "needs": [], "argv": ["true"],
+                "teardown": [sys.executable, "-c", hook]},
+    }}
 
 
 DRIVE_FIXTURE = '''
@@ -366,13 +409,7 @@ remote.queue_vm_release()
             os.waitpid(pid, 0)
 
     def test_native_pty_ctrl_c_cannot_cut_short_orderly_teardown(self):
-        owner, gate = socket.socketpair()
-        pid, fd = pty.fork()
-        if pid == 0:
-            owner.close()
-            gate_fd = gate.fileno()
-            os.set_inheritable(gate_fd, True)
-            command = """
+        command = """
 import socket, sys
 from contextlib import ExitStack
 from oncolab.ssh_pipeline import gated_command, packet, receive_cleanup
@@ -383,37 +420,20 @@ with ExitStack() as foreground:
     gate.sendall(packet('exit', status))
     raise SystemExit(receive_cleanup(gate, buffer))
 """
-            os.execv(sys.executable, [sys.executable, "-c", command, str(gate_fd)])
-        gate.close()
-        try:
+        owner, gate = socket.socketpair()
+        with owner, gate, forked_pty(["-c", command, str(gate.fileno())], inherit=gate) as (pid, fd):
+            gate.close()
             owner.settimeout(6)
             self.assertEqual(ssh_pipeline.receive(owner, bytearray())[0], "started")
             owner.sendall(packet("go"))
             self.assertEqual(ssh_pipeline.receive(owner, bytearray()), ["exit", 0])
             os.write(fd, b"\x03")
-            # The gate must remain functional AND be able to write to a
-            # terminal on which the command enabled background job control.
+            # A terminal with TOSTOP must still accept teardown diagnostics.
             owner.sendall(packet("diag", "dGVhcmRvd24gZXJyb3IK") + packet("end-diagnostics"))
             self.assertEqual(ssh_pipeline.receive(owner, bytearray()), ["drained"])
-            output = bytearray()
-            deadline = time.monotonic() + 3
-            while b"teardown error" not in output and time.monotonic() < deadline:
-                if select.select([fd], [], [], .1)[0]:
-                    output.extend(os.read(fd, 65536))
-            self.assertIn(b"teardown error", output)
+            self.assertIn(b"teardown error", read_pty(fd, b"teardown error"))
             owner.sendall(packet("status", 0))
-            _, status = os.waitpid(pid, 0)
-            pid = None
-            self.assertEqual(os.waitstatus_to_exitcode(status), 0)
-        finally:
-            owner.close()
-            os.close(fd)
-            if pid is not None:
-                try:
-                    os.kill(pid, 9)
-                except ProcessLookupError:
-                    pass
-                os.waitpid(pid, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
 
     def test_serial_native_pty_ctrl_c_keeps_orderly_teardown_running(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -429,45 +449,13 @@ while not Path("continue").exists():
     time.sleep(.025)
 print("teardown finished", flush=True)
 """
-            plan = {"mounts": {}, "workdir": directory, "entrypoint": [], "setup": {
-                "job": {"description": "fixture", "needs": [], "argv": ["true"],
-                        "teardown": [sys.executable, "-c", hook]},
-            }}
-            pid, fd = pty.fork()
-            if pid == 0:
-                os.execv(sys.executable, [sys.executable, "-c",
-                    "from oncolab.remote import main; raise SystemExit(main())",
-                    "/unused", "0", json.dumps(plan), "true"])
-            output = bytearray()
-            try:
+            argv = ["-m", "oncolab.remote", "/unused", "0", json.dumps(teardown_plan(directory, hook)), "true"]
+            with forked_pty(argv) as (pid, fd):
                 wait_file(Path(directory, "started"))
                 os.write(fd, b"\x03")
                 Path(directory, "continue").touch()
-                deadline = time.monotonic() + 8
-                while time.monotonic() < deadline:
-                    if not select.select([fd], [], [], .1)[0]:
-                        continue
-                    try:
-                        data = os.read(fd, 65536)
-                    except OSError as exc:
-                        if exc.errno == errno.EIO:  # Linux PTY closes with EIO.
-                            break
-                        raise
-                    if not data:
-                        break
-                    output.extend(data)
-                self.assertIn(b"teardown finished", output)
-                _, status = os.waitpid(pid, 0)
-                pid = None
-                self.assertEqual(os.waitstatus_to_exitcode(status), 0)
-            finally:
-                os.close(fd)
-                if pid is not None:
-                    try:
-                        os.kill(pid, 9)
-                    except ProcessLookupError:
-                        pass
-                    os.waitpid(pid, 0)
+                self.assertIn(b"teardown finished", read_pty(fd, b"teardown finished", timeout=8))
+                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
 
     def test_serial_teardown_log_does_not_depend_on_spool_writes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -476,10 +464,7 @@ print("teardown finished", flush=True)
                 "resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0)); "
                 "os.write(2, b'x' * 131072 + b'teardown log'); Path('finished').touch()"
             )
-            plan = {"mounts": {}, "workdir": directory, "entrypoint": [], "setup": {
-                "job": {"description": "fixture", "needs": [], "argv": ["true"],
-                        "teardown": [sys.executable, "-c", hook]},
-            }}
+            plan = teardown_plan(directory, hook)
             runner = subprocess.run([sys.executable, "-m", "oncolab.remote", "/unused",
                                      "0", json.dumps(plan), "true"], capture_output=True, timeout=8)
             self.assertEqual(runner.returncode, 0, runner.stderr)
@@ -504,10 +489,7 @@ print("teardown finished", flush=True)
                 "import os; from pathlib import Path; "
                 "os.write(2, b'x' * (8 * 1024 * 1024)); Path('finished').touch()"
             )
-            plan = {"mounts": {}, "workdir": directory, "entrypoint": [], "setup": {
-                "job": {"description": "fixture", "needs": [], "argv": ["true"],
-                        "teardown": [sys.executable, "-c", hook]},
-            }}
+            plan = teardown_plan(directory, hook)
             runner = subprocess.Popen([sys.executable, "-m", "oncolab.remote", "/unused",
                                        "0", json.dumps(plan), "true"], stderr=subprocess.PIPE)
             try:

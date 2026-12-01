@@ -22,6 +22,7 @@ from time import monotonic
 
 from .diagnostics import diagnostic_bytes, diagnostic_bytes_async, outcome, safe_subprocess_details
 from .duration import format_duration
+from .processes import open_process
 from .progress import CHECKING_LOGIN, WAITING, run_step
 
 CHECK = "Colab did not confirm the VM ID; no identified VM could be stopped."
@@ -105,21 +106,16 @@ async def write_diagnostics_async(messages):
 async def launch(argv, label, diagnostics, *, debug, budget):
     debug_stream = TemporaryFile() if debug else nullcontext(None)
     with debug_stream as error_stream:
-        loop = asyncio.get_running_loop()
-        spawn = asyncio.create_task(loop.subprocess_exec(
-            lambda: asyncio.subprocess.SubprocessStreamProtocol(limit=64 * 1024, loop=loop),
-            *argv, stdin=DEVNULL, stdout=PIPE,
-            stderr=error_stream if error_stream is not None else DEVNULL, start_new_session=True,
-        ))
+        spawn = asyncio.create_task(open_process(
+            *argv, stdin=DEVNULL, stdout=PIPE, stderr=error_stream if debug else DEVNULL, start_new_session=True))
         interrupted = False
         try:
-            transport, protocol = await asyncio.shield(spawn)
+            transport, proc = await asyncio.shield(spawn)
         except asyncio.CancelledError:
             # The worker can already have made a request. Acquire its
             # subprocess before delivering the cooperative cancellation.
-            transport, protocol = await spawn
+            transport, proc = await spawn
             interrupted = True
-        proc = asyncio.subprocess.Process(transport, protocol, loop)
 
         async def abort():
             # Closing our pipes cannot wait for EOF from an inherited descriptor.

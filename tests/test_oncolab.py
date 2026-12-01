@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from concurrent.futures import Future
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
 from unittest.mock import AsyncMock, Mock, patch
@@ -771,6 +771,15 @@ run = "true"
                     drive.attach.assert_awaited_once()
 
 
+@contextmanager
+def connected_ssh(*, parallel=False, cleanup=None):
+    with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": str(int(parallel))}),
+          patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+          patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+          patch.object(cli, "ssh_cleanup", side_effect=cleanup, return_value=0)):
+        yield
+
+
 class CLI(unittest.TestCase):
     def test_managed_install_failure_hides_raw_traceback(self):
         from oncolab.progress import progress
@@ -1077,11 +1086,8 @@ target = "/mnt/work"
                 return 0
 
             config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
-            with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
-                  patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
-                  patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
-                  patch.object(cli, "call_command_ssh", return_value=(0, b"", False)),
-                  patch.object(cli, "ssh_cleanup", side_effect=close)):
+            with (connected_ssh(cleanup=close),
+                  patch.object(cli, "call_command_ssh", return_value=(0, b"", False))):
                 run = asyncio.create_task(cli.run_session("vm", config, None, None, ["true"],
                                                           False, False, False, Event()))
                 await asyncio.wait_for(entered.wait(), timeout=2)
@@ -1101,13 +1107,10 @@ target = "/mnt/work"
             transport = Mock()
             transport.close.side_effect = owner.communicate.assert_awaited_once
             config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
-            with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"}),
-                  patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
-                  patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+            with (connected_ssh(parallel=True),
                   patch.object(asyncio.get_running_loop(), "subprocess_exec", return_value=(transport, Mock())),
                   patch.object(asyncio.subprocess, "Process", return_value=owner),
-                  patch.object(cli, "call_command_ssh", return_value=(42, b"", False)),
-                  patch.object(cli, "ssh_cleanup", return_value=0)):
+                  patch.object(cli, "call_command_ssh", return_value=(42, b"", False))):
                 self.assertEqual(await cli.run_session("vm", config, None, None, ["true"],
                                                        False, False, False, Event()), 42)
             transport.close.assert_called_once()
@@ -1127,12 +1130,9 @@ target = "/mnt/work"
                 (125, b"", None),
                 (255, b"Received exit status from master 255", None),
             ):
-                with (self.subTest(status=status), patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
+                with (self.subTest(status=status), connected_ssh(),
                       patch.object(cli, "allocate", return_value=("vm", 0)),
-                      patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
-                      patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
                       patch.object(cli, "call_command_ssh", return_value=(status, log, False)),
-                      patch.object(cli, "ssh_cleanup", return_value=0),
                       patch.object(cli, "upload", return_value=(None, True)),
                       patch("oncolab.vm.stop_vm", return_value=0) as stop,
                       patch("oncolab.vm.check_release_in_background", side_effect=backup_error) as backup):
@@ -1329,10 +1329,7 @@ target = "/mnt/work"
             receiver = Mock(wait=AsyncMock(side_effect=wait_receiver))
             config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
             finished = Mock()
-            with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
-                  patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
-                  patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
-                  patch.object(cli, "ssh_cleanup", return_value=0),
+            with (connected_ssh(),
                   patch.object(cli, "call_command_ssh", side_effect=payload),
                   patch.object(cli, "copy_process", return_value=nullcontext(receiver)),
                   patch.object(cli, "write_diagnostic_async", side_effect=report)):
@@ -1392,10 +1389,7 @@ target = "/mnt/work"
             copies = {name: [(Path("/fixture") / name, "-", 0o600)] for name in config["setup"]}
             finished = Mock()
             try:
-                with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
-                      patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
-                      patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
-                      patch.object(cli, "ssh_cleanup", return_value=0),
+                with (connected_ssh(),
                       patch.object(cli, "call_command_ssh", side_effect=payload),
                       patch.object(cli, "copy_process", return_value=nullcontext(broker)),
                       patch.object(cli, "upload_stream", side_effect=stream),
@@ -1419,10 +1413,7 @@ target = "/mnt/work"
         finished = Mock()
         config = {"setup": {"copy": {"description": "Copy", "needs": []}},
                   "workdir": "/content", "entrypoint": [], "mounts": {}}
-        with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
-              patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
-              patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
-              patch.object(cli, "ssh_cleanup", return_value=0),
+        with (connected_ssh(),
               patch.object(cli, "call_command_ssh", return_value=(0, b"", False)),
               patch.object(cli, "upload_tasks", side_effect=pending_upload),
               patch("sys.stderr", new_callable=io.StringIO)):
@@ -1574,13 +1565,10 @@ target = "/mnt/work"
         from contextlib import nullcontext
 
         config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
-        with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
+        with (connected_ssh(),
               patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
-              patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
-              patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
               patch.object(cli, "show_remote_handoff", return_value=False) as handoff,
               patch.object(cli, "terminal_settings", return_value=nullcontext((None, None))),
-              patch.object(cli, "ssh_cleanup", return_value=0),
               patch.object(cli, "call_command_ssh", return_value=(0, b"", False)) as launch):
             self.assertEqual(asyncio.run(cli.run_session("test", config, None, None, ["true"], False, True, False, Event())), 0)
         handoff.assert_called_once()
@@ -1647,15 +1635,12 @@ target = "/mnt/work"
             try:
                 config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
                 args = SimpleNamespace(debug=False, timings=False, attempts=2, forward_agent=False)
-                with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
+                with (connected_ssh(),
                       patch.object(cli, "allocate", side_effect=allocate),
-                      patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
-                      patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
                       patch.object(cli, "send_archive", side_effect=archive),
                       patch.object(cli, "copy_process", copy_process),
                       patch.object(cli, "call_command_ssh", side_effect=lose_connection),
                       patch("oncolab.vm.stop_vm", side_effect=stop_vm),
-                      patch.object(cli, "ssh_cleanup", return_value=0),
                       patch("sys.stderr", new_callable=io.StringIO) as stderr):
                     status = cli.execute(args, ["true"], config, None, None, [(Path("/fixture"), "/content/file")],
                                          {}, False, False, store)

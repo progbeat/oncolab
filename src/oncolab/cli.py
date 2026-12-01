@@ -36,12 +36,12 @@ from .allocation import (AllocationError, AllocationLabel, run_allocator, write_
 from .config import plan, read_rclone_config
 from .copy import COPY_FAILED, INPUT_CLOSED, copy_plan, send_archive, send_input
 from .diagnostics import diagnostic_bytes_async, outcome, safe_subprocess_details
-from .processes import ProcessResult, finish_spawn
+from .processes import ProcessResult, finish_spawn, open_process
 from .duration import format_duration
 from .env import expand_profile_env, parse_env
 from .volumes import LocalVolumes
 from .progress import (
-    ALLOCATING, CONNECTING, STARTING_RUNNER, WAITING, SetupTimeline, completed_rows, completed_steps, display_label, preparation_labels,
+    ALLOCATING, CONNECTING, STARTING_RUNNER, WAITING, SetupTimeline, completed_rows, display_label, preparation_labels,
     progress, progress_async, run_step, setup_summary_socket,
 )
 from .vm import VMSession
@@ -121,6 +121,12 @@ def ssh_options(name, store=None):
             private = public.with_suffix("")
             return proxy, ["-o", "IdentitiesOnly=yes", "-i", str(private if private.is_file() else public)], public
     return proxy, [], None
+
+
+MUX_ONLY = ("-o", "ProxyCommand=false", "-o", "ControlMaster=no")
+# Request mux status without enabling OpenSSH's verbose terminal footer.
+MUX_STATUS = ("-o", "IgnoreUnknown=LogVerbose",
+              "-o", "LogVerbose=*:mux_client_request_session():*,*:muxclient():*")
 
 
 # File contents and runtime environment values travel via SSH stdin, not argv.
@@ -222,19 +228,14 @@ def copy_channel(channels, stop):
 async def copy_process(*argv, **stdio):
     # Own both the child and its pipes. An escaped helper can hold a pipe
     # open even after SSH exits, which is not a reason to delay VM release.
-    loop = asyncio.get_running_loop()
     transport = proc = None
 
     def own(channel):
         nonlocal transport, proc
-        transport, protocol = channel
-        proc = asyncio.subprocess.Process(transport, protocol, loop)
+        transport, proc = channel
 
     try:
-        await finish_spawn(loop.subprocess_exec(
-            lambda: asyncio.subprocess.SubprocessStreamProtocol(limit=64 * 1024, loop=loop),
-            *argv, **stdio,
-        ), own)
+        await finish_spawn(open_process(*argv, **stdio), own)
         yield proc
     finally:
         if transport is not None:
@@ -271,7 +272,7 @@ def write_archive(writer, sources, channels=None):
 async def upload(ssh, target, result, sources=(), targets=(), modes=None, *,
                  debug=False, executor=None, channels=None):
     helper = copy_helper(debug)
-    channel = [*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no", target]
+    channel = [*ssh, "-T", *MUX_ONLY, target]
     args = [json.dumps(targets)]
     if modes is not None:
         args.append(json.dumps(modes))
@@ -368,13 +369,10 @@ async def call_with_upload(argv, transfer=None, *, on_interrupt=None):
             return await process.wait()
         async with asyncio.TaskGroup() as tasks:
             finished = tasks.create_task(process.wait())
-            copied = asyncio.wrap_future(transfer)
-            # SSH may finish first; run_session owns the copy task and
-            # will clean it up independently of any blocked file read.
-            copied.add_done_callback(lambda future: None if future.cancelled() else future.exception())
+            # run_session owns the transfer and stops it if SSH exits first.
             try:
-                await asyncio.wait((finished, copied), return_when=asyncio.FIRST_COMPLETED)
-                if process.returncode is None and not copied.result()[1]:
+                await asyncio.wait((finished, transfer), return_when=asyncio.FIRST_COMPLETED)
+                if process.returncode is None and not transfer.result()[1]:
                     # The runner may already be sending its native exit.
                     # Keep the existing short window to deliver it and its output.
                     await asyncio.wait((finished,), timeout=.2)
@@ -531,7 +529,7 @@ def upload_stream(endpoint, key, source, *, channels=None):
 
 async def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=False, channels=None,
                        executor=None):
-    channel = [*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no", target]
+    channel = [*ssh, "-T", *MUX_ONLY, target]
     helper = copy_helper(debug)
     types = {key: source is not None for key, (_, source) in groups.items()}
     command = shlex.join(["python3", "-c", helper, "--broker", jobdir, json.dumps(types)])
@@ -631,15 +629,10 @@ async def bootstrap_ssh(argv, data):
     # Stay in the caller's foreground process group so OpenSSH can still read
     # a password or key passphrase from /dev/tty. Own cancellation explicitly:
     # a signal may reach oncolab alone rather than the whole process group.
-    loop = asyncio.get_running_loop()
-    spawn = asyncio.create_task(loop.subprocess_exec(
-        lambda: asyncio.subprocess.SubprocessStreamProtocol(limit=64 * 1024, loop=loop),
-        *argv, stdin=PIPE, stdout=PIPE, stderr=PIPE,
-    ))
+    spawn = asyncio.create_task(open_process(*argv, stdin=PIPE, stdout=PIPE, stderr=PIPE))
     transport = exchange = None
     try:
-        transport, protocol = await asyncio.shield(spawn)
-        proc = asyncio.subprocess.Process(transport, protocol, loop)
+        transport, proc = await asyncio.shield(spawn)
         exchange = asyncio.create_task(proc.communicate(data))
         stdout, stderr = await asyncio.shield(exchange)
         return ProcessResult(argv, proc.returncode, stdout, stderr)
@@ -762,7 +755,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
     target = "root@colab-runtime"
     drive_stage = "/dev/shm/oncolab-" + secrets.token_hex(12)
     render_source = tuple(inspect.getsource(item) for item in
-                          (format_duration, display_label, SetupTimeline, completed_rows, completed_steps, setup_summary_socket, progress_async, progress))
+                          (format_duration, display_label, SetupTimeline, completed_rows, setup_summary_socket, progress_async, progress))
     remote = "\n".join((f"_ONCOLAB_DEBUG = {debug!r}", *render_source, inspect.getsource(diagnostics), inspect.getsource(processes),
                         inspect.getsource(expand_profile_env), files("oncolab").joinpath("remote.py").read_text()))
     jobdir = drive_stage + "-job"
@@ -912,8 +905,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 if pending:
                     # The runner claims these names by rename; never remove active files.
                     command = shlex.join(["rm", "-f", "--", *pending])
-                    status = await ssh_cleanup([*ssh, "-T", "-o", "ProxyCommand=false", "-o",
-                                                "ControlMaster=no", target, command], timeout=5)
+                    status = await ssh_cleanup([*ssh, "-T", *MUX_ONLY, target, command], timeout=5)
                     if status and unclaimed is not None:
                         unclaimed.update(pending)
             finally:
@@ -977,18 +969,13 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             dispatch()
             owner_code = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config)])
             try:
-                loop = asyncio.get_running_loop()
-                owner_transport, protocol = await loop.subprocess_exec(
-                    lambda: asyncio.subprocess.SubprocessStreamProtocol(limit=64 * 1024, loop=loop),
-                    *ssh, "-E", str(owner_log), "-T", "-o", "ProxyCommand=false",
-                    "-o", "ControlMaster=no", "-o", "IgnoreUnknown=LogVerbose",
-                    "-o", "LogVerbose=*:mux_client_request_session():*,*:muxclient():*", target, owner_code,
+                owner_transport, owner = await open_process(
+                    *ssh, "-E", str(owner_log), "-T", *MUX_ONLY, *MUX_STATUS, target, owner_code,
                     stdin=PIPE, stdout=PIPE, stderr=owner_errors,
                 )
             except OSError:
                 refuse_dispatch()
                 raise
-            owner = asyncio.subprocess.Process(owner_transport, protocol, loop)
             owner.stdin.write(staged_input)
             owner.stdin.close()
             try:
@@ -1096,12 +1083,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             # Mux and payload failures can both return 255; only a captured
             # SSH error is evidence for reporting a connection failure.
             ssh_log = Path(tmp) / "payload-ssh.log"
-            # Force only mux-status logging. Globally raising LogLevel
-            # would make OpenSSH print its TTY close footer to the user.
-            mux_status_logging = ["-o", "IgnoreUnknown=LogVerbose",
-                                  "-o", "LogVerbose=*:mux_client_request_session():*,*:muxclient():*"]
-            argv = [*ssh, *mux_status_logging, "-E", str(ssh_log), "-o", "ProxyCommand=false",
-                    "-o", "ControlMaster=no", tty, target, payload]
+            argv = [*ssh, *MUX_STATUS, "-E", str(ssh_log), *MUX_ONLY, tty, target, payload]
             status, ssh_error, refused = await call_command_ssh(
                 argv, ssh_log, transfer, owner, terminal=tty == "-t",
                 on_wait_cancel=erase_remote_handoff if handoff else None,
