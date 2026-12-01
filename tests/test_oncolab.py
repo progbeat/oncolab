@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import Future
 from pathlib import Path
 from threading import Event
 from unittest.mock import AsyncMock, Mock, patch
@@ -275,6 +276,9 @@ mount = { source = "gdrive:b", target = "/mnt/b" }
 
 
 class Teardown(unittest.TestCase):
+    def setUp(self):
+        self.release = self.enterContext(patch.object(remote, "queue_vm_release"))
+
     def test_early_workdir_failure_scrubs_claimed_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -343,6 +347,10 @@ class Teardown(unittest.TestCase):
             (job / "env.json").write_text(json.dumps([{}, {}, {"VALUE": "${OC_TEST_MISSING}"}]))
             def mark(name):
                 return ["/usr/bin/touch", str(root / name)]
+            def release():
+                self.assertTrue((root / "teardown").exists())
+
+            self.release.side_effect = release
             plan = {"workdir": tmp, "mounts": {}, "jobdir": str(job), "has_env": True,
                     "entrypoint": [], "setup": {"mark": {"description": "Mark", "needs": [],
                     "argv": mark("setup"), "teardown": mark("teardown")}}}
@@ -360,6 +368,17 @@ class Teardown(unittest.TestCase):
                 self.assertTrue((root / "teardown").exists())
                 self.assertFalse((root / "payload").exists())
                 self.assertIn("[Command could not start] [launch.env].VALUE", diagnostics)
+                self.release.assert_called_once()
+
+    def test_shutdown_helper_failure_does_not_replace_command_exit(self):
+        plan = {"entrypoint": [], "mounts": {}, "setup": {}, "workdir": "/"}
+        argv = ["remote.py", "/unused", "0", json.dumps(plan), "/bin/sh", "-c", "exit 7"]
+        self.release.side_effect = OSError("cannot start helper")
+        with (patch("sys.argv", argv), patch.dict(os.environ), patch.object(remote, "enter_workdir"),
+              tempfile.TemporaryFile(mode="w+") as stderr, patch("sys.stderr", stderr)):
+            self.assertEqual(remote.main(), 7)
+            stderr.seek(0)
+            self.assertIn("[VM shutdown could not start]", stderr.read())
 
 
 class CommandHelp(unittest.TestCase):
@@ -901,6 +920,34 @@ target = "/mnt/work"
             asyncio.run(cli.reverse_port(["ssh"], "vm", 1234))
         self.assertFalse(caught.exception.retry)
         self.assertIn("host key", caught.exception.reason)
+
+    def test_remote_exit_does_not_wait_for_local_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "sessions.json"
+            store.write_text(json.dumps({"vm": {"endpoint": "own-vm"}}))
+            args = SimpleNamespace(debug=False, timings=False, attempts=2, forward_agent=False)
+            config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
+            for status, log, backup_error in (
+                (0, b"", OSError("cannot start release worker")),
+                (2, b"", None),
+                (125, b"", None),
+                (255, b"Received exit status from master", None),
+            ):
+                with (self.subTest(status=status), patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
+                      patch.object(cli, "allocate", return_value=("vm", 0)),
+                      patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+                      patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+                      patch.object(cli, "call_command_ssh", return_value=(status, log, False)),
+                      patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)),
+                      patch.object(cli, "ThreadPoolExecutor") as transfers,
+                      patch("oncolab.vm.stop_vm", return_value=0) as stop,
+                      patch("oncolab.vm.check_release_in_background", side_effect=backup_error) as backup):
+                    copies = [(Path("/fixture"), "/content/file")] if status == 2 else ()
+                    transfers.return_value.__enter__.return_value.submit.return_value = Future()
+                    result = cli.execute(args, ["true"], config, None, None, copies, {}, False, False, store)
+                self.assertEqual(result, status)
+                stop.assert_not_called()
+                backup.assert_called_once_with("own-vm", None)
 
     def test_disconnect_stops_original_vm_without_replaying_command(self):
         with tempfile.TemporaryDirectory() as tmp:

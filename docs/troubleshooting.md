@@ -60,7 +60,8 @@ before running it again.
 
 ### oncolab could not confirm the VM stopped
 
-`[VM release unconfirmed]` means oncolab could not verify release. Check
+`[VM release unconfirmed]` means oncolab attempted to stop the VM from
+your machine but could not verify release. Check
 the exact VM ID from the message in Colab's Manage sessions view and stop
 it there if it is still assigned. With `--debug`, oncolab also reports
 the release worker status and a safe failure category.

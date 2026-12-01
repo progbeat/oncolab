@@ -1,4 +1,11 @@
-"""The local launcher owns release; neither SSH nor remote setup owns the VM."""
+"""Track the allocated VM for local failure recovery.
+
+Request and verify release when the launch does not finish normally or
+the launcher is interrupted. The VM-side runner owns normal shutdown;
+check for a leftover VM in the background without delaying SSH exit.
+Delegate Colab API calls to allocation_worker.py.
+"""
+
 import asyncio
 import json
 import re
@@ -6,6 +13,7 @@ import subprocess as sp
 from contextlib import suppress
 from importlib.resources import files
 from signal import SIGHUP, SIGINT, SIGTERM, SIG_IGN, getsignal, signal
+from tempfile import TemporaryFile
 
 from .allocation import AllocationError, colab_python, write_diagnostic
 from .allocation_worker import STOP_DETAILS
@@ -13,10 +21,22 @@ from .async_scope import cancel_active
 from .diagnostics import outcome
 
 
-async def stop_vm(endpoint, grant):
+def release_command(action, endpoint):
     script = str(files("oncolab").joinpath("allocation_worker.py"))
+    return [*colab_python(), "-I", script, action, endpoint]
+
+
+def check_release_in_background(endpoint, grant):
+    with TemporaryFile() as credentials:
+        credentials.write((grant or "").encode())
+        credentials.seek(0)
+        sp.Popen(release_command("--stop-if-assigned", endpoint), stdin=credentials,
+                 stdout=sp.DEVNULL, stderr=sp.DEVNULL, start_new_session=True)
+
+
+async def stop_vm(endpoint, grant):
     proc = await asyncio.create_subprocess_exec(
-        *colab_python(), "-I", script, "--stop", endpoint, stdin=sp.PIPE,
+        *release_command("--stop", endpoint), stdin=sp.PIPE,
         stdout=sp.DEVNULL, stderr=sp.DEVNULL, start_new_session=True,
     )
     try:
@@ -34,6 +54,7 @@ class VMSession:
         self.store, self.color, self.debug = store, color, debug
         self.record = None
         self.unconfirmed = False
+        self.remote_finished = False
         self.termination_signal = None
         self.closing = False
         self.handlers = {}
@@ -63,7 +84,10 @@ class VMSession:
         except (OSError, ValueError, AttributeError, KeyError, TypeError):
             pass
 
-    def __exit__(self, *_):
+    def finish(self):
+        self.remote_finished = True
+
+    def __exit__(self, exc_type, *_):
         self.closing = True
         try:
             if self.record is None:
@@ -71,9 +95,15 @@ class VMSession:
             if self.record is None:
                 return
             endpoint, grant = self.record
+            grant_valid = grant is None or isinstance(grant, str) and re.fullmatch(r"[0-9a-f]{64}", grant)
+            if self.remote_finished and self.termination_signal is None and exc_type is None:
+                if grant_valid:
+                    with suppress(AllocationError, OSError):
+                        check_release_in_background(endpoint, grant)
+                return
             self.unconfirmed = True
             detail = "Invalid release credentials"
-            if grant is None or isinstance(grant, str) and re.fullmatch(r"[0-9a-f]{64}", grant):
+            if grant_valid:
                 try:
                     status = asyncio.run(stop_vm(endpoint, grant))
                     self.unconfirmed = status != 0

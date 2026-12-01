@@ -7,7 +7,11 @@
 
 Run a command on a fresh Google Colab VM from your terminal. No notebook needed.
 Use a GPU for a script, open a remote shell, or preview a remote server on localhost.
-oncolab creates the VM and normally releases it when the command exits.
+oncolab creates the VM. The remote runner requests shutdown after the
+command and its cleanup finish. A background check on your machine can
+stop a leftover VM without delaying normal exit. If launch or SSH fails,
+oncolab attempts to stop the VM before exiting. It never repeats a command
+that may have started.
 
 [Quick start](https://github.com/progbeat/oncolab/blob/master/README.md#quick-start) · [Run a command](https://github.com/progbeat/oncolab/blob/master/README.md#run-a-command) · [Configure the VM](https://github.com/progbeat/oncolab/blob/master/README.md#configure-the-vm)
 

@@ -1,4 +1,10 @@
-"""Own the allocation subprocess, progress, and cancellation without owning SSH."""
+"""Adapt the launcher to the installed Colab CLI and allocation worker.
+
+Interpreter discovery, allocation subprocess supervision, and translating
+worker events into local progress belong here. API requests and decisions
+about retrying a Colab operation belong to allocation_worker.py.
+"""
+
 import asyncio
 import json
 import os

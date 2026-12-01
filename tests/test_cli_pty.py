@@ -258,7 +258,7 @@ raise SystemExit(namespace["main"]())
                                         capture_output=True, timeout=20)
                 self.assertEqual(result.returncode, 0 if succeeded else 255, result.stderr)
                 self.assertEqual(result.stdout, b"hello\n" if succeeded else b"")
-                self.assertTrue(released.is_file())
+                self.assertEqual(released.is_file(), not succeeded)
                 stores = (root / "bootstrap-stores").read_text().splitlines()
                 self.assertEqual(len(stores), expected_calls)
                 self.assertEqual(len(set(stores)), 1)
@@ -285,7 +285,7 @@ raise SystemExit(namespace["main"]())
                 self.assertEqual(result.stderr.count(f"{marker} Connecting via SSH".encode()), 1, result.stderr)
                 self.assertEqual(result.stderr.count("Connecting via SSH…".encode()), 1, result.stderr)
                 self.assertEqual(result.stdout, b"done\n" if not status else b"")
-                self.assertTrue((root / "released").exists())
+                self.assertEqual((root / "released").exists(), status != 0)
 
     def test_serial_does_not_retry_after_independent_copy_publishes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -319,7 +319,7 @@ raise SystemExit(namespace["main"]())
                     self.assertEqual(result.returncode, status, result.stderr)
                     self.assertEqual((root / "owner-attempts").read_text(), "3")
                     self.assertEqual((root / "payload-entered").exists(), status == 0)
-                    self.assertTrue((root / "released").exists())
+                    self.assertEqual((root / "released").exists(), status != 0)
                     rows = [row for row in result.stderr.decode().splitlines() if "Connecting via SSH" in row]
                     self.assertEqual(len(rows), 1, result.stderr)
                     self.assertRegex(rows[0], rf"^{marker} Connecting via SSH…\s+\d+\.\ds$")
@@ -446,7 +446,8 @@ raise SystemExit(namespace["main"]())
                 root = Path(tmp)
                 oncolab, env = self.fake_commands(root)
                 ready, done = root / "releasing", root / "released"
-                env.update(TEST_RELEASE_READY=str(ready), TEST_RELEASE_MARKER=str(done))
+                env.update(TEST_RELEASE_READY=str(ready), TEST_RELEASE_MARKER=str(done),
+                           TEST_SSH_FAILURE="1", COLAB_CLI_RETRY_BACKOFF="0")
                 with subprocess.Popen([oncolab, "--", "true"], env=env, start_new_session=True,
                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL) as proc:

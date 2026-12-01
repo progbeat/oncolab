@@ -1,3 +1,10 @@
+"""Turn config files, profiles, and CLI overrides into a static launch plan.
+
+Schema, normalization, and structural setup selection belong here. Env
+syntax and expansion belong to env.py, runtime readiness to remote.py.
+Do not allocate a VM, start SSH, or execute setup here.
+"""
+
 import graphlib
 import os
 import re

@@ -1,4 +1,10 @@
-"""Private control socket for a setup owner and a native SSH command channel."""
+"""Coordinate setup and command admission inside the VM.
+
+Messages between the VM-side setup runner and the command channel, and the
+command's foreground process handling, belong here. Setup job execution
+and normal VM shutdown belong to remote.py; local SSH and failure recovery
+belong to cli.py and vm.py.
+"""
 
 import asyncio
 import base64

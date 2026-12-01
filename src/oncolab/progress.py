@@ -1,3 +1,9 @@
+"""Render progress from events supplied by the running operation.
+
+Live rows, elapsed times, and retained summaries belong here. Progress
+must not decide whether a command ran or whether a VM was released.
+"""
+
 import subprocess as sp
 import sys
 

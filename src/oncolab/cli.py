@@ -1,3 +1,10 @@
+"""Assemble the local launch and run the user's command through native SSH.
+
+CLI parsing, SSH options and channels, forwarding, and copying into a
+running session belong here. Report the SSH outcome to the local recovery
+scope in vm.py. Do not implement Colab API calls or run remote teardown.
+"""
+
 import argparse
 import asyncio
 import base64
@@ -295,7 +302,7 @@ def show_owner_errors(stream, debug):
     for line in stream.read(16_384).decode(errors="replace").splitlines():
         if line.removeprefix("\x1b[31m").startswith(
             ("[Remote preparation failed]", "[oncolab failed]", "[Check VM state]",
-             "[Cleanup incomplete]",),
+             "[Cleanup incomplete]"),
         ):
             messages.append(line)
         elif debug and messages and re.fullmatch(r"(?:[A-Za-z_]+(?:Error|Exception)|"
@@ -628,7 +635,7 @@ async def reverse_port(ssh, target, port):
 
 def run_session(name, config, rclone_ini, known_hosts, command, forward, terminal, color, attempted, *,
                 copies=(), task_copies=None, store=None, debug=False, connect_label=CONNECTING, unclaimed=None, timings=False, finish_connect=None,
-                volumes=None, transfers=None):
+                volumes=None, transfers=None, on_remote_exit=None):
     proxy, identity, public = ssh_options(name, store)
     target = "root@colab-runtime"
     drive_stage = "/dev/shm/oncolab-" + secrets.token_hex(12)
@@ -992,9 +999,12 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             serial_connected()
             if handoff and refused:
                 erase_remote_handoff()
-            if status == 255:
-                if error := ssh_transport_error(ssh_error):
-                    show_ssh_error(error, debug)
+            if status == 255 and (error := ssh_transport_error(ssh_error)):
+                show_ssh_error(error, debug)
+            # 255 can be a real remote exit status. Without the native mux
+            # acknowledgement, it does not establish that the runner finished.
+            remote_exit = status >= 0 and not refused and (
+                status != 255 or b"Received exit status from master" in ssh_error)
             if owner is not None:
                 try:
                     # A rejected payload can't join the gate. Let the owner
@@ -1002,6 +1012,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                     owner_status = owner.wait(timeout=25 if refused else 2)
                 except sp.TimeoutExpired:
                     owner_status = None
+                remote_exit = remote_exit and owner_status == status
                 if owner_status != status and status != 130:
                     write_diagnostic(outcome("SSH setup outcome unconfirmed",
                                              "The remote runner did not confirm its exit status.", color=color))
@@ -1010,6 +1021,8 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 # The runner can fail before the display channel connects.
                 # Never replay raw first-channel ProxyCommand diagnostics.
                 show_owner_errors(owner_errors, debug)
+            if on_remote_exit is not None and remote_exit:
+                on_remote_exit()
             if status == 0:
                 pending.clear()
             if status and any(future is not None and not future.done() for future in (transfer, task_upload)):
@@ -1265,7 +1278,7 @@ def command_line(parser, args, command):
 
 
 def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups, terminal, color, store, attempted,
-              *, volumes=None, transfers=None):
+              *, volumes=None, transfers=None, on_remote_exit=None):
     labels = preparation_labels(config, bool(copies))
     unclaimed = set()
     connection = AllocationLabel()
@@ -1297,7 +1310,8 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
                                    store=store, debug=args.debug, task_copies=task_groups,
                                    connect_label=connection, unclaimed=unclaimed, timings=args.timings, finish_connect=finish_connect,
                                    **({"volumes": volumes} if volumes else {}),
-                                   **({"transfers": transfers} if transfers is not None else {}))
+                                   **({"transfers": transfers} if transfers is not None else {}),
+                                   on_remote_exit=on_remote_exit)
             except SSHBootstrapError as exc:
                 if attempted.is_set():
                     raise
@@ -1330,7 +1344,7 @@ def execute(args, command, config, ini, known_hosts, copies, task_groups, termin
                 if name:
                     vm.capture()
                     status = retry_ssh(name, args, config, ini, known_hosts, command, copies,
-                                       task_groups, terminal, color, store, attempted, transfers=transfers,
+                                       task_groups, terminal, color, store, attempted, transfers=transfers, on_remote_exit=vm.finish,
                                        **({"volumes": volumes} if volumes else {}))
                     if attempted.is_set() and status < 0:
                         write_diagnostic(outcome("SSH outcome unconfirmed",

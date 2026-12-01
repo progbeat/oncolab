@@ -1,3 +1,11 @@
+"""Execute a prepared setup plan inside the VM and unwind its resources.
+
+Runtime dependency checks, starting services, teardown order, and
+invoking hooks belong here. Volume-specific operations live in their
+hooks. Request the normal VM shutdown after remote teardown; leave
+allocation, local failure recovery, and the SSH transport to the launcher.
+"""
+
 import asyncio
 import base64
 import fcntl
@@ -610,7 +618,7 @@ class Lifecycle:
             if name not in self.began:
                 continue
             step, _ = self.nodes[name]
-            # The launcher will stop this VM even after a failed user hook.
+            # The VM can stop even after a failed user hook.
             # Give writable host volumes a chance to sync and unmount before
             # then if managed writers are stopped. Never force an unmount.
             if name in held and (held[name] or not step.get("local_volume_writeback")):
@@ -1139,9 +1147,18 @@ def main():
                 sys.stderr.buffer.flush()
         except (OSError, ValueError):
             pass
+    shutdown_warning = None
+    if command_stopped:
+        try:
+            queue_vm_release()
+        except OSError:
+            shutdown_warning = remote_outcome("VM shutdown could not start", "The VM may still be running.")
+    if gate is not None:
         try:
             if gate.peer is not None:
                 gate.peer.settimeout(.5)
+                if shutdown_warning:
+                    gate.send("diag", base64.b64encode((shutdown_warning + "\n").encode()).decode())
                 gate.send("status", final_status)
         except OSError:
             pass
@@ -1149,11 +1166,31 @@ def main():
             gate.close()
             if owner_reports is not None:
                 owner_reports.close()
+    elif shutdown_warning:
+        diagnostic_bytes((shutdown_warning + "\n").encode())
     if control_dir is not None:
         shutil.rmtree(control_dir, ignore_errors=True)
     for number, handler in previous.items():
         signal(number, handler)
     return final_status
+
+
+def queue_vm_release():
+    # Give SSH a moment to deliver the exit status. The helper must not
+    # hold a channel open or wait for the launcher to close one.
+    sp.Popen([sys.executable, "-P", "-c", r'''
+import os
+from time import sleep
+from google.colab import runtime
+key = b"TBE_RUNTIME_ADDR"
+if key not in os.environb:
+    os.environb[key] = next(
+        entry.partition(b"=")[2] for entry in open("/proc/1/environ", "rb").read().split(b"\0")
+        if entry.startswith(key + b"=")
+    )
+sleep(1)
+runtime.unassign()
+'''], cwd="/", start_new_session=True, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
 
 
 def internal_error(operation, exc, debug):

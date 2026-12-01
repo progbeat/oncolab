@@ -1,4 +1,9 @@
-"""Standalone setup hook delivered to the VM as a private temporary file."""
+"""Perform mount and unmount of one expected local-directory volume on the VM.
+
+Validate the mount, sync and unmount it normally, and request host
+writeback. The cache and writeback confirmation belong to volumes.py.
+"""
+
 import re
 import subprocess
 import sys

@@ -1,4 +1,9 @@
-"""Human-facing outcomes and safe diagnostic locations."""
+"""Format and deliver best-effort messages, not lifecycle decisions.
+
+Safe diagnostic formatting and bounded output belong here. The component
+that encounters a failure decides its outcome, retry, or cleanup.
+"""
+
 import os
 import sys
 import re

@@ -1,4 +1,10 @@
-"""One-way file staging over a separate SSH channel."""
+"""Define file staging and streamed input independently of SSH.
+
+Destination validation, archive encoding and extraction, atomic
+publication, and transfer results belong here. Starting and stopping the
+local SSH channels that carry the bytes belongs to cli.py.
+"""
+
 import json
 import errno
 import fcntl

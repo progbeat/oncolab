@@ -48,6 +48,20 @@ class Protocol(unittest.TestCase):
             self.assertIn("Worker status 2: Could not open the release worker", stderr.getvalue())
             self.assertNotIn(tmp, stderr.getvalue())
 
+    def test_background_release_only_stops_the_original_vm_if_still_assigned(self):
+        for assignments in ({"other-vm"}, {"fixture-vm", "other-vm"}):
+            with (self.subTest(assignments=assignments),
+                  patch.object(worker, "connect", return_value=(Mock(), None)),
+                  patch.object(worker, "release_grant", return_value="a" * 64),
+                  patch.object(worker.Allocation, "assignments", return_value=assignments) as list_vms,
+                  patch.object(worker.Allocation, "stop") as stop):
+                self.assertEqual(worker.stop_owned_vm("fixture-vm", "a" * 64, only_if_assigned=True), 0)
+                list_vms.assert_called_once()
+                if "fixture-vm" in assignments:
+                    self.assertEqual(stop.call_args.args, ("fixture-vm",))
+                else:
+                    stop.assert_not_called()
+
     def test_default_retry_starts_at_one_second_and_respects_server_delay(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["oncolab", "true"]):
             _, args, _ = cli.parse_args()

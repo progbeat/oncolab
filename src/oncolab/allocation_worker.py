@@ -1,4 +1,10 @@
-"""Run with the installed Colab CLI's Python so OAuth stays in its environment."""
+"""Own Colab API operations in the installed Colab CLI's Python.
+
+Authentication, allocation identity, HTTP retries, and confirmation of
+release belong here. The caller decides when to release a handed-off VM;
+this worker implements how, without inspecting SSH or running commands.
+"""
+
 import json
 import math
 import os
@@ -8,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from pathlib import Path
-from signal import SIGINT, SIG_IGN, signal
+from signal import SIGALRM, SIGINT, SIG_DFL, SIG_IGN, alarm, signal
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -393,7 +399,7 @@ def retry_stop_preflight(check, deadline):
     raise Failure("Colab release preflight timed out")
 
 
-def stop_owned_vm(endpoint, grant):
+def stop_owned_vm(endpoint, grant, *, only_if_assigned=False):
     # Leave time to send the stop and confirm it within the parent's 14s
     # limit. Only these side-effect-free preflight checks can be retried here.
     started = monotonic()
@@ -406,7 +412,7 @@ def stop_owned_vm(endpoint, grant):
     # With a changed or missing grant, require positive evidence that
     # this exact VM is visible to these credentials before stopping it.
     try:
-        if not grant or release_grant(session) != grant:
+        if only_if_assigned or not grant or release_grant(session) != grant:
             # Authentication may finish late. Give ownership lookup its own
             # window, while reserving time for the stop and verification.
             now = monotonic()
@@ -420,7 +426,7 @@ def stop_owned_vm(endpoint, grant):
                 lambda budget: backend.assignments(timeout=min(2, budget)),
                 now + lookup_window)
             if endpoint not in assignments:
-                return STOP_NOT_VISIBLE
+                return 0 if only_if_assigned else STOP_NOT_VISIBLE
     except (Failure, OSError):
         return STOP_LOOKUP
     try:
@@ -431,10 +437,17 @@ def stop_owned_vm(endpoint, grant):
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--stop":
-        endpoint, grant = sys.argv[2], sys.stdin.read(65)
+    if len(sys.argv) == 3 and sys.argv[1] in ("--stop", "--stop-if-assigned"):
+        action, endpoint = sys.argv[1:]
+        grant = sys.stdin.read(65)
         if not valid_endpoint(endpoint) or (grant and not re.fullmatch(r"[0-9a-f]{64}", grant)):
             return STOP_INVALID
+        if action == "--stop-if-assigned":
+            sleep(3)  # Let the normal VM-side release take effect first.
+            # No foreground launcher is left to enforce the hard timeout.
+            signal(SIGALRM, SIG_DFL)
+            alarm(14)
+            return stop_owned_vm(endpoint, grant, only_if_assigned=True)
         return stop_owned_vm(endpoint, grant)
     store, name, accelerator, variant, high_mem, attempts, debug, timeout, backoff = sys.argv[1:]
     backend = None

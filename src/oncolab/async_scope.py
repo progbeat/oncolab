@@ -1,4 +1,9 @@
-"""Route launcher cancellation to the active async operation."""
+"""Deliver a local cancellation request to the active async operation.
+
+Register and wake the active operation here. Process shutdown, pipe
+cleanup, and VM release belong to the scopes that acquired those resources.
+"""
+
 import asyncio
 
 _active = {}

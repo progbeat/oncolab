@@ -1,4 +1,10 @@
-"""Serve local directories and compile them into ordinary remote setup jobs."""
+"""Own the host side of local-directory volumes.
+
+Local NFS exports, mount admission, cache retention, and confirming host
+writeback belong here. Describe the corresponding VM hooks; execute remote
+mount operations in volume_hook.py. Do not decide when to stop the VM.
+"""
+
 import http.client
 import http.server
 import json

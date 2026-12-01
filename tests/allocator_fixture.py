@@ -15,6 +15,8 @@ from pathlib import Path
 if Path(sys.argv[1]).name == "colab":
     del sys.argv[1]
 assert sys.argv[1] == "-I" and sys.argv[2].endswith("/allocation_worker.py")
+if sys.argv[3:4] == ["--stop-if-assigned"]:
+    raise SystemExit(0)
 if sys.argv[3:4] == ["--stop"]:
     assert sys.argv[4] == "fixture-vm" and sys.stdin.read() == "a" * 64
     if ready := os.environ.get("TEST_RELEASE_READY"):

@@ -1,3 +1,9 @@
+"""Validate environment assignments and expand variable references.
+
+This module interprets the assignments; the launcher and VM runner choose
+which environment to provide and when to apply the result.
+"""
+
 import os
 import re
 
