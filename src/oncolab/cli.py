@@ -1013,9 +1013,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 raise
             command_channel_missing = refused or status == 255 and control_master_unavailable(ssh_error)
             if retry_payload and status == 255 and command_channel_missing:
+                refuse_dispatch()
                 if handoff:
                     await erase_remote_handoff()
-                refuse_dispatch()
                 raise SSHBootstrapError(status, ssh_error, stopped_at=connected_at)
             remote_exit = not refused and ssh_exit_confirmed(status, ssh_error)
             if timings or not live_payload:

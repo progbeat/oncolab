@@ -1601,7 +1601,9 @@ target = "/mnt/work"
 
     def test_named_setup_copy_only_reports_failures_from_kept_ssh_attempts(self):
         async def exercise(case):
-            refused = case == "refused"
+            interrupted = case == "interrupted-refusal"
+            refused = interrupted or case == "refused"
+            attempted = Event()
             copies = [(Path("/cli-source"), "/content/cli-target")] if case == "cli-copy" else []
             args = SimpleNamespace(timings=case == "runner", attempts=2, retry_backoff=0, forward_agent=False, debug=False)
             config = {"setup": {"copy": {"description": "Copy", "needs": []}}, "workdir": "/content",
@@ -1644,19 +1646,30 @@ target = "/mnt/work"
                 return True
 
             with (connected_ssh(), patch.object(cli, "copy_process", broker),
+                  patch("sys.stdin.isatty", return_value=interrupted),
+                  patch("sys.stdout.isatty", return_value=interrupted),
+                  patch.object(cli, "show_remote_handoff", return_value=True),
+                  patch.object(cli, "erase_remote_handoff", side_effect=asyncio.CancelledError),
                   patch.object(cli.asyncio, "open_unix_connection", side_effect=open_summary),
                   patch.object(cli, "upload", return_value=(None, True)),
                   patch.object(cli, "call_command_ssh", side_effect=payload) as ssh,
                   patch.object(cli, "write_diagnostic_async", side_effect=write_report) as report):
-                status = await cli.retry_ssh("test", args, config, None, None, ["true"], copies, task_copies,
-                                             False, False, None, Event())
+                run = cli.retry_ssh("test", args, config, None, None, ["true"], copies, task_copies,
+                                    interrupted, False, None, attempted)
+                if interrupted:
+                    with self.assertRaises(asyncio.CancelledError):
+                        await run
+                    self.assertFalse(attempted.is_set())
+                    report.assert_not_awaited()
+                    return
+                status = await run
             self.assertEqual((status, ssh.await_count), (0, 2) if refused else (1, 1))
             if refused:
                 report.assert_not_awaited()
             else:
                 report.assert_awaited_once_with("[Copy failed] could not start copy broker")
 
-        for case in ("refused", "kept", "cli-copy", "admitted", "runner"):
+        for case in ("refused", "interrupted-refusal", "kept", "cli-copy", "admitted", "runner"):
             with self.subTest(case=case):
                 asyncio.run(exercise(case))
 
