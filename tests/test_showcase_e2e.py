@@ -13,6 +13,7 @@ import unittest
 
 
 SSH = r'''
+import json
 import os
 import shlex
 import sys
@@ -36,13 +37,14 @@ if "-M" in args:
     data = sys.stdin.buffer.read().replace(b"/dev/shm/oncolab-", os.fsencode(ram))
     raise SystemExit(subprocess.run([sys.executable, *command[1:]], input=data).returncode)
 if command[:4] == ["uv", "run", "--no-project", "python3"]:
-    if os.environ.get("TEST_OWNER_UV_MISSING") and '"pipeline_role": "setup"' in command[-1]:
+    role = json.loads(command[8]).get("pipeline_role")
+    if os.environ.get("TEST_OWNER_UV_MISSING") and role == "setup":
         print("bash: line 1: uv: command not found", file=sys.stderr)
         raise SystemExit(127)
+    if role == "command":
+        os.environ["TEST_COMMAND_VALUE"] = "ssh-only"
     command = command[3:]
 assert command[0] == "python3"
-if "command_gate_main(progress)" in command[2]:
-    os.environ["TEST_COMMAND_VALUE"] = "ssh-only"
 os.execv(sys.executable, [sys.executable, *command[1:]])
 '''
 
