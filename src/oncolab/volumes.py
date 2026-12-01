@@ -334,6 +334,7 @@ class LocalVolumes:
                 args = [volume["target"], str(port), "ro" if volume["read_only"] else "rw",
                         str(flush_port), tokens.get(export, "")]
                 step = {**step, "needs": [setup_name, *step["needs"]],
+                        "local_volume_writeback": not volume["read_only"],
                         "argv": [SYSTEM_PYTHON, "-I", helper, "mount", *args],
                         "teardown": [SYSTEM_PYTHON, "-I", helper, "unmount", *args]}
                 if conditional and export in tokens:

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -857,6 +858,40 @@ target = "/mnt/work"
                     self.assertEqual(result.exception.code, 2)
                     self.assertIn("Overlapping --copy destination", stderr.getvalue())
                 allocate.assert_not_called()
+
+    def test_bootstrap_cancellation_does_not_wait_on_a_helpers_pipe(self):
+        async def run(path, inherited):
+            child = ("import subprocess, sys, time; from pathlib import Path; "
+                     "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'], "
+                     "stdin=0 if sys.argv[2] == 'stdin' else subprocess.DEVNULL, "
+                     "stdout=subprocess.DEVNULL, stderr=2 if sys.argv[2] == 'stderr' else subprocess.DEVNULL); "
+                     "Path(sys.argv[1]).write_text(str(p.pid)); time.sleep(8)")
+            data = b"x" * 2_000_000 if inherited == "stdin" else b""
+            job = asyncio.create_task(cli.bootstrap_ssh([sys.executable, "-c", child, str(path), inherited], data))
+            pid = None
+            try:
+                async with asyncio.timeout(4):
+                    while not path.exists() or not path.read_text():
+                        await asyncio.sleep(.01)
+                pid = int(path.read_text())
+                job.cancel()
+                finished, _ = await asyncio.wait([job], timeout=2.5)
+                self.assertIn(job, finished)
+                with self.assertRaises(asyncio.CancelledError):
+                    await job
+            finally:
+                if pid is not None:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if not job.done():
+                    job.cancel()
+                    await asyncio.gather(job, return_exceptions=True)
+
+        for inherited in ("stdin", "stderr"):
+            with self.subTest(inherited=inherited), tempfile.TemporaryDirectory() as tmp:
+                asyncio.run(run(Path(tmp) / "helper-pid", inherited))
 
     def test_host_key_forwarding_refusal_is_permanent(self):
         refusal = b"Port forwarding is disabled to avoid man-in-the-middle attacks."

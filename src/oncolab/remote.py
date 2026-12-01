@@ -58,11 +58,20 @@ def spool_diagnostics(diagnostics):
                 diagnostics.write(chunk)
 
 
+TEARDOWN_LOG_LIMIT = 4 * 1024 * 1024
+
+
 def run_teardown(hook, environment, *, spool):
     # The hook writes to a pipe, never to the optional log file. If the
     # spool stops accepting diagnostics, drain and discard without failing
     # the hook or making it wait for a terminal reader.
     sink = spool.fileno() if spool is not None else None
+    remaining = 0
+    if sink is not None:
+        try:
+            remaining = max(0, TEARDOWN_LOG_LIMIT - os.fstat(sink).st_size)
+        except OSError:
+            sink = None
     with sp.Popen(hook, env=environment, stdin=sp.DEVNULL, stdout=sp.PIPE,
                   stderr=sp.STDOUT, start_new_session=True) as child, selectors.DefaultSelector() as ready:
         fd = child.stdout.fileno()
@@ -81,14 +90,18 @@ def run_teardown(hook, environment, *, spool):
                 break
             if exited:
                 post_exit -= len(block)
-            while sink is not None and block:
-                try:
-                    written = os.write(sink, block)
+            if sink is not None and remaining:
+                block = block[:remaining]
+                while block:
+                    try:
+                        written = os.write(sink, block)
+                    except OSError:
+                        written = 0
                     if not written:
                         sink = None
+                        break
+                    remaining -= written
                     block = block[written:]
-                except OSError:
-                    sink = None
         return child.wait() == 0
 
 
@@ -561,14 +574,15 @@ class Lifecycle:
                 raise RuntimeError(f"{self.nodes[name][0]['description']} exited before the main command")
 
     def cleanup(self, drive, *, run_hook=None):
-        held = set()
+        held = {}  # Whether a dependent may still be writing.
         failed = False
 
-        def hold(name):
-            if name not in held:
-                held.add(name)
+        def hold(name, *, may_write=False):
+            may_write = may_write or name in self.services or "mount_target" in self.nodes[name][0]
+            if name not in held or (may_write and not held[name]):
+                held[name] = may_write
                 for dep in self.nodes[name][1]:
-                    hold(dep)
+                    hold(dep, may_write=may_write)
 
         archives = {}
         for name in self.began:
@@ -579,7 +593,7 @@ class Lifecycle:
                 except OSError as exc:
                     report("Cleanup incomplete", f"Could not cancel copy for {self.nodes[name][0]['description']}: "
                            f"{exc.strerror}.")
-                    hold(name)
+                    hold(name, may_write=True)
                     failed = True
         deadline = time.monotonic() + 5
         for name, result in archives.items():
@@ -589,13 +603,18 @@ class Lifecycle:
                 idle = False
             if not idle:
                 report("Cleanup incomplete", f"Copy for {self.nodes[name][0]['description']} did not stop.")
-                hold(name)
+                hold(name, may_write=True)
                 failed = True
 
         for name in reversed(self.nodes):
-            if name not in self.began or name in held:
+            if name not in self.began:
                 continue
             step, _ = self.nodes[name]
+            # The launcher will stop this VM even after a failed user hook.
+            # Give writable host volumes a chance to sync and unmount before
+            # then if managed writers are stopped. Never force an unmount.
+            if name in held and (held[name] or not step.get("local_volume_writeback")):
+                continue
             try:
                 ok = True
                 if hook := step.get("teardown"):

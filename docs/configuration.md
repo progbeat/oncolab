@@ -35,6 +35,7 @@ keeps only the jobs on the dependency chain that determined when setup ended.
 Command output is unchanged. Setup commands show captured output on failure,
 service and readiness output stays quiet, and teardown output goes to stderr.
 Setup and teardown diagnostics may be truncated if stderr cannot keep up.
+Oncolab keeps up to 4 MiB of combined hook output during teardown.
 For normal completion, SSH can still wait for output it has already accepted.
 
 ## Local volumes
@@ -285,7 +286,9 @@ without interrupting the command or its cleanup.
 During orderly cleanup, an optional `teardown` runs for a task that began
 execution, even if its setup stopped partway through. It runs before releasing direct or transitive
 dependencies. If teardown fails, oncolab reports the failure and still
-attempts to stop the VM.
+attempts to stop the VM. Before stopping it, oncolab still attempts writeback
+for writable local volumes when no managed writer may still be running.
+Oncolab does not force an unmount.
 Use `needs` for dependencies and `run` for commands. Older `depends` and
 `script` fields are not supported. To run a local script, stream it into the
 step with `copy = "prepare.sh:-"` and run `["bash", "-s"]`.

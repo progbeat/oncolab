@@ -500,10 +500,18 @@ async def bootstrap_ssh(argv, data):
             if exchange is not None:
                 await asyncio.wait_for(asyncio.shield(exchange), timeout=1)
         except asyncio.TimeoutError:
-            # SSH helpers may still have inherited stderr open even when
-            # SSH itself exits. Do not wait on their pipe indefinitely.
+            # Helpers may keep either end of the exchange open after SSH
+            # exits. Closing stdin normally tries to flush buffered writes.
+            pipe = transport.get_pipe_transport(0)
+            if pipe is not None and pipe.get_write_buffer_size():
+                pipe.abort()
+            with suppress(ProcessLookupError):
+                transport.kill()
             transport.close()
+            exchange.cancel()
             await asyncio.gather(exchange, return_exceptions=True)
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=.5)
         finally:
             transport.close()
         raise

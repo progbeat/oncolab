@@ -673,6 +673,30 @@ time.sleep(30)
                     await sender.communicate()
                 self.assertTrue(lifecycle.cleanup(None))
 
+    def test_failed_dependent_hook_flushes_only_if_no_managed_writer_can_remain(self):
+        for writer in (None, "application", "prerequisite", "rclone_mount"):
+            with self.subTest(writer=writer):
+                lifecycle = remote.Lifecycle()
+                lifecycle.nodes["volume"] = ({"description": "Local volume", "teardown": ["flush-volume"],
+                                              "local_volume_writeback": True}, ())
+                dependency = "volume"
+                if writer == "prerequisite":
+                    lifecycle.nodes["prerequisite"] = ({"description": "Writer"}, ("volume",))
+                    dependency = "prerequisite"
+                if writer == "rclone_mount":
+                    lifecycle.nodes[writer] = ({"description": "Rclone", "mount_target": "/mnt/drive"},
+                                               ("volume",))
+                    dependency = writer
+                lifecycle.nodes["application"] = ({"description": "Application", "teardown": ["failed"]},
+                                                  (dependency,))
+                lifecycle.began = set(lifecycle.nodes)
+                if writer in ("application", "prerequisite"):
+                    lifecycle.services[writer] = Mock()
+                hook = Mock(side_effect=[False, True])
+                self.assertFalse(lifecycle.cleanup(None, run_hook=hook))
+                expected = [["failed"]] if writer else [["failed"], ["flush-volume"]]
+                self.assertEqual([c.args[0] for c in hook.call_args_list], expected)
+
     def test_drive_hook_failure_preserves_mount_and_daemon(self):
         lifecycle = remote.Lifecycle()
         lifecycle.environment = os.environ.copy()

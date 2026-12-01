@@ -382,6 +382,13 @@ print("teardown finished", flush=True)
             self.assertTrue(Path(directory, "finished").exists())
             self.assertEqual(runner.stderr, b"x" * 131072 + b"teardown log")
 
+    def test_teardown_drains_after_the_shared_spool_limit(self):
+        hook = [sys.executable, "-c", "import os; os.write(2, b'x' * (6 * 1024 * 1024))"]
+        with tempfile.TemporaryFile() as spool:
+            self.assertTrue(run_teardown(hook, os.environ, spool=spool))
+            self.assertTrue(run_teardown(hook, os.environ, spool=spool))
+            self.assertEqual(spool.tell(), 4 * 1024 * 1024)
+
     def test_teardown_continues_when_the_spool_rejects_writes(self):
         hook = [sys.executable, "-c", "import os; os.write(2, b'x' * 131072)"]
         with open(os.devnull, "rb") as unwritable:

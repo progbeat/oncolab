@@ -94,6 +94,7 @@ class VolumeLifecycleTests(unittest.TestCase):
         tasks = asyncio.run(local.setup(forward, steps, "/dev/shm/fixture"))
         self.assertEqual(forward.call_args_list, [call(8000), call(9000)])
         self.assertEqual(tasks["data"]["needs"], ["local-volume-hooks", "prepare"])
+        self.assertTrue(tasks["data"]["local_volume_writeback"])
         for step in (tasks["local-volume-hooks"], tasks["data"]):
             for hook in ("argv", "teardown"):
                 self.assertEqual(step[hook][:2], ["/usr/bin/python3", "-I"])
