@@ -1010,7 +1010,12 @@ async def run_remote():
         interrupted = 0 if lifecycle.payload_completed else lifecycle.interrupted
         if cleanup_ok or interrupted:
             try:
-                queue_vm_release()
+                if lifecycle.payload_completed and lifecycle.diagnostics.remaining <= 0:
+                    # SSH may still be draining payload output behind an
+                    # unread diagnostic stream. Do not hold the runner open.
+                    queue_vm_release(grace=10)
+                else:
+                    queue_vm_release()
             except OSError:
                 await report_async("VM shutdown could not start", "The VM may still be running.")
         return 128 + interrupted if interrupted else status if cleanup_ok else 125
@@ -1092,11 +1097,11 @@ async def run_payload(argv, environment, lifecycle):
             restore_foreground_group()
 
 
-def queue_vm_release():
+def queue_vm_release(*, grace=1):
     # Give SSH a moment to deliver the exit status. The helper must not
     # hold a channel open or wait for the launcher to close one.
     program = r'''
-import os
+import os, sys
 from time import sleep
 from google.colab import runtime
 key = b"TBE_RUNTIME_ADDR"
@@ -1105,13 +1110,13 @@ if key not in os.environb:
         entry.partition(b"=")[2] for entry in open("/proc/1/environ", "rb").read().split(b"\0")
         if entry.startswith(key + b"=")
     )
-sleep(1)
+sleep(int(sys.argv[1]))
 runtime.unassign()
 '''
     files = [(os.POSIX_SPAWN_OPEN, fd, os.devnull, mode, 0)
              for fd, mode in ((0, os.O_RDONLY), (1, os.O_WRONLY), (2, os.O_WRONLY))]
     # Switch directories before interpreter startup, not from within Python.
-    command = ["/bin/sh", "-c", 'cd / && exec "$@"', "oncolab-release", sys.executable, "-P", "-c", program]
+    command = ["/bin/sh", "-c", 'cd / && exec "$@"', "oncolab-release", sys.executable, "-P", "-c", program, str(grace)]
     spawn_with_fds(command, file_actions=files, setsid=True)
 
 

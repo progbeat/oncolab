@@ -379,6 +379,18 @@ class Teardown(unittest.TestCase):
             self.assertEqual(remote.main(), 125)
         self.release.assert_not_called()
 
+    def test_slow_diagnostics_allow_detached_ssh_drain_after_payload(self):
+        async def cleanup(lifecycle, *_args, **_kwargs):
+            lifecycle.diagnostics.remaining = 0
+            return True
+
+        plan = {"entrypoint": [], "mounts": {}, "setup": {}, "workdir": "/"}
+        argv = ["remote.py", "/unused", "0", json.dumps(plan), "/bin/sh", "-c", "exit 7"]
+        with (patch("sys.argv", argv), patch.dict(os.environ), patch.object(remote, "enter_workdir"),
+              patch.object(remote.Lifecycle, "cleanup", cleanup)):
+            self.assertEqual(remote.main(), 7)
+        self.release.assert_called_once_with(grace=10)
+
     def test_shutdown_helper_failure_does_not_replace_command_exit(self):
         plan = {"entrypoint": [], "mounts": {}, "setup": {}, "workdir": "/"}
         argv = ["remote.py", "/unused", "0", json.dumps(plan), "/bin/sh", "-c", "exit 7"]
@@ -1447,6 +1459,35 @@ target = "/mnt/work"
         self.assertEqual(events, [("connected", True), ("handoff", None)])
         arguments = shlex.split(launch.call_args.args[0][-1])
         self.assertNotIn("terminal_handoff", json.loads(arguments[-2]))
+
+    def test_cancelling_summary_reader_keeps_an_inflight_ssh_timing(self):
+        async def check():
+            writing, drained = asyncio.Event(), asyncio.Event()
+            transcript = []
+
+            async def diagnostic(data):
+                writing.set()
+                await drained.wait()
+                transcript.append(data)
+
+            async def session(*_args, finish_connect, **_kwargs):
+                reader = asyncio.create_task(finish_connect(True))
+                await writing.wait()
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+                drained.set()
+                raise asyncio.CancelledError
+
+            args = SimpleNamespace(timings=True, attempts=1, forward_agent=False, debug=False)
+            with (patch.object(cli, "run_session", side_effect=session),
+                  patch.object(cli, "diagnostic_bytes_async", side_effect=diagnostic)):
+                with self.assertRaises(asyncio.CancelledError):
+                    await cli.retry_ssh("test", args, {"setup": {}}, None, None, ["true"],
+                                        (), {}, False, False, None, Event())
+            self.assertEqual(len(transcript), 1)
+            self.assertIn("✓ Connecting via SSH".encode(), transcript[0])
+
+        asyncio.run(check())
 
     def test_headless_ssh_timing_excludes_remote_execution(self):
         now = 2

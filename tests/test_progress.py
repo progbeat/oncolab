@@ -173,6 +173,26 @@ completed_steps([(0, "Setting up…", 0, 2), (2, "Mounting Drive…", 1, 2)],
     def test_control_characters_in_job_labels_stay_on_one_line(self):
         self.assertEqual(display_label("line 1\nline 2\tfoo\x1b[31m"), "line 1 line 2 foo\\x1b[31m")
 
+    def test_diagnostic_writer_is_not_interrupted_by_the_terminal_group(self):
+        program = r"""
+import asyncio, os, signal
+from oncolab.diagnostics import diagnostic_bytes_async
+
+signal.signal(signal.SIGINT, lambda *_: None)
+spawn = asyncio.create_subprocess_exec
+assert os.getpid() == os.getpgrp()
+async def interrupt_after_spawn(*args, **kwargs):
+    child = await spawn(*args, **kwargs)
+    os.killpg(os.getpgrp(), signal.SIGINT)
+    return child
+
+asyncio.create_subprocess_exec = interrupt_after_spawn
+assert asyncio.run(diagnostic_bytes_async(b'diagnostic\n'))
+"""
+        result = subprocess.run([sys.executable, "-c", program], capture_output=True,
+                                start_new_session=True, timeout=5)
+        self.assertEqual((result.returncode, result.stderr), (0, b"diagnostic\n"))
+
     def test_forwarded_setup_summary_acknowledges_after_the_local_write(self):
         from contextlib import contextmanager
         from io import StringIO

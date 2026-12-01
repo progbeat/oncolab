@@ -929,9 +929,12 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             # SSH error is evidence for reporting a connection failure.
             ssh_log = Path(tmp) / "payload-ssh.log"
             argv = [*ssh, *MUX_STATUS, "-E", str(ssh_log), *MUX_ONLY, tty, target, payload]
-            status, ssh_error, refused = await call_command_ssh(
-                argv, ssh_log, transfer, terminal=tty == "-t",
-            )
+            try:
+                status, ssh_error, refused = await call_command_ssh(argv, ssh_log, transfer, terminal=tty == "-t")
+            except asyncio.CancelledError:
+                if timings and b"master session id:" in log_tail(ssh_log):
+                    await finish_ssh(True)
+                raise
             command_channel_missing = refused or status == 255 and control_master_unavailable(ssh_error)
             if retry_payload and status == 255 and command_channel_missing:
                 if handoff:
@@ -1222,15 +1225,20 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
     wait = AllocationLabel()
     number = 0
     started = monotonic()
-    settled = False
+    timing_output = None
 
     async def finish_connect(ok, connected_at=None):
-        nonlocal settled
-        if args.timings and not settled:
-            settled = True
-            await diagnostic_bytes_async(completed_rows(
+        nonlocal timing_output
+        if not args.timings:
+            return
+        if timing_output is None:
+            rows = completed_rows(
                 [(0, CONNECTING, started, monotonic() if connected_at is None else connected_at)],
-                labels, color, failed=not ok))
+                labels, color, failed=not ok)
+            timing_output = asyncio.create_task(diagnostic_bytes_async(rows))
+        # The setup-summary reader and the launcher's finally both call
+        # this. Cancelling either waiter must not erase the one final row.
+        await asyncio.shield(timing_output)
 
     try:
         while True:

@@ -110,6 +110,7 @@ if mode := os.environ.get("TEST_SERIAL_RETRY"):
     raise SystemExit(0)
 if "-T" in argv:
     if os.environ.get("TEST_PAYLOAD_HANG"):
+        Path(argv[argv.index("-E") + 1]).write_text("debug2: mux_client_request_session: master session id: 2")
         (Path(os.environ["XDG_CONFIG_HOME"]) / "payload-entered").touch()
         time.sleep(30)
     if shlex.split(argv[-1])[-1] == "fail-with-traceback":
@@ -465,6 +466,29 @@ raise SystemExit(namespace["main"]())
                                 pass
                     if proc.poll() is None:
                         proc.kill()
+
+    def test_cancellation_does_not_mark_an_established_ssh_session_failed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            oncolab, env = self.fake_commands(root)
+            released = root / "released"
+            env.update(TEST_PAYLOAD_HANG="1", TEST_RELEASE_MARKER=str(released))
+            with subprocess.Popen([oncolab, "--timings", "--", "true"], env=env,
+                                  stdin=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+                try:
+                    marker = root / "payload-entered"
+                    deadline = time.monotonic() + 5
+                    while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
+                        time.sleep(.02)
+                    self.assertTrue(marker.exists())
+                    proc.send_signal(signal.SIGINT)
+                    _, stderr = proc.communicate(timeout=8)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+            self.assertEqual(proc.returncode, 130, stderr)
+            self.assertIn("✓ Connecting via SSH…".encode(), stderr)
+            self.assertTrue(released.exists())
 
     def test_command_traceback_passes_through(self):
         with tempfile.TemporaryDirectory() as tmp:
