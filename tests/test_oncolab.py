@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from threading import Event
 from unittest.mock import ANY, AsyncMock, Mock, patch
@@ -1599,18 +1599,66 @@ target = "/mnt/work"
         self.assertEqual(status, 7)
         complete.assert_awaited_once_with(True, 2)
 
-    def test_definite_mux_refusal_retries_with_named_setup_copy(self):
-        args = SimpleNamespace(timings=False, attempts=2, retry_backoff=0, forward_agent=False, debug=False)
-        config = {"setup": {"copy": {"description": "Copy", "needs": []}}, "workdir": "/content",
-                  "entrypoint": [], "mounts": {}}
-        task_copies = {"copy": [(Path("/fixture"), "/content/target", 0o600)]}
-        rejection = b"mux_client_request_session: session request failed: Session open refused by peer"
-        with (connected_ssh(), patch.object(cli, "upload_tasks", return_value=[]),
-              patch.object(cli, "call_command_ssh", side_effect=[(255, rejection, True), (0, b"", False)]) as ssh,
-              patch.object(cli, "show_ssh_error")):
-            status = asyncio.run(cli.retry_ssh("test", args, config, None, None, ["true"], (), task_copies,
-                                               False, False, None, Event()))
-        self.assertEqual((status, ssh.await_count), (0, 2))
+    def test_named_setup_copy_only_reports_failures_from_kept_ssh_attempts(self):
+        async def exercise(case):
+            refused = case == "refused"
+            copies = [(Path("/cli-source"), "/content/cli-target")] if case == "cli-copy" else []
+            args = SimpleNamespace(timings=case == "runner", attempts=2, retry_backoff=0, forward_agent=False, debug=False)
+            config = {"setup": {"copy": {"description": "Copy", "needs": []}}, "workdir": "/content",
+                      "entrypoint": [], "mounts": {}}
+            task_copies = {"copy": [(Path("/fixture"), "/content/target", 0o600)]}
+            failed = asyncio.Event()
+            peer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+
+            async def open_summary(*args, **kwargs):
+                await failed.wait()
+                stream = asyncio.StreamReader()
+                stream.feed_data(b"null\n")
+                return stream, peer
+
+            @asynccontextmanager
+            async def broker(*args, **kwargs):
+                if not failed.is_set():
+                    failed.set()
+                    raise OSError("could not start copy broker")
+                yield Mock(wait=AsyncMock(return_value=0), stdout=Mock(readline=AsyncMock(return_value=b"")))
+
+            rejection = b"mux_client_request_session: session request failed: Session open refused by peer"
+            attempts = [(255, rejection, True), (0, b"", False)] if refused else [(1, b"", False)]
+
+            async def payload(_argv, log, *args, **kwargs):
+                if case == "admitted":
+                    log.write_bytes(b"debug3: mux_client_request_session: master session id: 3")
+                await asyncio.wait_for(failed.wait(), 2)
+                if case in {"cli-copy", "admitted"}:
+                    self.assertTrue(report.await_count)
+                if case == "runner":
+                    await asyncio.wait_for(reported.wait(), 2)
+                    peer.write.assert_called_once_with(b"1")
+                return attempts.pop(0)
+
+            reported = asyncio.Event()
+
+            async def write_report(_message):
+                reported.set()
+                return True
+
+            with (connected_ssh(), patch.object(cli, "copy_process", broker),
+                  patch.object(cli.asyncio, "open_unix_connection", side_effect=open_summary),
+                  patch.object(cli, "upload", return_value=(None, True)),
+                  patch.object(cli, "call_command_ssh", side_effect=payload) as ssh,
+                  patch.object(cli, "write_diagnostic_async", side_effect=write_report) as report):
+                status = await cli.retry_ssh("test", args, config, None, None, ["true"], copies, task_copies,
+                                             False, False, None, Event())
+            self.assertEqual((status, ssh.await_count), (0, 2) if refused else (1, 1))
+            if refused:
+                report.assert_not_awaited()
+            else:
+                report.assert_awaited_once_with("[Copy failed] could not start copy broker")
+
+        for case in ("refused", "kept", "cli-copy", "admitted", "runner"):
+            with self.subTest(case=case):
+                asyncio.run(exercise(case))
 
     def test_orderly_ssh_exit_keeps_its_own_terminal_settings(self):
         stdin = SimpleNamespace(isatty=lambda: True, fileno=lambda: 1)

@@ -547,7 +547,7 @@ def upload_stream(endpoint, key, source, *, channels=None):
 
 
 async def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=False, channels=None,
-                       executor=None):
+                       executor=None, defer_failure=None):
     channel = [*ssh, "-T", *MUX_ONLY, target]
     helper = copy_helper(debug)
     types = {key: source is not None for key, (_, source) in groups.items()}
@@ -555,8 +555,13 @@ async def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=Fals
     jobs = []
 
     async def report_failure(error):
-        if channels and not channels.record_failure(error):
-            return None
+        if channels:
+            if not channels.record_failure(error):
+                return None
+            # Without a runner request, a failed broker may belong to an
+            # SSH attempt we are about to discard. Report once it is kept.
+            if not jobs and defer_failure is not None and defer_failure(error):
+                return error
         if await write_diagnostic_async(outcome("Copy failed", error)) and channels:
             channels.reported(error)
         return error
@@ -692,7 +697,7 @@ def log_tail(path):
         return b""
 
 
-async def read_setup_summary(path, labels, color, finish_connect=None):
+async def read_setup_summary(path, labels, color, finish_connect=None, after_ack=None):
     while True:
         try:
             stream, peer = await asyncio.open_unix_connection(path, limit=16 * 1024 * 1024)
@@ -713,6 +718,9 @@ async def read_setup_summary(path, labels, color, finish_connect=None):
                         await diagnostic_bytes_async(completed_rows(rows, labels, color))
                     peer.write(b"1")
                     await peer.drain()
+                    if after_ack is not None:
+                        await after_ack()
+                        after_ack = None
                     if rows is not None:
                         return
             finally:
@@ -951,6 +959,22 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             # copies cannot: the broker waits for a request from the runner.
             retry_payload = not sources
             connected_at = monotonic()
+            ssh_log = Path(tmp) / "payload-ssh.log"
+            runner_acknowledged = False
+            deferred_failure = None
+
+            def defer_failure(error):
+                nonlocal deferred_failure
+                if not retry_payload or runner_acknowledged or b"master session id:" in log_tail(ssh_log):
+                    return False
+                deferred_failure = error
+                return True
+
+            async def acknowledge_runner():
+                nonlocal runner_acknowledged
+                runner_acknowledged = True
+                if deferred_failure and await write_diagnostic_async(outcome("Copy failed", deferred_failure, color=color)):
+                    channels.reported(deferred_failure)
 
             async def finish_ssh(ok):
                 if finish_connect is not None:
@@ -961,7 +985,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             handoff = live_payload and not timings and await show_remote_handoff(color)
             if local_summary:
                 summary_reader = asyncio.create_task(read_setup_summary(
-                    local_summary, labels, color, finish_ssh))
+                    local_summary, labels, color, finish_ssh, acknowledge_runner))
             if handoff or live_payload and timings:
                 config["terminal_handoff" if handoff else "terminal_idle"] = STARTING_RUNNER
             payload = shlex.join(["uv", "run", "--no-project", "python3", "-c", remote,
@@ -972,13 +996,14 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             transfer = asyncio.create_task(upload(
                 ssh, target, result, sources, targets, debug=debug, executor=transfers,
                 channels=channels)) if sources else None
-            task_upload = asyncio.create_task(
-                upload_tasks(ssh, target, jobdir, groups, endpoint, debug=debug,
-                             channels=channels, executor=transfers)) if groups else None
             # Keep native SSH errors separate from the command's stderr.
             # Mux and payload failures can both return 255; only a captured
             # SSH error is evidence for reporting a connection failure.
-            ssh_log = Path(tmp) / "payload-ssh.log"
+            task_upload = asyncio.create_task(
+                upload_tasks(ssh, target, jobdir, groups, endpoint, debug=debug,
+                             channels=channels, executor=transfers,
+                             defer_failure=defer_failure)
+            ) if groups else None
             argv = [*ssh, *MUX_STATUS, "-E", str(ssh_log), *MUX_ONLY, tty, target, payload]
             try:
                 status, ssh_error, refused = await call_command_ssh(argv, ssh_log, transfer, terminal=tty == "-t")
@@ -1047,7 +1072,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             for job in pending_copies:
                 job.cancel()
             await asyncio.gather(*pending_copies, return_exceptions=True)
-            if channels and (errors := channels.pending_diagnostics()):
+            if attempted.is_set() and channels and (errors := channels.pending_diagnostics()):
                 messages = [outcome("Copy failed", error, color=color) for error in errors]
                 if len(messages) == 1:
                     await write_diagnostic_async(messages[0])

@@ -229,10 +229,12 @@ class Transfers(unittest.TestCase):
         channels = cli.CopyChannels()
         with (patch.object(cli, "copy_process", failed_broker),
               patch.object(cli, "write_diagnostic_async") as report):
-            errors = asyncio.run(cli.upload_tasks([], "peer", "/job", {}, channels=channels))
+            errors = asyncio.run(cli.upload_tasks([], "peer", "/job", {}, channels=channels,
+                                                 defer_failure=lambda _error: True))
         self.assertEqual(errors, ["could not start copy broker"])
         self.assertTrue(channels.failed)
-        report.assert_awaited_once()
+        self.assertEqual(channels.pending_diagnostics(), ("could not start copy broker",))
+        report.assert_not_awaited()
 
     def test_late_stream_failure_is_reported_before_the_broker_exits(self):
         async def exercise():
