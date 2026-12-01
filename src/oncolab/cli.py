@@ -1353,37 +1353,51 @@ def execute(args, command, config, ini, known_hosts, copies, task_groups, termin
 async def execute_async(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *, volumes=None):
     vm = VMSession(store, color, debug=args.debug)
     attempted = Event()
-    # Stop the VM before joining local I/O that SSH cancellation cannot wake.
-    with ThreadPoolExecutor(3) as transfers:
-        async with vm:
+    status = 1
+    async with vm:
+        transfers = ThreadPoolExecutor(3)
+        try:
             try:
-                try:
+                vm.check_interrupted()
+                name, status = await allocate(args, terminal, color, store, preparation_labels(config, bool(copies)))
+                if name:
                     vm.check_interrupted()
-                    name, status = await allocate(args, terminal, color, store, preparation_labels(config, bool(copies)))
-                    if name:
-                        vm.check_interrupted()
-                        vm.capture()
-                        status = await retry_ssh(name, args, config, ini, known_hosts, command, copies,
-                                           task_groups, terminal, color, store, attempted, transfers=transfers, on_remote_exit=vm.finish,
-                                           check_interrupted=vm.check_interrupted,
-                                           **({"volumes": volumes} if volumes else {}))
-                        if attempted.is_set() and status < 0:
-                            write_diagnostic(outcome("SSH outcome unconfirmed",
-                                                     "The remote command may have run; it was not retried.", color=color))
-                except (AllocationError, OSError) as exc:
-                    write_diagnostic(outcome("Could not start session", str(exc), color=color))
-                    status = 1
-                except Exception as exc:
-                    write_diagnostic(outcome("oncolab failed", "Unexpected internal error. Use --debug for details.", color=color))
-                    if args.debug:
-                        debug_internal(exc)
-                    status = 1
-            except (KeyboardInterrupt, asyncio.CancelledError):
-                cancel_footer(False, color)
-                status = 130
+                    vm.capture()
+                    status = await retry_ssh(name, args, config, ini, known_hosts, command, copies,
+                                       task_groups, terminal, color, store, attempted, transfers=transfers, on_remote_exit=vm.finish,
+                                       check_interrupted=vm.check_interrupted,
+                                       **({"volumes": volumes} if volumes else {}))
+                    if attempted.is_set() and status < 0:
+                        write_diagnostic(outcome("SSH outcome unconfirmed",
+                                                 "The remote command may have run; it was not retried.", color=color))
+            except (AllocationError, OSError) as exc:
+                write_diagnostic(outcome("Could not start session", str(exc), color=color))
+                status = 1
+            except Exception as exc:
+                write_diagnostic(outcome("oncolab failed", "Unexpected internal error. Use --debug for details.", color=color))
+                if args.debug:
+                    debug_internal(exc)
+                status = 1
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            cancel_footer(False, color)
+            status = 130
+        finally:
+            # Do not let a local file read keep a failed VM running, and
+            # keep the root task responsive to signals while joining.
+            try:
+                await vm.release()
             finally:
-                # Defer new signals before Python enters the outer __aexit__.
-                vm.closing = True
+                if copies or task_groups:
+                    transfers.shutdown(wait=False)
+                    try:
+                        vm.check_interrupted()
+                        await asyncio.to_thread(transfers.shutdown)
+                    except asyncio.CancelledError:
+                        if status != 130:
+                            cancel_footer(False, color)
+                        status = 130
+                else:
+                    transfers.shutdown()
     if vm.termination_signal is not None:
         return 128 + vm.termination_signal
     if vm.unconfirmed:

@@ -986,7 +986,7 @@ target = "/mnt/work"
                       patch("oncolab.vm.stop_vm", return_value=0) as stop,
                       patch("oncolab.vm.check_release_in_background", side_effect=backup_error) as backup):
                     copies = [(Path("/fixture"), "/content/file")] if status == 2 else ()
-                    transfers.return_value.__enter__.return_value.submit.return_value = Future()
+                    transfers.return_value.submit.return_value = Future()
                     result = cli.execute(args, ["true"], config, None, None, copies, {}, False, False, store)
                 self.assertEqual(result, status)
                 stop.assert_not_called()
@@ -1070,6 +1070,66 @@ target = "/mnt/work"
                                      False, False, store)
             self.assertEqual(result, 143)
             stop.assert_awaited_once_with("own-vm", "a" * 64)
+
+    def test_local_signal_during_archive_join_stops_vm_before_join_finishes(self):
+        for phase in ("release", "join"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                store = Path(tmp) / "sessions.json"
+                store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
+                triggered, release, unblock = Event(), Event(), Event()
+                released_before_join = []
+
+                class JoiningPool(cli.ThreadPoolExecutor):
+                    def shutdown(self, wait=True, **kwargs):
+                        if wait and phase == "join":
+                            triggered.set()
+                        return super().shutdown(wait, **kwargs)
+
+                class InterruptibleSession(cli.VMSession):
+                    def __setattr__(self, name, value):
+                        if (phase == "release" and name == "closing" and value is False
+                                and getattr(self, "release_mode", None) == "background" and not triggered.is_set()):
+                            signal.raise_signal(signal.SIGINT)
+                            triggered.set()
+                        super().__setattr__(name, value)
+
+                def confirmed(*args, transfers, on_remote_exit, **kwargs):
+                    transfers.submit(unblock.wait)
+                    on_remote_exit()
+                    return 42
+
+                def interrupt_join():
+                    if triggered.wait(2):
+                        if phase == "join":
+                            os.kill(os.getpid(), signal.SIGINT)
+                        released_before_join.append(release.wait(2))
+                    unblock.set()
+
+                def stop_vm(*args):
+                    release.set()
+                    return 0
+
+                sender = Thread(target=interrupt_join)
+                sender.start()
+                try:
+                    with (patch.object(cli, "ThreadPoolExecutor", JoiningPool),
+                          patch.object(cli, "VMSession", InterruptibleSession),
+                          patch.object(cli, "allocate", return_value=("test", 0)),
+                          patch.object(cli, "retry_ssh", side_effect=confirmed),
+                          patch("oncolab.vm.check_release_in_background", side_effect=OSError("fixture")),
+                          patch("oncolab.vm.stop_vm", side_effect=stop_vm) as stop,
+                          patch("sys.stderr", new_callable=io.StringIO)):
+                        try:
+                            result = cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None,
+                                                 [(Path("/fixture"), "/content/file")], {}, False, False, store)
+                        except KeyboardInterrupt:
+                            result = None  # The default handler ran instead of the VM scope.
+                finally:
+                    unblock.set()
+                    sender.join()
+                self.assertEqual(released_before_join, [True])
+                self.assertEqual(result, 130)
+                stop.assert_awaited_once_with("own-vm", "a" * 64)
 
     def test_signal_at_vm_scope_exit_does_not_skip_release(self):
         import signal

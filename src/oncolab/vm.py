@@ -56,6 +56,8 @@ class VMSession:
         self.remote_finished = False
         self.termination_signal = None
         self.closing = False
+        self.closed = False
+        self.release_mode = None
         self.handlers = {}
 
     async def __aenter__(self):
@@ -68,7 +70,7 @@ class VMSession:
         return self
 
     def interrupt(self, number, _):
-        if self.termination_signal is None:
+        if not self.closed and self.termination_signal is None:
             self.termination_signal = number
             if not self.closing:
                 self.task.get_loop().call_soon_threadsafe(self.cancel)
@@ -96,7 +98,9 @@ class VMSession:
     def finish(self):
         self.remote_finished = True
 
-    async def __aexit__(self, exc_type, *_):
+    async def release(self, *, failed=False):
+        if self.release_mode == "foreground":
+            return
         self.closing = True
         try:
             if self.record is None:
@@ -105,13 +109,15 @@ class VMSession:
                 return
             endpoint, grant = self.record
             grant_valid = grant is None or isinstance(grant, str) and re.fullmatch(r"[0-9a-f]{64}", grant)
-            if self.remote_finished and self.termination_signal is None and exc_type is None:
-                if grant_valid:
+            if self.remote_finished and self.termination_signal is None and not failed:
+                if self.release_mode is None and grant_valid:
                     with suppress(AllocationError, OSError):
                         check_release_in_background(endpoint, grant)
+                self.release_mode = "background"
                 # The launcher can be interrupted while starting the backup.
                 if self.termination_signal is None:
                     return
+            self.release_mode = "foreground"
             self.unconfirmed = True
             detail = "Invalid release credentials"
             if grant_valid:
@@ -130,6 +136,17 @@ class VMSession:
                                          f"Could not verify that VM {endpoint!r} stopped.", color=self.color))
                 if self.debug:
                     write_diagnostic(f"  {detail}")
+        finally:
+            self.closing = False
+
+    async def __aexit__(self, exc_type, *_):
+        try:
+            await self.release(failed=exc_type is not None)
+            # End local signal ownership before making the final decision
+            # so a recorded interrupt and the stop path cannot diverge.
+            self.closed = True
+            if self.termination_signal is not None:
+                await self.release()
         finally:
             for number, handler in self.handlers.items():
                 signal(number, handler)
