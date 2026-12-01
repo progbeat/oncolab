@@ -37,8 +37,11 @@ async def diagnostic_bytes_async(data, stream=None, *, deadline=None):
             return False
         # Do not change the inherited terminal/pipe flags, or leave a blocked
         # writer alive when the deadline expires or the launcher is cancelled.
-        proc = await asyncio.create_subprocess_exec("/bin/cat", stdin=asyncio.subprocess.PIPE,
-                                                    stdout=fd, stderr=asyncio.subprocess.DEVNULL)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", "-S", "-c",
+            "import shutil, sys; shutil.copyfileobj(sys.stdin.buffer, sys.stdout.buffer)",
+            stdin=asyncio.subprocess.PIPE, stdout=fd, stderr=asyncio.subprocess.DEVNULL,
+        )
         try:
             await asyncio.wait_for(proc.communicate(data), timeout)
         finally:

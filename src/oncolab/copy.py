@@ -252,9 +252,9 @@ def input_chunks(source, on_source_error):
         with source.open("rb") as reader:
             while chunk := reader.read(INPUT_CHUNK):
                 yield chunk
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
         if on_source_error is not None:
-            on_source_error()
+            on_source_error(exc)
         raise
 
 

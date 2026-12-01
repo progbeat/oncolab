@@ -1239,16 +1239,22 @@ target = "/mnt/work"
     def test_one_failed_stream_is_not_hidden_by_another_pending_stream(self):
         from contextlib import nullcontext
 
-        async def check():
+        async def check(reply_pending):
             blocked, unblock = Event(), Event()
             reported = asyncio.Event()
+            loop = asyncio.get_running_loop()
             output = asyncio.StreamReader()
             output.feed_data(b"task-0-input\ntask-1-input\n")
             output.feed_eof()
+            messages = []
             broker = Mock(stdout=output, returncode=0, wait=AsyncMock(return_value=0))
 
             def stream(_endpoint, _key, source, **_kwargs):
                 if source.name == "failed":
+                    if reply_pending:
+                        _kwargs["channels"].record_failure("fixture read failed")
+                        loop.call_soon_threadsafe(reported.set)
+                        unblock.wait(5)
                     return "fixture read failed", True
                 blocked.set()
                 unblock.wait(5)
@@ -1256,6 +1262,7 @@ target = "/mnt/work"
 
             async def report(message, **_kwargs):
                 if "fixture read failed" in message:
+                    messages.append(message)
                     reported.set()
 
             async def payload(*args, **kwargs):
@@ -1282,8 +1289,11 @@ target = "/mnt/work"
                 unblock.set()
             self.assertEqual(status, 42)
             finished.assert_not_called()
+            self.assertEqual(len(messages), 1)
 
-        asyncio.run(check())
+        for pending in (False, True):
+            with self.subTest(reply_pending=pending):
+                asyncio.run(check(pending))
 
     def test_local_copy_timeout_does_not_mark_normal_release(self):
         async def pending_upload(*args, **kwargs):

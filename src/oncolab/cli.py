@@ -170,7 +170,7 @@ class CopyChannels:
         self.lock = Lock()
         self.stops = set()
         self.failure = Event()
-        self.command_error = None
+        self.unreported = {}
 
     @contextmanager
     def track(self, stop):
@@ -190,13 +190,21 @@ class CopyChannels:
     def failed(self):
         return self.failure.is_set()
 
-    def record_failure(self, detail=None, *, command_copy=False):
+    def record_failure(self, detail=None):
         # A producer awakened by deliberate shutdown is not a new error.
         with self.lock:
             if not self.cancelled.is_set():
                 self.failure.set()
-                if command_copy and detail and self.command_error is None:
-                    self.command_error = str(detail)
+                if detail:
+                    self.unreported.setdefault(str(detail), None)
+
+    def reported(self, detail):
+        with self.lock:
+            self.unreported.pop(detail, None)
+
+    def pending_diagnostics(self):
+        with self.lock:
+            return tuple(self.unreported)
 
     def cancel(self):
         with self.lock:
@@ -238,14 +246,14 @@ async def copy_process(*argv, **stdio):
             transport.close()
 
 
-def write_archive(writer, sources, channels=None, command_copy=False):
+def write_archive(writer, sources, channels=None):
     source_error = None
 
     def record_source_error(exc):
         nonlocal source_error
         source_error = exc
         if channels is not None:
-            channels.record_failure(exc, command_copy=command_copy)
+            channels.record_failure(exc)
 
     try:
         with writer:
@@ -256,12 +264,12 @@ def write_archive(writer, sources, channels=None, command_copy=False):
         # The pipe may close deliberately, but an independent local
         # archive error does not need the receiver's SSH status.
         if channels is not None and not isinstance(exc, BrokenPipeError):
-            channels.record_failure(exc, command_copy=command_copy)
+            channels.record_failure(exc)
         return exc
 
 
 async def upload(ssh, target, result, sources=(), targets=(), modes=None, *,
-                 debug=False, executor=None, channels=None, command_copy=False):
+                 debug=False, executor=None, channels=None):
     helper = copy_helper(debug)
     channel = [*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no", target]
     args = [json.dumps(targets)]
@@ -281,7 +289,7 @@ async def upload(ssh, target, result, sources=(), targets=(), modes=None, *,
                         # The worker owns the real file and tar I/O, not the SSH
                         # process. Cancelling the channel never waits for a disk read.
                         archive = asyncio.get_running_loop().run_in_executor(
-                            executor, write_archive, writer, sources, channels, command_copy)
+                            executor, write_archive, writer, sources, channels)
                         writer = None
                         local_error = await asyncio.shield(archive)
                         status = await process.wait()
@@ -301,7 +309,7 @@ async def upload(ssh, target, result, sources=(), targets=(), modes=None, *,
         error = str(exc)
     # Record the known failure before trying to notify the remote runner.
     if channels is not None:
-        channels.record_failure(error, command_copy=command_copy)
+        channels.record_failure(error)
     if notified:
         return error, True
     # If the receiver never launched, wake the remote runner as a failure.
@@ -480,6 +488,14 @@ def upload_stream(endpoint, key, source, *, channels=None):
     # Unlike an SSH exec channel, each streamlocal forward is not counted
     # against MaxSessions. Keep data off the control channel and payload stdin.
     local_error = None
+
+    def stream_error(detail):
+        return f"could not stream {source.name} to task stdin: {detail}"
+
+    def record(detail):
+        if channels:
+            channels.record_failure(detail)
+
     try:
         with socket.socket(socket.AF_UNIX) as link:
             link.connect(str(endpoint))
@@ -487,31 +503,30 @@ def upload_stream(endpoint, key, source, *, channels=None):
                 link.sendall(key.encode("ascii") + b"\n")
                 try:
                     with link.makefile("wb") as stream:
-                        send_input(stream, source, on_source_error=channels.record_failure if channels else None)
+                        send_input(stream, source, on_source_error=lambda exc: record(stream_error(exc)))
                 except (OSError, ValueError) as exc:
                     local_error = exc
-                    if channels and not isinstance(exc, BrokenPipeError):
-                        channels.record_failure()
+                    if not isinstance(exc, BrokenPipeError):
+                        record(stream_error(exc))
                 try:
                     link.shutdown(socket.SHUT_WR)
                 except OSError:
                     pass
                 reply = link.recv(1)
     except OSError as exc:
-        if channels:
-            channels.record_failure()
-        return f"could not open task stdin for {source.name}: {exc}", False
+        error = f"could not open task stdin for {source.name}: {exc}"
+        record(error)
+        return error, False
     status = reply[0] if reply else None
     if status == 0 and local_error is None:
         return None, True
     if status == INPUT_CLOSED and (local_error is None or isinstance(local_error, BrokenPipeError)):
         return None, True
-    if channels:
-        # Publish the receiver's failure before delivering the worker result.
-        channels.record_failure()
     notified = status in (0, COPY_FAILED, INPUT_CLOSED)
     detail = str(local_error) if local_error else ("stream interrupted" if notified else "connection lost")
-    return f"could not stream {source.name} to task stdin: {detail}", notified
+    error = stream_error(detail)
+    record(error)
+    return error, notified
 
 
 async def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=False, channels=None,
@@ -524,8 +539,10 @@ async def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=Fals
 
     async def report_failure(error):
         if channels:
-            channels.record_failure()
+            channels.record_failure(error)
         await write_diagnostic_async(outcome("Copy failed", error))
+        if channels:
+            channels.reported(error)
 
     # A service can wait on another input stream. Keep stream workers
     # independent from the archive pool and allow all admitted streams to run.
@@ -1072,7 +1089,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             dispatch()
             transfer = asyncio.create_task(upload(
                 ssh, target, result, sources, targets, debug=debug, executor=transfers,
-                channels=channels, command_copy=True)) if sources else None
+                channels=channels)) if sources else None
             task_upload = asyncio.create_task(
                 upload_tasks(ssh, target, jobdir, groups, endpoint, debug=debug,
                              channels=channels, executor=transfers)) if groups else None
@@ -1119,8 +1136,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             if transfer and (wait_for_copies or transfer.done()):
                 error, _ = await transfer
                 if error:
-                    if channels.command_error is None:
-                        await write_diagnostic_async(outcome("Copy failed", error, color=color))
+                    channels.record_failure(error)
                     local_failure = True
                     status = status or 1
             if task_upload and (wait_for_copies or task_upload.done()):
@@ -1154,8 +1170,12 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             for job in pending_copies:
                 job.cancel()
             await asyncio.gather(*pending_copies, return_exceptions=True)
-            if channels and channels.command_error:
-                await write_diagnostic_async(outcome("Copy failed", channels.command_error, color=color))
+            if channels and (errors := channels.pending_diagnostics()):
+                messages = [outcome("Copy failed", error, color=color) for error in errors]
+                if len(messages) == 1:
+                    await write_diagnostic_async(messages[0])
+                else:
+                    await write_diagnostics_async(messages)
             if normal_release and on_remote_exit is not None and not (channels and channels.failed):
                 on_remote_exit()
 

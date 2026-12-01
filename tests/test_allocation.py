@@ -18,6 +18,24 @@ from oncolab import allocation, allocation_worker as worker, cli, vm
 
 
 class Protocol(unittest.TestCase):
+    def test_diagnostic_writer_does_not_require_a_system_cat(self):
+        from oncolab import diagnostics
+
+        spawn = asyncio.create_subprocess_exec
+
+        async def without_cat(executable, *args, **kwargs):
+            if executable == "/bin/cat":
+                raise FileNotFoundError(executable)
+            return await spawn(executable, *args, **kwargs)
+
+        with (tempfile.TemporaryFile() as output,
+              patch.object(asyncio, "create_subprocess_exec", side_effect=without_cat),
+              patch.dict(os.environ, {"PATH": ""})):
+            self.assertTrue(asyncio.run(diagnostics.diagnostic_bytes_async(
+                b"release unconfirmed\n", output, deadline=time.monotonic() + 2)))
+            output.seek(0)
+            self.assertEqual(output.read(), b"release unconfirmed\n")
+
     def test_vm_release_debug_reports_safe_status_after_warning(self):
         script = ("import sys; print('RuntimeError: sensitive value', file=sys.stderr); "
                   f"sys.exit({worker.STOP_AUTH})")

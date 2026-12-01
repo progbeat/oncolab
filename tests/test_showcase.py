@@ -285,7 +285,7 @@ class Transfers(unittest.TestCase):
             local, remote_sock = socket.socketpair()
             local.settimeout(5)
             remote_sock.settimeout(5)
-            received, before_ack = [], []
+            received, before_ack, details_before_ack = [], [], []
 
             class Endpoint:
                 def __enter__(self):
@@ -306,6 +306,7 @@ class Transfers(unittest.TestCase):
                     while size := int.from_bytes(stream.read(4), "big"):
                         received.append(stream.read(size))
                     before_ack.append(channels.failed)
+                    details_before_ack.extend(channels.pending_diagnostics())
                     remote_sock.sendall(bytes([reply]))
 
             worker = Thread(target=server)
@@ -322,6 +323,7 @@ class Transfers(unittest.TestCase):
             self.assertEqual(error is not None, reply == copy.COPY_FAILED)
             self.assertEqual(channels.failed, reply == copy.COPY_FAILED)
             self.assertEqual(before_ack, [missing or send_error])
+            self.assertEqual(details_before_ack, [error] if missing or send_error else [])
             self.assertEqual(b"".join(received[1:]), b"" if missing or send_error else payload)
 
 
