@@ -943,6 +943,27 @@ target = "/mnt/work"
     def test_unrelated_mux_status_does_not_confirm_local_copy_abort(self):
         self.assertFalse(cli.ssh_exit_confirmed(255, b"debug2: Received exit status from master 7\n"))
 
+    def test_confirmed_payload_reaps_ssh_owner_before_closing_transport(self):
+        async def exercise():
+            owner = Mock(stdout=SimpleNamespace(readline=AsyncMock(return_value=cli.ssh_pipeline.SETUP_LISTENING)),
+                         communicate=AsyncMock(return_value=(b"", b"")), wait=AsyncMock(return_value=0))
+            transport = Mock()
+            transport.close.side_effect = owner.communicate.assert_awaited_once
+            config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
+            with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "1"}),
+                  patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+                  patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+                  patch.object(asyncio.get_running_loop(), "subprocess_exec", return_value=(transport, Mock())),
+                  patch.object(asyncio.subprocess, "Process", return_value=owner),
+                  patch.object(cli, "call_command_ssh", return_value=(42, b"", False)),
+                  patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0))):
+                self.assertEqual(await cli.run_session("vm", config, None, None, ["true"],
+                                                       False, False, False, Event()), 42)
+            transport.close.assert_called_once()
+            owner.kill.assert_not_called()
+
+        asyncio.run(exercise())
+
     def test_remote_exit_does_not_wait_for_local_release(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "sessions.json"

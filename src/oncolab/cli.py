@@ -820,15 +820,16 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             if owner is None:
                 return
             try:
-                # A final payload status needs no second confirmation.
-                if not remote_exit:
-                    await asyncio.wait_for(owner.communicate(), timeout=5)
+                # Give the child watcher first chance to reap after mux
+                # shutdown; closing a live transport can reap it out of band.
+                await asyncio.wait_for(owner.communicate(), timeout=.1 if remote_exit else 5)
             except TimeoutError:
-                pass
+                with suppress(ProcessLookupError):
+                    owner.kill()
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(owner.wait(), timeout=1)
             finally:
                 owner_transport.close()
-            with suppress(TimeoutError):
-                await asyncio.wait_for(owner.wait(), timeout=1)
 
         async def close_owner():
             await finish_ssh_cleanup(reap_owner())
