@@ -904,6 +904,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 channels.cancel()
 
         stage = shlex.join(["python3", "-c", STAGE]) if staged_input else "true"
+        # Fail before dispatch if this VM cannot start our remote runner.
+        missing_uv = shlex.join(["printf", "%s\n", "oncolab-stage: MissingUV"])
+        stage = f"command -v uv >/dev/null 2>&1 || {{ {missing_uv} >&2; exit 127; }}; exec {stage}"
 
         def dispatch():
             check_interrupted()
@@ -944,9 +947,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 proxy_log.unlink(missing_ok=True)
             if unclaimed is not None:
                 unclaimed.clear()
-            # Once independent file transfers can have published, a
-            # rejected command channel is not safe to retry.
-            retry_payload = not (sources or groups)
+            # CLI copies can publish before the runner starts. Named setup
+            # copies cannot: the broker waits for a request from the runner.
+            retry_payload = not sources
             connected_at = monotonic()
 
             async def finish_ssh(ok):
@@ -1151,6 +1154,9 @@ async def show_ssh_error(stderr, debug, *, status=255):
     # Never replay free-form ProxyCommand output. OpenSSH diagnostics and
     # the staging protocol can be reported without exposing URLs or tokens.
     stage = staging_error(text)
+    if stage and stage[1] == "MissingUV":
+        await write_diagnostic_async(outcome("Setup could not start", "uv is not available on the Colab VM."))
+        return
     if stage or 0 < status < 255:
         message = ("Could not stage setup files on the Colab VM." if stage
                    else f"The SSH bootstrap command on the Colab VM exited with status {status}.")

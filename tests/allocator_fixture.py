@@ -27,7 +27,7 @@ if sys.argv[3:4] == ["--stop"]:
         time.sleep(.4)
     if marker := os.environ.get("TEST_RELEASE_MARKER"):
         Path(marker).touch()
-    sys.exit(0)
+    sys.exit(int(os.environ.get("TEST_RELEASE_STATUS", "0")))
 mode = os.environ.get("TEST_ALLOCATION", "success")
 if mode == "crash":
     print("Traceback (most recent call last):", file=sys.stderr)

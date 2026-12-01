@@ -22,8 +22,13 @@ if "-O" in args:
     raise SystemExit(0)
 assert len(os.fsencode(args[-1])) < 128 * 1024, "SSH command exceeds Linux shell-argument limit"
 ram = os.environ["FAKE_RAM"] + "/oncolab-"
-command = shlex.split(args[-1].replace("/dev/shm/oncolab-", ram))
+shell_command = args[-1].replace("/dev/shm/oncolab-", ram)
+command = shlex.split(shell_command)
 if "-M" in args:
+    if command[:3] == ["command", "-v", "uv"]:
+        if os.environ.get("TEST_UV_MISSING"):
+            os.execve("/bin/sh", ["sh", "-c", shell_command], dict(os.environ, PATH="/fixture-without-uv"))
+        command = command[command.index("exec") + 1:]
     assert "127.0.0.1:18080:127.0.0.1:8765" in args
     for i, option in enumerate(args):
         if option == "-L" and args[i+1].startswith("/"):
@@ -34,9 +39,6 @@ if "-M" in args:
     data = sys.stdin.buffer.read().replace(b"/dev/shm/oncolab-", os.fsencode(ram))
     raise SystemExit(subprocess.run([sys.executable, *command[1:]], input=data).returncode)
 if command[:4] == ["uv", "run", "--no-project", "python3"]:
-    if os.environ.get("TEST_UV_MISSING"):
-        print("uv: command not found", file=sys.stderr)
-        raise SystemExit(127)
     os.environ["TEST_COMMAND_VALUE"] = "ssh-only"
     command = command[3:]
 assert command[0] == "python3"
@@ -107,14 +109,16 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
                    "XDG_CONFIG_HOME": str(root), "NO_COLOR": "1"}
             released = root / "released"
             if missing_uv:
-                env.update(TEST_UV_MISSING="1", TEST_BACKGROUND_RELEASE_MARKER=str(released))
+                env.update(TEST_UV_MISSING="1", TEST_RELEASE_MARKER=str(released), TEST_RELEASE_STATUS="21")
             result = subprocess.run([executable, "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",
                                      "sh", "-ec", 'test "$VALUE" = override; test "$SHARED" = profile; test -z "$(find "$FAKE_RAM" -name "*env.json")"; test -z "$(find "$FAKE_RAM" -name "*argv.json")"; test "${#1}" = "${2:-0}"; cat',
                                      *(["fixture", "p" * 60_000, "60000"] if large else [])],
                                     env=env, input="main stdin\n", text=True, capture_output=True, timeout=20)
             if missing_uv:
                 self.assertEqual(result.returncode, 127)
-                self.assertIn("uv: command not found", result.stderr)
+                self.assertIn("[Setup could not start] uv is not available", result.stderr)
+                self.assertIn("[VM release unconfirmed]", result.stderr)
+                self.assertIn("VM 'fixture-vm'", result.stderr)
                 deadline = time.monotonic() + 5
                 while not released.exists() and time.monotonic() < deadline:
                     time.sleep(.02)

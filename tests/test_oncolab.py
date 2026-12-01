@@ -1599,6 +1599,19 @@ target = "/mnt/work"
         self.assertEqual(status, 7)
         complete.assert_awaited_once_with(True, 2)
 
+    def test_definite_mux_refusal_retries_with_named_setup_copy(self):
+        args = SimpleNamespace(timings=False, attempts=2, retry_backoff=0, forward_agent=False, debug=False)
+        config = {"setup": {"copy": {"description": "Copy", "needs": []}}, "workdir": "/content",
+                  "entrypoint": [], "mounts": {}}
+        task_copies = {"copy": [(Path("/fixture"), "/content/target", 0o600)]}
+        rejection = b"mux_client_request_session: session request failed: Session open refused by peer"
+        with (connected_ssh(), patch.object(cli, "upload_tasks", return_value=[]),
+              patch.object(cli, "call_command_ssh", side_effect=[(255, rejection, True), (0, b"", False)]) as ssh,
+              patch.object(cli, "show_ssh_error")):
+            status = asyncio.run(cli.retry_ssh("test", args, config, None, None, ["true"], (), task_copies,
+                                               False, False, None, Event()))
+        self.assertEqual((status, ssh.await_count), (0, 2))
+
     def test_orderly_ssh_exit_keeps_its_own_terminal_settings(self):
         stdin = SimpleNamespace(isatty=lambda: True, fileno=lambda: 1)
         with (patch("sys.stdin", stdin), patch.object(cli.termios, "tcgetattr", return_value=[0] * 7),
