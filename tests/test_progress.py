@@ -223,6 +223,40 @@ assert asyncio.run(diagnostic_bytes_async(b'diagnostic\n'))
                 asyncio.run(transcript())
             self.assertFalse(os.path.exists(path))
 
+    def test_cancelling_summary_reader_survives_peer_reset(self):
+        async def check():
+            started = asyncio.Event()
+            stream = asyncio.StreamReader()
+            stream.feed_data(b"null\n")
+
+            class Peer:
+                def write(self, _data):
+                    pass
+
+                def close(self):
+                    pass
+
+                async def drain(self):
+                    raise ConnectionResetError
+
+                async def wait_closed(self):
+                    raise ConnectionResetError
+
+            async def finish(_ok):
+                started.set()
+                await asyncio.Future()
+
+            with patch("asyncio.open_unix_connection",
+                       side_effect=[(stream, Peer()), FileNotFoundError]) as connect:
+                reader = asyncio.create_task(read_setup_summary("fixture", (), False, finish))
+                await started.wait()
+                reader.cancel()
+                result, = await asyncio.gather(reader, return_exceptions=True)
+            self.assertIsInstance(result, asyncio.CancelledError)
+            connect.assert_awaited_once()
+
+        asyncio.run(check())
+
     def test_setup_checks_follow_readiness_and_drop_eliminated_branches(self):
         timeline = SetupTimeline()
         event = timeline.event

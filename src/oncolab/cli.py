@@ -657,20 +657,19 @@ async def read_setup_summary(path, labels, color, finish_connect=None):
                         or row[2] > row[3] for row in rows
                     )):
                         return
-                    try:
-                        if finish_connect is not None:
-                            await finish_connect(True)
-                            finish_connect = None
-                        if rows is not None:
-                            await diagnostic_bytes_async(completed_rows(rows, labels, color))
-                    finally:
-                        peer.write(b"1")
-                        await peer.drain()
+                    if finish_connect is not None:
+                        await finish_connect(True)
+                        finish_connect = None
+                    if rows is not None:
+                        await diagnostic_bytes_async(completed_rows(rows, labels, color))
+                    peer.write(b"1")
+                    await peer.drain()
                     if rows is not None:
                         return
             finally:
-                peer.close()
-                await peer.wait_closed()
+                with suppress(OSError):
+                    peer.close()
+                    await peer.wait_closed()
         except asyncio.LimitOverrunError:
             return
         except (OSError, asyncio.IncompleteReadError, OverflowError, ValueError):
