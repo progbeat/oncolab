@@ -78,6 +78,14 @@ class Protocol(unittest.TestCase):
             child = spawn_with_fds([sys.executable, "-c", code, str(fd)], setsid=True)
             self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 0)
 
+    def test_native_spawn_has_a_session_fallback_without_posix_spawn_setsid(self):
+        from oncolab.processes import spawn_with_fds
+
+        command = [sys.executable, "-c", "import os,sys; sys.exit(os.getsid(0) != os.getpid())"]
+        with patch.object(os, "posix_spawnp", side_effect=NotImplementedError("setsid unavailable")):
+            pid = spawn_with_fds(command, setsid=True)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+
     def test_default_retry_starts_at_one_second_and_respects_server_delay(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["oncolab", "true"]):
             _, args, _ = cli.parse_args()

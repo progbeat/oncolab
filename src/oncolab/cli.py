@@ -169,6 +169,7 @@ class CopyChannels:
         self.cancelled = Event()
         self.lock = Lock()
         self.stops = set()
+        self.failure = Event()
 
     @contextmanager
     def track(self, stop):
@@ -183,6 +184,16 @@ class CopyChannels:
         finally:
             with self.lock:
                 self.stops.discard(stop)
+
+    @property
+    def failed(self):
+        return self.failure.is_set()
+
+    def record_failure(self):
+        # A producer awakened by deliberate shutdown is not a new error.
+        with self.lock:
+            if not self.cancelled.is_set():
+                self.failure.set()
 
     def cancel(self):
         with self.lock:
@@ -224,50 +235,70 @@ async def copy_process(*argv, **stdio):
             transport.close()
 
 
-def write_archive(writer, sources):
+def write_archive(writer, sources, channels=None):
+    source_error = None
+
+    def record_source_error(exc):
+        nonlocal source_error
+        source_error = exc
+        if channels is not None:
+            channels.record_failure()
+
     try:
         with writer:
-            send_archive(writer, sources)
+            send_archive(writer, sources, record_source_error)
     except (OSError, ValueError) as exc:
+        if source_error is not None:
+            return source_error
+        # The pipe may close deliberately, but an independent local
+        # archive error does not need the receiver's SSH status.
+        if channels is not None and not isinstance(exc, BrokenPipeError):
+            channels.record_failure()
         return exc
 
 
-async def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=False, executor=None):
+async def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=False, executor=None, channels=None):
     helper = copy_helper(debug)
     channel = [*ssh, "-T", "-o", "ProxyCommand=false", "-o", "ControlMaster=no", target]
     args = [json.dumps(targets)]
     if modes is not None:
         args.append(json.dumps(modes))
     command = shlex.join(["python3", "-c", helper, result, *args])
+    notified = False
     try:
-        read_fd, write_fd = os.pipe()
-        with os.fdopen(read_fd, "rb") as reader, TemporaryFile() as diagnostic:
-            writer = os.fdopen(write_fd, "wb")
-            try:
-                async with copy_process(*channel, command, stdin=reader, stdout=DEVNULL,
-                                        stderr=diagnostic) as process:
-                    reader.close()
-                    # The worker owns the real file and tar I/O, not the SSH
-                    # process. Cancelling the channel never waits for a disk read.
-                    archive = asyncio.get_running_loop().run_in_executor(executor, write_archive, writer, sources)
-                    writer = None
-                    local_error = await asyncio.shield(archive)
-                    status = await process.wait()
-                    diagnostic.seek(0)
-                    detail = copy_detail(diagnostic)
-            finally:
-                if writer is not None:
-                    writer.close()
+        with TemporaryFile() as diagnostic:
+            read_fd, write_fd = os.pipe()
+            with os.fdopen(read_fd, "rb") as reader:
+                writer = os.fdopen(write_fd, "wb")
+                try:
+                    async with copy_process(*channel, command, stdin=reader, stdout=DEVNULL,
+                                            stderr=diagnostic) as process:
+                        reader.close()
+                        # The worker owns the real file and tar I/O, not the SSH
+                        # process. Cancelling the channel never waits for a disk read.
+                        archive = asyncio.get_running_loop().run_in_executor(executor, write_archive, writer, sources, channels)
+                        writer = None
+                        local_error = await asyncio.shield(archive)
+                        status = await process.wait()
+                        diagnostic.seek(0)
+                        detail = copy_detail(diagnostic)
+                finally:
+                    if writer is not None:
+                        writer.close()
         if not status and not local_error:
             return None, True
         # A closed pipe is usually a symptom of the receiver's error.
         if isinstance(local_error, BrokenPipeError) and detail:
             local_error = None
         error = (str(local_error) if local_error is not None else detail) or f"copy channel exited with status {status}"
-        if status in (0, COPY_FAILED):
-            return error, True
+        notified = status in (0, COPY_FAILED)
     except OSError as exc:
         error = str(exc)
+    # Record the known failure before trying to notify the remote runner.
+    if channels is not None:
+        channels.record_failure()
+    if notified:
+        return error, True
     # If the receiver never launched, wake the remote runner as a failure.
     mark = shlex.join(["python3", "-c", helper, result, "--failed"])
     try:
@@ -451,21 +482,28 @@ def upload_stream(endpoint, key, source, *, channels=None):
                 link.sendall(key.encode("ascii") + b"\n")
                 try:
                     with link.makefile("wb") as stream:
-                        send_input(stream, source)
+                        send_input(stream, source, on_source_error=channels.record_failure if channels else None)
                 except (OSError, ValueError) as exc:
                     local_error = exc
+                    if channels and not isinstance(exc, BrokenPipeError):
+                        channels.record_failure()
                 try:
                     link.shutdown(socket.SHUT_WR)
                 except OSError:
                     pass
                 reply = link.recv(1)
     except OSError as exc:
+        if channels:
+            channels.record_failure()
         return f"could not open task stdin for {source.name}: {exc}", False
     status = reply[0] if reply else None
     if status == 0 and local_error is None:
         return None, True
     if status == INPUT_CLOSED and (local_error is None or isinstance(local_error, BrokenPipeError)):
         return None, True
+    if channels:
+        # Publish the receiver's failure before delivering the worker result.
+        channels.record_failure()
     notified = status in (0, COPY_FAILED, INPUT_CLOSED)
     detail = str(local_error) if local_error else ("stream interrupted" if notified else "connection lost")
     return f"could not stream {source.name} to task stdin: {detail}", notified
@@ -477,7 +515,13 @@ async def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=Fals
     helper = copy_helper(debug)
     types = {key: source is not None for key, (_, source) in groups.items()}
     command = shlex.join(["python3", "-c", helper, "--broker", jobdir, json.dumps(types)])
-    jobs, errors = [], []
+    jobs = []
+
+    async def report_failure(error):
+        if channels:
+            channels.record_failure()
+        await write_diagnostic_async(outcome("Copy failed", error))
+
     # A service can wait on another input stream. Keep stream workers
     # independent from the archive pool and allow all admitted streams to run.
     streams = ThreadPoolExecutor(max_workers=max(1, sum(types.values())))
@@ -491,14 +535,18 @@ async def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=Fals
                         if input_source is None:
                             sources, targets, modes = zip(*entries)
                             error, notified = await upload(ssh, target, f"{jobdir}/{key}/copy-result", sources,
-                                                           targets, modes, debug=debug, executor=executor)
+                                                           targets, modes, debug=debug, executor=executor, channels=channels)
                         else:
                             error, notified = await asyncio.wrap_future(streams.submit(
                                 upload_stream, endpoint, key, input_source, channels=channels))
                         if error:
                             # Ready services can receive stdin after the command starts.
-                            await write_diagnostic_async(outcome("Copy failed", error))
+                            await report_failure(error)
                         return error
+                    except Exception:
+                        if channels:
+                            channels.record_failure()
+                        raise
                     finally:
                         if not notified and broker.returncode is None:
                             # Dropping just the broker wakes remote copy waiters.
@@ -512,9 +560,13 @@ async def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=Fals
                 if await broker.wait():
                     diagnostic.seek(0)
                     error = copy_detail(diagnostic) or "task copy channel disconnected"
-                    await write_diagnostic_async(outcome("Copy failed", error))
+                    await report_failure(error)
                     return [error]
                 return [error for error in await asyncio.gather(*jobs) if error]
+    except OSError as exc:
+        error = str(exc)
+        await report_failure(error)
+        return [error]
     finally:
         for job in jobs:
             job.cancel()
@@ -832,6 +884,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
 
         channels = CopyChannels() if sources or groups else None
         transfer = task_upload = None
+        normal_release = False
 
         async def close_master():
             try:
@@ -1014,8 +1067,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             dispatch()
             async def copy_command_files():
                 error, notified = await upload(ssh, target, result, sources, targets,
-                                               debug=debug, executor=transfers)
+                                               debug=debug, executor=transfers, channels=channels)
                 if error:
+                    channels.record_failure()
                     await write_diagnostic_async(outcome("Copy failed", error, color=color))
                 return error, notified
 
@@ -1057,18 +1111,18 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 # The runner can fail before the display channel connects.
                 # Never replay raw first-channel ProxyCommand diagnostics.
                 await show_owner_errors(owner_errors, debug)
-            if on_remote_exit is not None and remote_exit:
-                on_remote_exit()
-            if status == 0:
+            wait_for_copies = status == 0
+            if wait_for_copies:
                 pending.clear()
-            if status and any(future is not None and not future.done() for future in (transfer, task_upload)):
+            elif any(future is not None and not future.done() for future in (transfer, task_upload)):
                 stop_transfers()
-                return status
-            if transfer:
+            local_failure = False
+            if transfer and (wait_for_copies or transfer.done()):
                 error, _ = await transfer
                 if error:
+                    local_failure = True
                     status = status or 1
-            if task_upload:
+            if task_upload and (wait_for_copies or task_upload.done()):
                 try:
                     transfer_errors = await asyncio.wait_for(task_upload, timeout=3)
                 except TimeoutError:
@@ -1077,9 +1131,14 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     await write_diagnostic_async(outcome("Copy failed", "A local transfer did not finish.", color=color))
                     return status or 125
                 if transfer_errors:
+                    local_failure = True
                     status = status or 1
             if volumes and attempted.is_set() and volumes.has_unflushed_writes:
+                local_failure = True
                 status = status or 125
+            # A native exit status does not make a failed local transfer
+            # an orderly launch. Recover this VM before joining host I/O.
+            normal_release = remote_exit and not local_failure
             return status
         finally:
             if summary_reader is not None:
@@ -1094,6 +1153,8 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             for job in pending_copies:
                 job.cancel()
             await asyncio.gather(*pending_copies, return_exceptions=True)
+            if normal_release and on_remote_exit is not None and not (channels and channels.failed):
+                on_remote_exit()
 
 
 def ssh_transport_error(log):
@@ -1394,6 +1455,7 @@ async def execute_async(args, command, config, ini, known_hosts, copies, task_gr
     vm = VMSession(store, color, debug=args.debug)
     attempted = Event()
     status = 1
+    launcher_failed = False
     async with vm:
         local = AsyncExitStack()
         if directory is not None:
@@ -1423,21 +1485,24 @@ async def execute_async(args, command, config, ini, known_hosts, copies, task_gr
                         await write_diagnostic_async(outcome("SSH outcome unconfirmed",
                                                  "The remote command may have run; it was not retried.", color=color))
             except (AllocationError, OSError) as exc:
+                launcher_failed = True
                 await write_diagnostic_async(outcome("Could not start session", str(exc), color=color))
                 status = 1
             except Exception as exc:
+                launcher_failed = True
                 await write_diagnostic_async(outcome("oncolab failed", "Unexpected internal error. Use --debug for details.", color=color))
                 if args.debug:
                     await write_diagnostics_async(debug_details(exc))
                 status = 1
         except (KeyboardInterrupt, asyncio.CancelledError):
+            launcher_failed = True
             await write_diagnostic_async(cancel_footer(False, color))
             status = 130
         finally:
             # Do not let a local file read keep a failed VM running, and
             # keep the root task responsive to signals while joining.
             try:
-                await vm.release()
+                await vm.release(failed=launcher_failed)
             finally:
                 try:
                     await finish_local_cleanup(vm, local.aclose)

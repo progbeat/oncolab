@@ -15,11 +15,11 @@ import shutil
 import stat
 import sys
 import time
-from asyncio.subprocess import DEVNULL, PIPE, STDOUT
+from asyncio.subprocess import DEVNULL, PIPE
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
-from signal import SIGHUP, SIGINT, SIGKILL, SIGTERM, signal
+from signal import SIGHUP, SIGINT, SIGTERM, signal
 from tempfile import TemporaryFile
 
 if __package__:
@@ -74,12 +74,27 @@ def spool_diagnostics(diagnostics):
 TEARDOWN_LOG_LIMIT = 4 * 1024 * 1024
 
 
+class TeardownUnconfirmed(RuntimeError):
+    """The VM cannot confirm that a hook stopped using its dependencies."""
+
+
+async def run_teardown_group(argv, environment, output):
+    group = ManagedGroup(argv, environment, DEVNULL, output=output)
+    try:
+        await group.wait_started(argv)
+        return await group.wait() == 0
+    finally:
+        try:
+            stopped = await group.stop()
+        except OSError as exc:
+            raise TeardownUnconfirmed(str(exc)) from exc
+        if not stopped:
+            raise TeardownUnconfirmed(f"Could not stop process group {group.pid}.")
+
+
 async def run_teardown(hook, environment, *, spool):
     if spool is None:
-        child = await asyncio.create_subprocess_exec(
-            *hook, env=environment, stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, start_new_session=True,
-        )
-        return await child.wait() == 0
+        return await run_teardown_group(hook, environment, DEVNULL)
 
     # Drain a bounded transcript independently of the child's exit. A
     # detached descendant can inherit the writer but cannot delay cleanup.
@@ -112,25 +127,15 @@ async def run_teardown(hook, environment, *, spool):
             remaining -= written
             block = block[written:]
 
+    loop.add_reader(reader, drain)
     try:
-        try:
-            child = await asyncio.create_subprocess_exec(
-                *hook, env=environment, stdin=DEVNULL, stdout=writer,
-                stderr=STDOUT, start_new_session=True,
-            )
-        finally:
-            os.close(writer)
-        loop.add_reader(reader, drain)
-        try:
-            result = await child.wait()
-        except asyncio.CancelledError:
-            await stop_process(child)
-            raise
+        result = await run_teardown_group(hook, environment, writer)
         # Drain bytes already queued without following anyone who inherited the writer.
         for _ in range(16):
             drain()
-        return result == 0
+        return result
     finally:
+        os.close(writer)
         loop.remove_reader(reader)
         os.close(reader)
 
@@ -354,31 +359,6 @@ def enter_workdir(plan):
     os.chdir(workdir)
 
 
-async def stop_process(proc):
-    try:
-        os.killpg(proc.pid, SIGTERM)
-    except ProcessLookupError:
-        pass
-    try:
-        await asyncio.wait_for(proc.wait(), 5)
-    except TimeoutError:
-        try:
-            os.killpg(proc.pid, SIGKILL)
-        except ProcessLookupError:
-            pass
-        try:
-            await asyncio.wait_for(proc.wait(), 5)
-        except TimeoutError:
-            await report_async("Process still running", f"Could not stop process {proc.pid}.")
-            return False
-    # A shell may exit before its process group. Do not leave descendants alive.
-    try:
-        os.killpg(proc.pid, SIGKILL)
-    except ProcessLookupError:
-        pass
-    return True
-
-
 async def stop_managed_group(group):
     if await group.stop():
         return True
@@ -591,6 +571,7 @@ class Lifecycle:
                 raise RuntimeError(f"{self.nodes[name][0]['description']} exited before the main command")
 
     async def cleanup(self, drive, *, run_hook=None):
+        run_hook = run_hook or partial(run_teardown, spool=None)
         held = {}  # Whether a dependent may still be writing.
         failed = False
 
@@ -635,17 +616,7 @@ class Lifecycle:
             try:
                 ok = True
                 if hook := step.get("teardown"):
-                    # Hooks are noninteractive. An independent process group
-                    # protects them from the foreground terminal, without
-                    # changing how they handle explicitly sent signals.
-                    if run_hook:
-                        ok = await run_hook(hook, self.environment)
-                    else:
-                        child = await asyncio.create_subprocess_exec(
-                            *hook, env=self.environment, stdin=DEVNULL, stdout=sys.stderr,
-                            start_new_session=True,
-                        )
-                        ok = await child.wait() == 0
+                    ok = await run_hook(hook, self.environment)
                 if ok and (service := self.services.get(name)) is not None:
                     ok = await stop_managed_group(service)
                 if ok and (target := step.get("mount_target")) is not None:
@@ -653,6 +624,11 @@ class Lifecycle:
                 if ok:
                     continue
                 await report_async("Cleanup incomplete", f"Teardown of {step['description']} failed.")
+            except TeardownUnconfirmed as exc:
+                await report_async("Cleanup incomplete", f"Teardown of {step['description']} failed: {exc}")
+                failed = True
+                hold(name, may_write=True)
+                continue
             except OSError as exc:
                 await report_async("Cleanup incomplete", f"Teardown of {step['description']} failed: {exc.strerror}.")
             failed = True

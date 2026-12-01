@@ -270,6 +270,22 @@ class VolumeLifecycleTests(unittest.TestCase):
 
         asyncio.run(check())
 
+    def test_export_supervisor_isolated_from_project_python_modules(self):
+        async def check(path):
+            target = Path(path)
+            (target / "asyncio.py").touch()
+            export = Export({}, target, None)
+            with patch.dict(os.environ, {"PYTHONPATH": path}):
+                await export.start("/usr/bin/true", [])
+            try:
+                self.assertEqual(await asyncio.wait_for(export.process.wait(), 5), 0,
+                                 (target / "server.log").read_text())
+            finally:
+                await export.close()
+
+        with tempfile.TemporaryDirectory() as name:
+            asyncio.run(check(name))
+
     def test_interrupted_export_spawn_closes_supervisor_owner_pipe(self):
         async def check(directory):
             export = Export({}, Path(directory), None)

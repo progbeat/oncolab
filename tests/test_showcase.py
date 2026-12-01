@@ -13,7 +13,7 @@ from signal import SIGINT, SIGKILL
 from threading import Event, Thread
 from unittest.mock import AsyncMock, Mock, patch
 
-from oncolab import cli, copy, remote
+from oncolab import cli, copy, processes, remote
 from oncolab.config import ConfigError, plan
 
 
@@ -218,6 +218,22 @@ class Transfers(unittest.TestCase):
 
         asyncio.run(exercise())
 
+    def test_broker_spawn_failure_is_reported_as_a_copy_result(self):
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def failed_broker(*_args, **_kwargs):
+            raise OSError("could not start copy broker")
+            yield
+
+        channels = cli.CopyChannels()
+        with (patch.object(cli, "copy_process", failed_broker),
+              patch.object(cli, "write_diagnostic_async") as report):
+            errors = asyncio.run(cli.upload_tasks([], "peer", "/job", {}, channels=channels))
+        self.assertEqual(errors, ["could not start copy broker"])
+        self.assertTrue(channels.failed)
+        report.assert_awaited_once()
+
     def test_late_stream_failure_is_reported_before_the_broker_exits(self):
         async def exercise():
             reported = asyncio.Event()
@@ -253,14 +269,23 @@ class Transfers(unittest.TestCase):
         asyncio.run(exercise())
 
     def test_streamlocal_upload_framing_with_socketpair(self):
+        for missing, send_error, reply in ((False, False, 0), (True, False, copy.COPY_FAILED),
+                                           (False, True, copy.COPY_FAILED), (False, False, copy.COPY_FAILED),
+                                           (False, False, copy.INPUT_CLOSED)):
+            with self.subTest(missing=missing, send_error=send_error, reply=reply):
+                self.check_streamlocal_upload(missing, send_error, reply)
+
+    def check_streamlocal_upload(self, missing, send_error, reply):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "stdin"
             payload = b"input\0\n" * 10000
-            source.write_bytes(payload)
+            if not missing:
+                source.write_bytes(payload)
+            channels = cli.CopyChannels()
             local, remote_sock = socket.socketpair()
             local.settimeout(5)
             remote_sock.settimeout(5)
-            received = []
+            received, before_ack = [], []
 
             class Endpoint:
                 def __enter__(self):
@@ -280,18 +305,24 @@ class Transfers(unittest.TestCase):
                     received.append(stream.readline())
                     while size := int.from_bytes(stream.read(4), "big"):
                         received.append(stream.read(size))
-                    remote_sock.sendall(b"\0")
+                    before_ack.append(channels.failed)
+                    remote_sock.sendall(bytes([reply]))
 
             worker = Thread(target=server)
             worker.start()
             try:
-                with patch.object(cli.socket, "socket", return_value=Endpoint()):
-                    self.assertEqual(cli.upload_stream("/forwarded", "task-4-input", source), (None, True))
+                broken = patch.object(cli, "send_input", side_effect=OSError(errno.ENOBUFS, "fixture"))
+                with patch.object(cli.socket, "socket", return_value=Endpoint()), broken if send_error else nullcontext():
+                    error, notified = cli.upload_stream("/forwarded", "task-4-input", source, channels=channels)
             finally:
                 worker.join(5)
             self.assertFalse(worker.is_alive())
             self.assertEqual(received[0], b"task-4-input\n")
-            self.assertEqual(b"".join(received[1:]), payload)
+            self.assertTrue(notified)
+            self.assertEqual(error is not None, reply == copy.COPY_FAILED)
+            self.assertEqual(channels.failed, reply == copy.COPY_FAILED)
+            self.assertEqual(before_ack, [missing or send_error])
+            self.assertEqual(b"".join(received[1:]), b"" if missing or send_error else payload)
 
 
 async def run(_, command):
@@ -796,6 +827,88 @@ time.sleep(30)
                     sender.kill()
                     await sender.communicate()
                 self.assertTrue(await lifecycle.cleanup(None))
+
+    async def test_failed_hook_stops_its_group_before_dependent_volume_flush(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ready, flush, dirty = (root / name for name in ("ready", "flush", "dirty"))
+            failed = [sys.executable, "-c", """
+import os, signal, sys, time
+from pathlib import Path
+ready, flush, dirty = map(Path, sys.argv[1:])
+if not os.fork():
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    ready.touch()
+    end = time.monotonic() + 2
+    while time.monotonic() < end and not flush.exists():
+        time.sleep(.01)
+    if flush.exists():
+        dirty.touch()
+    raise SystemExit(0)
+while not ready.exists():
+    time.sleep(.01)
+raise SystemExit(7)
+""", *map(str, (ready, flush, dirty))]
+            lifecycle = remote.Lifecycle()
+            lifecycle.environment = os.environ.copy()
+            lifecycle.nodes = {
+                "volume": ({"description": "Volume", "teardown": ["touch", str(flush)],
+                            "local_volume_writeback": True}, ()),
+                "hook": ({"description": "Hook", "teardown": failed}, ("volume",)),
+            }
+            lifecycle.began.update(lifecycle.nodes)
+            with tempfile.TemporaryFile() as spool:
+                async def run_hook(argv, environment):
+                    return await remote.run_teardown(argv, environment, spool=spool)
+                self.assertFalse(await lifecycle.cleanup(None, run_hook=run_hook))
+            self.assertTrue(flush.exists(), "volume teardown was unnecessarily skipped")
+            await asyncio.sleep(.2)
+            self.assertFalse(dirty.exists(), "a failed hook kept writing during volume teardown")
+
+    async def test_group_stop_needs_member_exit_not_only_anchor_exit(self):
+        broken_supervisor = 'import os, sys; os.write(int(sys.argv[1]), b"started\\n")'
+        with patch.object(processes, "_GROUP_CHILD", broken_supervisor):
+            group = remote.ManagedGroup(["unused"], os.environ, remote.DEVNULL)
+        try:
+            async with asyncio.timeout(2):
+                while group.returncode is None:
+                    await asyncio.sleep(.01)
+            self.assertFalse(await group.stop())
+        finally:
+            await group.stop()
+
+    async def test_group_stop_confirms_hard_killed_member(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ready = Path(tmp) / "ready"
+            argv = [sys.executable, "-c", """
+import signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path(sys.argv[1]).touch()
+time.sleep(20)
+""", str(ready)]
+            group = remote.ManagedGroup(argv, os.environ, remote.DEVNULL)
+            try:
+                await group.wait_started(argv)
+                async with asyncio.timeout(2):
+                    while not ready.exists():
+                        await asyncio.sleep(.01)
+                self.assertTrue(await group.stop(grace=.25))
+                self.assertEqual(group.returncode, -SIGKILL)
+            finally:
+                await group.stop(grace=.25)
+
+    async def test_unconfirmed_hook_stop_skips_dependent_volume_flush(self):
+        lifecycle = remote.Lifecycle()
+        lifecycle.nodes = {
+            "volume": ({"description": "Volume", "teardown": ["flush-volume"],
+                        "local_volume_writeback": True}, ()),
+            "hook": ({"description": "Hook", "teardown": ["uncertain-hook"]}, ("volume",)),
+        }
+        lifecycle.began.update(lifecycle.nodes)
+        hook = AsyncMock(side_effect=remote.TeardownUnconfirmed("test"))
+        self.assertFalse(await lifecycle.cleanup(None, run_hook=hook))
+        hook.assert_awaited_once_with(["uncertain-hook"], lifecycle.environment)
 
     def test_failed_dependent_hook_flushes_only_if_no_managed_writer_can_remain(self):
         for writer in (None, "application", "prerequisite", "rclone_mount"):

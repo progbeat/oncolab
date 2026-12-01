@@ -156,7 +156,7 @@ class Export:
         with (self.temporary / "server.log").open("wb") as output:
             try:
                 await finish_spawn(asyncio.create_subprocess_exec(
-                    sys.executable, "-c", SUPERVISE, rclone, "rcd", "--config", os.devnull,
+                    sys.executable, "-I", "-S", "-c", SUPERVISE, rclone, "rcd", "--config", os.devnull,
                     "--rc-no-auth", "--rc-addr", "unix://" + str(self.rc_path), *options, *filter_args,
                     stdin=asyncio.subprocess.PIPE, stdout=output, stderr=asyncio.subprocess.STDOUT,
                     # Keep the host cache alive while the foreground command handles Ctrl+C.

@@ -83,10 +83,17 @@ class CopyTar(tarfile.TarFile):
         return regular(member)
 
 
-def send_archive(stream, sources):
+def send_archive(stream, sources, on_source_error=None):
     with CopyTar.open(fileobj=stream, mode="w|") as archive:
-        for i, source in enumerate(sources):
-            archive.add(source, arcname=str(i))
+        try:
+            for i, source in enumerate(sources):
+                archive.add(source, arcname=str(i))
+        except (OSError, ValueError) as exc:
+            # Report before the tar context flushes and can replace the
+            # original error with a broken pipe from the receiver.
+            if on_source_error is not None and not isinstance(exc, BrokenPipeError):
+                on_source_error(exc)
+            raise
         # Distinguish a complete archive from a stream truncated between members.
         archive.addfile(tarfile.TarInfo("complete"))
 
@@ -240,14 +247,24 @@ def copy_receiver(result, targets, modes=None):
 INPUT_CHUNK = 64 * 1024
 
 
-def send_input(stream, source):
+def input_chunks(source, on_source_error):
+    try:
+        with source.open("rb") as reader:
+            while chunk := reader.read(INPUT_CHUNK):
+                yield chunk
+    except (OSError, ValueError):
+        if on_source_error is not None:
+            on_source_error()
+        raise
+
+
+def send_input(stream, source, *, on_source_error=None):
     # A zero-length frame means successful EOF. A short read, closed channel,
     # or local source error cannot be mistaken for a complete input stream.
-    with source.open("rb") as reader:
-        while chunk := reader.read(INPUT_CHUNK):
-            stream.write(len(chunk).to_bytes(4, "big"))
-            stream.write(chunk)
-            stream.flush()
+    for chunk in input_chunks(source, on_source_error):
+        stream.write(len(chunk).to_bytes(4, "big"))
+        stream.write(chunk)
+        stream.flush()
     stream.write(b"\0" * 4)
 
 

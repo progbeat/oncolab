@@ -1080,7 +1080,12 @@ target = "/mnt/work"
                 self.assertEqual(result, 128 + number)
                 stop.assert_awaited_once_with("own-vm", "a" * 64)
 
-    def test_local_signal_during_background_release_uses_foreground_stop(self):
+    def test_signal_during_optional_backup_launch_does_not_start_two_stops(self):
+        for backup_failed in (False, True):
+            with self.subTest(backup_failed=backup_failed):
+                self.check_release_during_optional_backup_launch(backup_failed)
+
+    def check_release_during_optional_backup_launch(self, backup_failed):
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "sessions.json"
             store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
@@ -1091,7 +1096,8 @@ target = "/mnt/work"
 
             def interrupted_backup(*args):
                 signal.raise_signal(signal.SIGTERM)
-                raise OSError("could not launch background worker")
+                if backup_failed:
+                    raise OSError("could not launch background worker")
 
             with (patch.object(cli, "allocate", return_value=("test", 0)),
                   patch.object(cli, "retry_ssh", side_effect=confirmed),
@@ -1100,67 +1106,134 @@ target = "/mnt/work"
                 result = cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None, (), {},
                                      False, False, store)
             self.assertEqual(result, 143)
-            stop.assert_awaited_once_with("own-vm", "a" * 64)
-
-    def test_local_signal_during_archive_join_stops_vm_before_join_finishes(self):
-        for phase in ("release", "join"):
-            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
-                store = Path(tmp) / "sessions.json"
-                store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
-                triggered, release, unblock = Event(), Event(), Event()
-                released_before_join = []
-
-                class JoiningPool(cli.ThreadPoolExecutor):
-                    def shutdown(self, wait=True, **kwargs):
-                        if wait and phase == "join":
-                            triggered.set()
-                        return super().shutdown(wait, **kwargs)
-
-                class InterruptibleSession(cli.VMSession):
-                    def __setattr__(self, name, value):
-                        if (phase == "release" and name == "closing" and value is False
-                                and getattr(self, "release_mode", None) == "background" and not triggered.is_set()):
-                            signal.raise_signal(signal.SIGINT)
-                            triggered.set()
-                        super().__setattr__(name, value)
-
-                def confirmed(*args, transfers, on_remote_exit, **kwargs):
-                    transfers.submit(unblock.wait)
-                    on_remote_exit()
-                    return 42
-
-                def interrupt_join():
-                    if triggered.wait(2):
-                        if phase == "join":
-                            os.kill(os.getpid(), signal.SIGINT)
-                        released_before_join.append(release.wait(2))
-                    unblock.set()
-
-                def stop_vm(*args):
-                    release.set()
-                    return 0
-
-                sender = Thread(target=interrupt_join)
-                sender.start()
-                try:
-                    with (patch.object(cli, "ThreadPoolExecutor", JoiningPool),
-                          patch.object(cli, "VMSession", InterruptibleSession),
-                          patch.object(cli, "allocate", return_value=("test", 0)),
-                          patch.object(cli, "retry_ssh", side_effect=confirmed),
-                          patch("oncolab.vm.check_release_in_background", side_effect=OSError("fixture")),
-                          patch("oncolab.vm.stop_vm", side_effect=stop_vm) as stop,
-                          patch("sys.stderr", new_callable=io.StringIO)):
-                        try:
-                            result = cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None,
-                                                 [(Path("/fixture"), "/content/file")], {}, False, False, store)
-                        except KeyboardInterrupt:
-                            result = None  # The default handler ran instead of the VM scope.
-                finally:
-                    unblock.set()
-                    sender.join()
-                self.assertEqual(released_before_join, [True])
-                self.assertEqual(result, 130)
+            if backup_failed:
                 stop.assert_awaited_once_with("own-vm", "a" * 64)
+            else:
+                stop.assert_not_awaited()
+
+    def test_local_failure_with_a_pending_archive_uses_only_foreground_release(self):
+        for late_exception in (False, True):
+            with self.subTest(late_exception=late_exception):
+                self.check_release_before_archive_join(late_exception)
+
+    def check_release_before_archive_join(self, late_exception):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "sessions.json"
+            store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
+            joining, release, unblock = Event(), Event(), Event()
+            released_before_join = []
+
+            class JoiningPool(cli.ThreadPoolExecutor):
+                def shutdown(self, wait=True, **kwargs):
+                    if wait:
+                        joining.set()
+                    return super().shutdown(wait, **kwargs)
+
+            def confirmed(*args, transfers, on_remote_exit, **kwargs):
+                transfers.submit(unblock.wait)
+                on_remote_exit()
+                if late_exception:
+                    raise OSError("local cleanup failed after SSH exit")
+                return 42
+
+            def interrupt_join():
+                if joining.wait(2):
+                    if not late_exception:
+                        os.kill(os.getpid(), signal.SIGINT)
+                    released_before_join.append(release.wait(2))
+                unblock.set()
+
+            def stop_vm(*args):
+                release.set()
+                return 0
+
+            sender = Thread(target=interrupt_join)
+            sender.start()
+            try:
+                with (patch.object(cli, "ThreadPoolExecutor", JoiningPool),
+                      patch.object(cli, "allocate", return_value=("test", 0)),
+                      patch.object(cli, "retry_ssh", side_effect=confirmed),
+                      patch("oncolab.vm.check_release_in_background") as backup,
+                      patch("oncolab.vm.stop_vm", side_effect=stop_vm) as stop,
+                      patch("sys.stderr", new_callable=io.StringIO)):
+                    result = cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None,
+                                         [(Path("/fixture"), "/content/file")], {}, False, False, store)
+            finally:
+                unblock.set()
+                sender.join()
+            self.assertEqual(released_before_join, [True])
+            self.assertEqual(result, 1 if late_exception else 130)
+            stop.assert_awaited_once_with("own-vm", "a" * 64)
+            backup.assert_not_called()
+
+    def test_one_failed_stream_is_not_hidden_by_another_pending_stream(self):
+        from contextlib import nullcontext
+
+        async def check():
+            blocked, unblock = Event(), Event()
+            reported = asyncio.Event()
+            output = asyncio.StreamReader()
+            output.feed_data(b"task-0-input\ntask-1-input\n")
+            output.feed_eof()
+            broker = Mock(stdout=output, returncode=0, wait=AsyncMock(return_value=0))
+
+            def stream(_endpoint, _key, source, **_kwargs):
+                if source.name == "failed":
+                    return "fixture read failed", True
+                blocked.set()
+                unblock.wait(5)
+                return None, True
+
+            async def report(message, **_kwargs):
+                if "fixture read failed" in message:
+                    reported.set()
+
+            async def payload(*args, **kwargs):
+                await asyncio.wait_for(reported.wait(), 2)
+                self.assertTrue(await asyncio.to_thread(blocked.wait, 2))
+                return 42, b"", False
+
+            config = {"setup": {name: {"description": name, "needs": []} for name in ("failed", "pending")},
+                      "workdir": "/content", "entrypoint": [], "mounts": {}}
+            copies = {name: [(Path("/fixture") / name, "-", 0o600)] for name in config["setup"]}
+            finished = Mock()
+            try:
+                with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
+                      patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+                      patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+                      patch.object(cli, "ssh_cleanup", return_value=0),
+                      patch.object(cli, "call_command_ssh", side_effect=payload),
+                      patch.object(cli, "copy_process", return_value=nullcontext(broker)),
+                      patch.object(cli, "upload_stream", side_effect=stream),
+                      patch.object(cli, "write_diagnostic_async", side_effect=report)):
+                    status = await cli.run_session("vm", config, None, None, ["true"], False, False, False,
+                                                   Event(), task_copies=copies, on_remote_exit=finished)
+            finally:
+                unblock.set()
+            self.assertEqual(status, 42)
+            finished.assert_not_called()
+
+        asyncio.run(check())
+
+    def test_local_copy_timeout_does_not_mark_normal_release(self):
+        async def pending_upload(*args, **kwargs):
+            await asyncio.Future()
+
+        finished = Mock()
+        config = {"setup": {"copy": {"description": "Copy", "needs": []}},
+                  "workdir": "/content", "entrypoint": [], "mounts": {}}
+        with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
+              patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+              patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+              patch.object(cli, "ssh_cleanup", return_value=0),
+              patch.object(cli, "call_command_ssh", return_value=(0, b"", False)),
+              patch.object(cli, "upload_tasks", side_effect=pending_upload),
+              patch("sys.stderr", new_callable=io.StringIO)):
+            status = asyncio.run(cli.run_session(
+                "vm", config, None, None, ["true"], False, False, False, Event(),
+                task_copies={"copy": [(Path("/fixture"), "/content/target", 0o600)]}, on_remote_exit=finished))
+        self.assertEqual(status, 125)
+        finished.assert_not_called()
 
     def test_local_volume_startup_remains_interruptible_before_allocation(self):
         with tempfile.TemporaryDirectory() as tmp:

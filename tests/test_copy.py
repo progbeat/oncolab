@@ -251,6 +251,62 @@ class Copy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             asyncio.run(check(Path(root) / "helper"))
 
+    def test_copy_failure_is_recorded_before_the_remote_failure_marker(self):
+        from contextlib import asynccontextmanager
+        from oncolab import cli
+
+        async def check():
+            channels = cli.CopyChannels()
+            marker_started, finish = asyncio.Event(), asyncio.Event()
+
+            class Marker:
+                async def wait(self):
+                    marker_started.set()
+                    await finish.wait()
+                    return 0
+
+            @asynccontextmanager
+            async def process(*args, **opts):
+                if not args[-1].endswith("--failed"):
+                    raise OSError("could not start copy channel")
+                yield Marker()
+
+            with patch.object(cli, "copy_process", process):
+                task = asyncio.create_task(cli.upload(["ssh"], "target", "/result", channels=channels))
+                try:
+                    await asyncio.wait_for(marker_started.wait(), 2)
+                    self.assertTrue(channels.failed)
+                finally:
+                    finish.set()
+                    _, notified = await task
+                self.assertTrue(notified)
+
+        asyncio.run(check())
+
+    def test_archive_source_error_is_recorded_without_waiting_for_ssh(self):
+        from oncolab.cli import CopyChannels, write_archive
+
+        with tempfile.TemporaryDirectory() as tmp:
+            channels = CopyChannels()
+            error = write_archive(io.BytesIO(), [Path(tmp) / "missing"], channels)
+        self.assertIsInstance(error, FileNotFoundError)
+        self.assertTrue(channels.failed)
+
+    def test_archive_source_error_survives_a_broken_pipe_during_close(self):
+        from oncolab.cli import CopyChannels, write_archive
+
+        class ClosedReceiver(io.BytesIO):
+            def write(self, _data):
+                raise BrokenPipeError("fixture copy receiver closed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            (source / "nested-link").symlink_to(source / "missing")
+            channels = CopyChannels()
+            error = write_archive(ClosedReceiver(), [source], channels)
+        self.assertIsInstance(error, ValueError)
+        self.assertTrue(channels.failed)
+
     def test_reject_links_and_truncated_stream(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

@@ -55,6 +55,10 @@ async def stop_vm(endpoint, grant):
     return proc.returncode
 
 
+def valid_grant(grant):
+    return grant is None or isinstance(grant, str) and re.fullmatch(r"[0-9a-f]{64}", grant)
+
+
 class VMSession:
     def __init__(self, store, color, *, debug=False):
         self.store, self.color, self.debug = store, color, debug
@@ -110,7 +114,7 @@ class VMSession:
         self.remote_finished = True
 
     async def release(self, *, failed=False):
-        if self.release_mode == "foreground":
+        if self.release_mode is not None:
             return
         self.closing = True
         try:
@@ -119,19 +123,12 @@ class VMSession:
             if self.record is None:
                 return
             endpoint, grant = self.record
-            grant_valid = grant is None or isinstance(grant, str) and re.fullmatch(r"[0-9a-f]{64}", grant)
             if self.remote_finished and self.termination_signal is None and not failed:
-                if self.release_mode is None and grant_valid:
-                    with suppress(AllocationError, OSError):
-                        check_release_in_background(endpoint, grant)
-                self.release_mode = "background"
-                # The launcher can be interrupted while starting the backup.
-                if self.termination_signal is None:
-                    return
+                return
             self.release_mode = "foreground"
             self.unconfirmed = True
             detail = "Invalid release credentials"
-            if grant_valid:
+            if valid_grant(grant):
                 try:
                     status = await stop_vm(endpoint, grant)
                     self.unconfirmed = status != 0
@@ -153,6 +150,21 @@ class VMSession:
     async def __aexit__(self, exc_type, *_):
         try:
             await self.release(failed=exc_type is not None)
+            # All local cleanup is already finished. A detached worker may
+            # stop the VM only if foreground recovery has not been selected.
+            if (exc_type is None and self.remote_finished and self.record is not None
+                    and self.release_mode is None and self.termination_signal is None):
+                endpoint, grant = self.record
+                if valid_grant(grant):
+                    self.closing = True
+                    try:
+                        check_release_in_background(endpoint, grant)
+                    except (AllocationError, OSError):
+                        pass
+                    else:
+                        self.release_mode = "background"
+                    finally:
+                        self.closing = False
             # End local signal ownership before making the final decision
             # so a recorded interrupt and the stop path cannot diverge.
             self.closed = True
