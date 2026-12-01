@@ -14,10 +14,28 @@ from unittest.mock import Mock, patch
 import sys
 
 from allocator_fixture import fake_colab
-from oncolab import allocation, allocation_worker as worker, cli
+from oncolab import allocation, allocation_worker as worker, cli, vm
 
 
 class Protocol(unittest.TestCase):
+    def test_vm_release_debug_reports_status_but_not_raw_stderr(self):
+        script = "import sys; print('RuntimeError: sensitive value', file=sys.stderr); sys.exit(7)"
+        with (patch.object(vm, "colab_python", return_value=[sys.executable, "-c", script]),
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            self.assertEqual(asyncio.run(vm.stop_vm("fixture-vm", None)), 7)
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertEqual(asyncio.run(vm.stop_vm("fixture-vm", None, debug=True)), 7)
+            self.assertIn("status 7", stderr.getvalue())
+            self.assertIn("RuntimeError", stderr.getvalue())
+            self.assertNotIn("sensitive value", stderr.getvalue())
+
+            stderr.truncate(0)
+            stderr.seek(0)
+            with patch.object(vm, "TemporaryFile", side_effect=OSError("disk full")):
+                self.assertEqual(asyncio.run(vm.stop_vm("fixture-vm", None, debug=True)), 7)
+            self.assertIn("status 7", stderr.getvalue())
+            self.assertNotIn("sensitive value", stderr.getvalue())
+
     def test_default_retry_starts_at_one_second_and_respects_server_delay(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["oncolab", "true"]):
             _, args, _ = cli.parse_args()
@@ -110,7 +128,11 @@ class Protocol(unittest.TestCase):
         class MaxRetryError(Exception):
             def __init__(self, reason):
                 self.reason = reason
-        urllib3 = SimpleNamespace(MaxRetryError=MaxRetryError, NewConnectionError=NewConnectionError)
+        class UrllibProxyError(Exception):
+            def __init__(self, original_error):
+                self.original_error = original_error
+        urllib3 = SimpleNamespace(MaxRetryError=MaxRetryError, NewConnectionError=NewConnectionError,
+                                  ProxyError=UrllibProxyError)
         with patch.dict(sys.modules, {"google.auth.exceptions": exceptions, "requests.exceptions": requests,
                                       "urllib3.exceptions": urllib3}):
             session = Mock()
@@ -126,6 +148,8 @@ class Protocol(unittest.TestCase):
                 SimpleNamespace(status_code=429, headers={"Retry-After": "1"}),
                 SimpleNamespace(status_code=429, headers={"Retry-After": "1"}),
                 ConnectionError(MaxRetryError(NewConnectionError())),
+                ProxyError(MaxRetryError(UrllibProxyError(NewConnectionError()))),
+                ProxyError(MaxRetryError(UrllibProxyError(TimeoutError()))),
             ]
             backend = worker.Allocation(session, "T4", "GPU", True)
             with self.assertRaises(worker.Failure) as refusal:
@@ -161,9 +185,10 @@ class Protocol(unittest.TestCase):
                     backend.request("GET", path)
                 self.assertEqual((refusal.exception.retry, refusal.exception.delay), (True, 1))
 
-            with self.assertRaises(worker.Failure) as refusal:
-                backend.request("POST", "/assign")
-            self.assertEqual((refusal.exception.retry, refusal.exception.uncertain), (True, False))
+            for uncertain in (False, False, True):
+                with self.assertRaises(worker.Failure) as refusal:
+                    backend.request("POST", "/assign")
+                self.assertEqual((refusal.exception.retry, refusal.exception.uncertain), (True, uncertain))
 
             def ok(**payload):
                 return SimpleNamespace(status_code=200, text=json.dumps(payload))
@@ -477,7 +502,7 @@ class Protocol(unittest.TestCase):
                           patch.object(cli, "cancel_footer")):
                         self.assertEqual(cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None,
                                                      (), {}, False, False, store), 130)
-                    stop.assert_awaited_once_with("fixture-vm", grant)
+                    stop.assert_awaited_once_with("fixture-vm", grant, debug=False)
                     stop.assert_called_once()
 
 

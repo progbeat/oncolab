@@ -1283,7 +1283,7 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
 
 
 def execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *, volumes=None):
-    vm = VMSession(store, color)
+    vm = VMSession(store, color, debug=args.debug)
     attempted = Event()
     # Stop the VM before joining local I/O that SSH cancellation cannot wake.
     with ThreadPoolExecutor(3) as transfers, vm:

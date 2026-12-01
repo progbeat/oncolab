@@ -120,7 +120,7 @@ class Allocation:
         from google.auth.exceptions import RefreshError, TransportError
         from requests.exceptions import (ChunkedEncodingError, ConnectTimeout, ConnectionError,
                                          ContentDecodingError, ProxyError, SSLError, Timeout)
-        from urllib3.exceptions import MaxRetryError, NewConnectionError
+        from urllib3.exceptions import MaxRetryError, NewConnectionError, ProxyError as UrllibProxyError
 
         timeout = self.request_timeout if timeout is None else timeout
         headers = {"Accept": "application/json", "X-Colab-Client-Agent": "colab-cli"}
@@ -149,6 +149,8 @@ class Allocation:
             cause = exc.args[0] if exc.args else None
             if isinstance(cause, MaxRetryError):
                 cause = cause.reason
+            if isinstance(cause, UrllibProxyError):
+                cause = cause.original_error
             unsent = isinstance(cause, NewConnectionError)
             raise Failure(message, retry=True, uncertain=method == "POST" and not unsent,
                           detail="time out" if isinstance(exc, Timeout) else "network error") from None
@@ -402,7 +404,14 @@ def main():
             return 1
         try:
             return stop_owned_vm(endpoint, grant)
-        except (Failure, OSError):
+        except (Failure, OSError) as exc:
+            # Emit only a safe failure type and traceback locations, never the
+            # exception payload, request URL, or response.
+            from traceback import extract_tb
+            kind = "ReleaseRequestError" if isinstance(exc, Failure) else type(exc).__name__
+            print(f"{kind}:", file=sys.stderr)
+            for frame in extract_tb(exc.__traceback__):
+                print(f'  File "{frame.filename}", line {frame.lineno}, in {frame.name}', file=sys.stderr)
             return 1
     store, name, accelerator, variant, high_mem, attempts, debug, timeout, backoff = sys.argv[1:]
     backend = None
