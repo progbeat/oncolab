@@ -19,6 +19,7 @@ import socket
 import subprocess as sp
 import sys
 import termios
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AsyncExitStack, contextmanager, nullcontext, suppress
 from importlib.metadata import version
@@ -277,7 +278,11 @@ async def call_with_upload(argv, transfer=None, *, on_interrupt=None):
             try:
                 await asyncio.wait((finished, copied), return_when=asyncio.FIRST_COMPLETED)
                 if process.returncode is None and not copied.result()[1]:
-                    return 255
+                    # The runner may already be sending its native exit.
+                    # Keep the existing short window to deliver it and its output.
+                    await asyncio.wait((finished,), timeout=.2)
+                    if process.returncode is None:
+                        return 255
                 return await finished
             finally:
                 finished.cancel()
@@ -600,6 +605,13 @@ async def wait_setup_listener(process):
     return False
 
 
+def pack_runner(source):
+    # SSH forwards this source and the profile in one command argument.
+    # Keep the static part small enough for Linux's per-argument limit.
+    encoded = base64.b64encode(zlib.compress(source.encode("utf-8"))).decode("ascii")
+    return f"import base64,zlib;exec(zlib.decompress(base64.b64decode({encoded!r})))"
+
+
 def embedded_gate(protocol, render_source):
     return "\n".join((*render_source, inspect.getsource(diagnostics), inspect.getsource(expand_profile_env), protocol,
                       "raise SystemExit(command_gate_main(progress))"))
@@ -692,7 +704,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         control = drive_stage + "-gate/control.sock"
         protocol = files("oncolab").joinpath("ssh_pipeline.py").read_text()
         remote = protocol + "\n" + remote
-        gate_code = embedded_gate(protocol, render_source)
+        gate_code = pack_runner(embedded_gate(protocol, render_source))
         command_plan = {key: config[key] for key in ("progress_labels", "timings", "summary_path") if key in config}
         command_plan.update(pipeline_role="command")
         config.update(pipeline_role="setup", pipeline_control=control, pipeline_terminal=live_payload,
@@ -718,6 +730,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             staged_input = json.dumps([sorted(unclaimed), encoded_staging]).encode()
         else:
             staged_input = json.dumps(encoded_staging).encode() if staging else b""
+    remote = pack_runner(remote)
     trust = (["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}"]
              if known_hosts else ["-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={os.devnull}"])
     async with AsyncExitStack() as resources:

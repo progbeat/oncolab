@@ -58,6 +58,10 @@ oncolab asks Colab to stop the VM if the connection cannot continue. It
 never retries a command that may have started. Check any expected outputs
 before running it again.
 
+OpenSSH versions older than 8.5 cannot reliably distinguish command exit
+status 255 from a lost connection. In that case, oncolab may attempt to
+stop the VM before returning 255.
+
 ### oncolab could not confirm the VM stopped
 
 `[VM release unconfirmed]` means oncolab attempted to stop the VM from

@@ -124,6 +124,8 @@ if retry_owner := os.environ.get("TEST_OWNER_REFUSE"):
     root = Path(os.environ["XDG_CONFIG_HOME"])
     log = Path(argv[argv.index("-E") + 1])
     if log.name == "owner-ssh.log":
+        if os.environ.get("TEST_OWNER_ARG_LIMIT"):
+            assert len(os.fsencode(argv[-1])) < 128 * 1024
         attempts = root / "owner-attempts"
         count = int(attempts.read_text()) if attempts.exists() else 0
         attempts.write_text(str(count + 1))
@@ -451,6 +453,17 @@ raise SystemExit(namespace["main"]())
                     finally:
                         if proc.poll() is None:
                             proc.kill()
+
+    def test_large_setup_profile_stays_below_linux_ssh_argument_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oncolab, env = self.fake_commands(root)
+            env.update(TEST_OWNER_REFUSE="0", TEST_OWNER_ARG_LIMIT="1", ONCOLAB_PARALLEL_SETUP="1")
+            config = root / "profile.toml"
+            config.write_text('[launch]\nneeds = ["large"]\n[setup.large]\nrun = "true #' + "x" * 40_000 + '"\n')
+            result = subprocess.run([oncolab, "--config", str(config), "--attempts", "1", "--", "true"],
+                                    env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"done\n", b""))
 
     def test_final_payload_status_does_not_wait_for_owner_ssh(self):
         with tempfile.TemporaryDirectory() as tmp:

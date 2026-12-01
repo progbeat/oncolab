@@ -220,6 +220,26 @@ class Copy(unittest.TestCase):
             spawn.return_value = process
             self.assertEqual(asyncio.run(call_with_upload(["ssh"], future)), 42)
 
+    def test_unnotified_copy_allows_a_short_wait_for_the_ssh_exit(self):
+        async def exercise():
+            process = SimpleNamespace(returncode=None)
+
+            async def wait():
+                await asyncio.sleep(.02)
+                process.returncode = 42
+                return 42
+
+            process.wait = wait
+            process.terminate = Mock()
+            future = Future()
+            future.set_result(("transfer failed", False))
+            with patch("oncolab.cli.asyncio.create_subprocess_exec",
+                       new_callable=unittest.mock.AsyncMock, return_value=process):
+                self.assertEqual(await call_with_upload(["ssh"], future), 42)
+            process.terminate.assert_not_called()
+
+        asyncio.run(exercise())
+
     def test_forced_ssh_copy_abort_restores_the_native_terminal(self):
         import pty
         import signal
