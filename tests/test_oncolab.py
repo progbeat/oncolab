@@ -371,12 +371,14 @@ class Teardown(unittest.TestCase):
                 self.release.assert_called_once()
 
     def test_failed_teardown_leaves_ssh_time_to_drain_command_output(self):
-        plan = {"entrypoint": [], "mounts": {}, "setup": {}, "workdir": "/"}
+        plan = {"entrypoint": [], "mounts": {}, "setup": {}, "workdir": "/", "vm_endpoint": "fixture-vm"}
         argv = ["remote.py", "/unused", "0", json.dumps(plan), "/bin/sh", "-c", "exit 7"]
         with (patch("sys.argv", argv), patch.dict(os.environ), patch.object(remote, "enter_workdir"),
               patch.object(remote.Lifecycle, "cleanup", return_value=False),
               tempfile.TemporaryFile(mode="w+") as stderr, patch("sys.stderr", stderr)):
             self.assertEqual(remote.main(), 125)
+            stderr.seek(0)
+            self.assertIn("[VM release unconfirmed] VM 'fixture-vm' may still be running", stderr.read())
         self.release.assert_not_called()
 
     def test_slow_diagnostics_allow_detached_ssh_drain_after_payload(self):
@@ -1182,10 +1184,8 @@ target = "/mnt/work"
                 stop.assert_not_awaited()
                 wait.assert_called_once_with(4321, os.WNOHANG)
 
-    def test_command_copy_reports_source_failure_before_a_stalled_receiver_finishes(self):
-        from contextlib import nullcontext
-
-        async def check(source):
+    def test_command_copy_reports_known_failure_before_a_stalled_receiver_finishes(self):
+        async def check(source, receiver_error=None):
             waiting = asyncio.Event()
             messages = []
 
@@ -1200,22 +1200,83 @@ target = "/mnt/work"
             async def report(message, **kwargs):
                 messages.append(message)
 
-            receiver = Mock(wait=AsyncMock(side_effect=wait_receiver))
+            receiver = Mock(returncode=42, wait=AsyncMock(side_effect=wait_receiver))
+            transport = Mock(get_pipe_transport=Mock(return_value=None))
+
+            async def transfer(*args, stderr, **kwargs):
+                if receiver_error:
+                    stderr.write(b"oncolab-copy: " + json.dumps(receiver_error).encode() + b"\n")
+                    stderr.flush()
+                return transport, receiver
+
             config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
             finished = Mock()
             with (connected_ssh(),
                   patch.object(cli, "call_command_ssh", side_effect=payload),
-                  patch.object(cli, "copy_process", return_value=nullcontext(receiver)),
+                  patch.object(cli, "open_process", side_effect=transfer),
                   patch.object(cli, "write_diagnostic_async", side_effect=report)):
                 status = await cli.run_session("vm", config, None, None, ["true"], False, False, False,
                                                Event(), copies=[(source, "/content/file")],
                                                on_remote_exit=finished)
             self.assertEqual(status, 42)
-            self.assertEqual(len([m for m in messages if "[Copy failed]" in m and source.name in m]), 1)
+            expected = receiver_error or source.name
+            self.assertEqual(len([m for m in messages if "[Copy failed]" in m and expected in m]), 1)
             finished.assert_not_called()
 
         with tempfile.TemporaryDirectory() as tmp:
-            asyncio.run(check(Path(tmp) / "fixture-copy-missing"))
+            source = Path(tmp) / "fixture-copy-missing"
+            asyncio.run(check(source))
+            source.touch()
+            asyncio.run(check(source, "--copy destination already exists: /content/file"))
+
+    def test_copy_shutdown_keeps_complete_receiver_detail(self):
+        async def check(cancel_task, broker, prior_error, channel_status=42):
+            ready, finish_spawn = asyncio.Event(), asyncio.Event()
+            channels = cli.CopyChannels()
+            error = "File name too long: /" + ("x" * 70_000)
+
+            async def open_process(*_args, stderr, **_kwargs):
+                self.assertTrue(hasattr(stderr, "write"), "copy sent another SSH marker after cancellation")
+
+                def write_error(message):
+                    stderr.write(b"oncolab-copy: " + json.dumps(message).encode() + b"\n")
+                    stderr.flush()
+
+                if prior_error:
+                    write_error(error)
+                with channels.track(lambda: write_error("Incomplete task stdin stream")):
+                    ready.set()
+                    await finish_spawn.wait()
+                return Mock(get_pipe_transport=Mock(return_value=None)), Mock(
+                    returncode=channel_status, wait=AsyncMock(return_value=channel_status),
+                    stdout=Mock(readline=AsyncMock(return_value=b"")),
+                )
+
+            with (patch.object(cli, "open_process", open_process),
+                  patch.object(cli, "write_diagnostic_async", new=AsyncMock(return_value=False))):
+                operation = (cli.upload_tasks([], "vm", "jobdir", {}, channels=channels) if broker
+                             else cli.upload([], "vm", "copy-result", channels=channels))
+                transfer = asyncio.create_task(operation)
+                await asyncio.wait_for(ready.wait(), 2)
+                channels.cancel()
+                if cancel_task:
+                    transfer.cancel()
+                finish_spawn.set()
+                if cancel_task:
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(transfer, 2)
+                else:
+                    result = await asyncio.wait_for(transfer, 2)
+                    self.assertEqual(result if broker else result[1], [] if broker else channel_status == 42)
+            self.assertEqual(channels.pending_diagnostics(), (error,) if prior_error else ())
+            self.assertEqual(channels.failed, prior_error)
+
+        for cancel_task in (False, True):
+            for broker in (False, True):
+                for prior_error in (False, True):
+                    with self.subTest(cancel_task=cancel_task, broker=broker, prior_error=prior_error):
+                        asyncio.run(check(cancel_task, broker, prior_error))
+        asyncio.run(check(False, False, False, channel_status=255))
 
     def test_one_failed_stream_is_not_hidden_by_another_pending_stream(self):
         from contextlib import nullcontext
@@ -1281,8 +1342,13 @@ target = "/mnt/work"
                 asyncio.run(check(pending, blocked))
 
     def test_local_copy_timeout_does_not_mark_normal_release(self):
-        async def pending_upload(*args, **kwargs):
-            await asyncio.Future()
+        cutoff_at_cancel = []
+
+        async def pending_upload(*args, channels, **kwargs):
+            try:
+                await asyncio.Future()
+            finally:
+                cutoff_at_cancel.append(channels.cancelled.is_set())
 
         finished = Mock()
         config = {"setup": {"copy": {"description": "Copy", "needs": []}},
@@ -1295,6 +1361,7 @@ target = "/mnt/work"
                 "vm", config, None, None, ["true"], False, False, False, Event(),
                 task_copies={"copy": [(Path("/fixture"), "/content/target", 0o600)]}, on_remote_exit=finished))
         self.assertEqual(status, 125)
+        self.assertEqual(cutoff_at_cancel, [True])
         finished.assert_not_called()
 
     def test_local_volume_startup_remains_interruptible_before_allocation(self):
@@ -1564,15 +1631,10 @@ target = "/mnt/work"
                 started.set()
                 unblock.wait(5)
 
-            from contextlib import asynccontextmanager
-            @asynccontextmanager
-            async def copy_process(*args, **stdio):
-                proc = await asyncio.create_subprocess_exec("/bin/cat", **stdio)
-                try:
-                    yield proc
-                finally:
-                    if proc.returncode is None:
-                        await cli.terminate_ssh(proc)
+            open_process = cli.open_process
+
+            async def copy_transport(*args, **stdio):
+                return await open_process("/bin/cat", **stdio)
 
             async def lose_connection(*args, **kwargs):
                 self.assertTrue(await asyncio.to_thread(started.wait, 2))
@@ -1594,7 +1656,7 @@ target = "/mnt/work"
                 with (connected_ssh(),
                       patch.object(cli, "allocate", side_effect=allocate),
                       patch.object(cli, "send_archive", side_effect=archive),
-                      patch.object(cli, "copy_process", copy_process),
+                      patch.object(cli, "open_process", copy_transport),
                       patch.object(cli, "call_command_ssh", side_effect=lose_connection),
                       patch("oncolab.vm.stop_vm", side_effect=stop_vm),
                       patch("sys.stderr", new_callable=io.StringIO) as stderr):

@@ -1018,6 +1018,8 @@ async def run_remote():
                 finally:
                     lifecycle.setup = None
         interrupted = 0 if lifecycle.payload_completed else lifecycle.interrupted
+        endpoint = plan.get("vm_endpoint")
+        vm_name = f"VM {endpoint!r}" if endpoint else "The VM"
         if cleanup_ok or interrupted:
             try:
                 if lifecycle.payload_completed and lifecycle.diagnostics.remaining <= 0:
@@ -1027,7 +1029,9 @@ async def run_remote():
                 else:
                     queue_vm_release()
             except OSError:
-                await report_async("VM shutdown could not start", "The VM may still be running.")
+                await report_async("VM shutdown could not start", f"{vm_name} may still be running.")
+        else:
+            await report_async("VM release unconfirmed", f"{vm_name} may still be running after incomplete cleanup.")
         return 128 + interrupted if interrupted else status if cleanup_ok else 125
     finally:
         for number, handler in previous.items():
