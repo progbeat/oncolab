@@ -173,9 +173,9 @@ class Copy(unittest.TestCase):
             future = Future()
             future.set_result((error, notified))
             cleanup = root / "cleanup"
-            status = call_with_upload([sys.executable, "-c",
+            status = asyncio.run(call_with_upload([sys.executable, "-c",
                                        f"from pathlib import Path; Path({str(cleanup)!r}).touch(); raise SystemExit(1)"],
-                                      future)
+                                      future))
             self.assertEqual(status, 1)
             self.assertTrue(cleanup.exists())
 
@@ -206,7 +206,19 @@ class Copy(unittest.TestCase):
     def test_failed_copy_notification_does_not_leave_local_ssh_waiting(self):
         future = Future()
         future.set_result(("transfer failed", False))
-        self.assertEqual(call_with_upload([sys.executable, "-c", "import time; time.sleep(30)"], future), 255)
+        self.assertEqual(asyncio.run(call_with_upload([sys.executable, "-c", "import time; time.sleep(30)"], future)), 255)
+
+    def test_unnotified_copy_keeps_the_already_known_ssh_status(self):
+        async def wait():
+            await asyncio.sleep(.01)  # The waiter resumes after returncode is set.
+            return 42
+
+        future = Future()
+        future.set_result(("transfer failed", False))
+        process = SimpleNamespace(returncode=42, wait=wait)
+        with patch("oncolab.cli.asyncio.create_subprocess_exec", new_callable=unittest.mock.AsyncMock) as spawn:
+            spawn.return_value = process
+            self.assertEqual(asyncio.run(call_with_upload(["ssh"], future)), 42)
 
     def test_forced_ssh_copy_abort_restores_the_native_terminal(self):
         import pty
@@ -216,7 +228,7 @@ class Copy(unittest.TestCase):
             # This child owns a real controlling PTY; the nested process
             # stands in for SSH that enters raw mode and ignores SIGTERM.
             source = """
-import sys, termios, threading, time
+import asyncio, sys, termios, threading, time
 from concurrent.futures import Future
 from pathlib import Path
 from oncolab.cli import call_command_ssh
@@ -230,8 +242,8 @@ def fail_copy():
     future.set_result(("interrupted", False))
 threading.Thread(target=fail_copy, daemon=True).start()
 child = "import signal, sys, time, tty; from pathlib import Path; signal.signal(signal.SIGTERM, signal.SIG_IGN); tty.setraw(0); Path(sys.argv[1]).touch(); time.sleep(30)"
-status, _, _ = call_command_ssh([sys.executable, "-c", child, str(ready)],
-                               root / "ssh.log", future, None, terminal=True)
+status, _, _ = asyncio.run(call_command_ssh([sys.executable, "-c", child, str(ready)],
+                               root / "ssh.log", future, None, terminal=True))
 assert status == 255
 after = termios.tcgetattr(0)
 mode = termios.ECHO | termios.ICANON | termios.ISIG
@@ -281,18 +293,6 @@ assert before[:3] == after[:3] and before[3] & mode == after[3] & mode, (before,
             config.write_text(task + '[[copy]]\nlocal = "train:today.py"\n')
             with self.assertRaisesRegex(ConfigError, "Top-level copy is not supported"):
                 plan(config)
-
-
-    def test_cancel_escalates_if_the_ssh_copy_client_ignores_term(self):
-        future = Future()
-        ssh = Mock()
-        ssh.poll.return_value = None
-        ssh.wait.side_effect = [KeyboardInterrupt, subprocess.TimeoutExpired("ssh", 1), 0]
-        with patch("oncolab.cli.sp.Popen", return_value=ssh), self.assertRaises(KeyboardInterrupt):
-            call_with_upload(["ssh"], future)
-        ssh.terminate.assert_called_once()
-        ssh.kill.assert_called_once()
-        self.assertEqual(ssh.wait.call_args_list[-1].kwargs["timeout"], 1)
 
 
 class CopySetup(unittest.IsolatedAsyncioTestCase):

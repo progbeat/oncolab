@@ -350,8 +350,8 @@ class VolumeLifecycleTests(unittest.TestCase):
               ):
             results = iter((subprocess.CompletedProcess([], 255, b"", b"master closed"),
                             subprocess.CompletedProcess([], 0, b"8000", b"")))
-            self.assertEqual(cli.retry_ssh("vm", args, config, None, None, ["true"], (), {}, False,
-                                          False, None, Event(), volumes=local), 0)
+            self.assertEqual(asyncio.run(cli.retry_ssh("vm", args, config, None, None, ["true"], (), {}, False,
+                                          False, None, Event(), volumes=local)), 0)
         first, second = [json.loads(attempt.args[1]) for attempt in ssh.call_args_list if "-M" in attempt.args[0]]
         self.assertEqual(second[0], [directory + "/env.json" for directory in first])
         payload.assert_called_once()
@@ -413,7 +413,7 @@ class VolumeLifecycleTests(unittest.TestCase):
                   patch("sys.stderr", new_callable=io.StringIO),
                   self.assertRaises(KeyboardInterrupt)):
                 try:
-                    cli.run_session("vm", config, None, None, ["true"], False, False, False, Event(), volumes=local)
+                    asyncio.run(cli.run_session("vm", config, None, None, ["true"], False, False, False, Event(), volumes=local))
                 finally:
                     local.__exit__(None, None, None)
             self.assertTrue(marker.is_file())
@@ -442,10 +442,10 @@ class VolumeLifecycleTests(unittest.TestCase):
               patch.object(cli, "upload_tasks", side_effect=pending_copy),
               patch.object(cli, "call_command_ssh", side_effect=failed_teardown),
               patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
-            self.assertEqual(cli.run_session(
+            self.assertEqual(asyncio.run(cli.run_session(
                 "vm", config, None, None, ["true"], False, False, False, Event(),
                 task_copies={"reader": [(Path("/fixture"), "-", 0o600)]}, volumes=local,
-            ), 125)
+            )), 125)
         self.assertTrue(local.unconfirmed)
         self.assertTrue(stopped.is_set())
         self.assertTrue(any("-O" in c.args[0] and "exit" in c.args[0] for c in run.call_args_list))

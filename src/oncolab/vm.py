@@ -17,7 +17,6 @@ from tempfile import TemporaryFile
 
 from .allocation import AllocationError, colab_python, write_diagnostic
 from .allocation_worker import STOP_DETAILS
-from .async_scope import cancel_active
 from .diagnostics import outcome
 
 
@@ -59,7 +58,8 @@ class VMSession:
         self.closing = False
         self.handlers = {}
 
-    def __enter__(self):
+    async def __aenter__(self):
+        self.task = asyncio.current_task()
         # Preserve an inherited ignore (e.g. nohup). Otherwise use the
         # same unwind path as Ctrl+C, even for a signal sent only to us.
         for number in (SIGINT, SIGTERM, SIGHUP):
@@ -70,8 +70,17 @@ class VMSession:
     def interrupt(self, number, _):
         if self.termination_signal is None:
             self.termination_signal = number
-            if not self.closing and not cancel_active():
-                raise KeyboardInterrupt
+            if not self.closing:
+                self.task.get_loop().call_soon_threadsafe(self.cancel)
+
+    def cancel(self):
+        if not self.closing:
+            self.task.cancel()
+
+    def check_interrupted(self):
+        # Do not cross a launch boundary even if a nested await caught cancellation.
+        if self.termination_signal is not None:
+            raise asyncio.CancelledError
 
     def capture(self):
         # Snapshot before handing the file to colab ssh, which can update it.
@@ -87,7 +96,7 @@ class VMSession:
     def finish(self):
         self.remote_finished = True
 
-    def __exit__(self, exc_type, *_):
+    async def __aexit__(self, exc_type, *_):
         self.closing = True
         try:
             if self.record is None:
@@ -105,7 +114,7 @@ class VMSession:
             detail = "Invalid release credentials"
             if grant_valid:
                 try:
-                    status = asyncio.run(stop_vm(endpoint, grant))
+                    status = await stop_vm(endpoint, grant)
                     self.unconfirmed = status != 0
                     reason = STOP_DETAILS.get(status, "Could not open the release worker" if status == 2
                                               else "Unexpected worker exit")

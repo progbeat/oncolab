@@ -1,3 +1,4 @@
+import asyncio
 import errno
 import fcntl
 import os
@@ -8,7 +9,6 @@ import signal
 import struct
 import socket
 import tempfile
-import threading
 import subprocess
 import sys
 import termios
@@ -186,18 +186,15 @@ completed_steps([(0, "Setting up…", 0, 2), (2, "Mounting Drive…", 1, 2)],
                     if exc.errno in (errno.EPERM, errno.EACCES):
                         self.skipTest("sandbox does not allow Unix sockets")
                     raise
-            stop = threading.Event()
             stderr = StringIO()
             with patch("sys.stderr", stderr), contextmanager(setup_summary_socket)(path) as send:
-                reader = threading.Thread(target=read_setup_summary, args=(path, stop, ["Setting up…"], False))
-                reader.start()
-                try:
-                    send([(0, "Setting up…", 0, 2)])
-                    self.assertRegex(stderr.getvalue(), r"^✓ Setting up… +2\.0s\n$")
-                finally:
-                    stop.set()
-                    reader.join(3)
-                self.assertFalse(reader.is_alive())
+                async def transcript():
+                    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+                        tasks.create_task(read_setup_summary(path, ["Setting up…"], False))
+                        await asyncio.to_thread(send, [(0, "Setting up…", 0, 2)])
+                        self.assertRegex(stderr.getvalue(), r"^✓ Setting up… +2\.0s\n$")
+
+                asyncio.run(transcript())
             self.assertFalse(os.path.exists(path))
 
     def test_setup_checks_follow_readiness_and_drop_eliminated_branches(self):
@@ -274,9 +271,10 @@ import sys
 from time import monotonic
 from oncolab.allocation import AllocationLabel
 from oncolab.duration import format_duration as installed_format_duration
-from oncolab.progress import progress as installed_progress
+from oncolab.progress import progress as installed_progress, progress_async
 # The VM gets these functions' source, not the installed modules.
 exec(inspect.getsource(installed_format_duration))
+exec(inspect.getsource(progress_async))
 exec(inspect.getsource(installed_progress))
 allocation = AllocationLabel()
 allocation.state = ("Waiting…", "time out", monotonic() + 3 * 86400, "CPU · attempt 2/4")

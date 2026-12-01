@@ -28,6 +28,9 @@ import json, os, shlex, signal, subprocess, sys, time
 from pathlib import Path
 argv = sys.argv[1:]
 if "-O" in argv:
+    if os.environ.get("TEST_OWNER_REAP_SIGNAL"):
+        os.kill(os.getppid(), signal.SIGTERM)
+        raise SystemExit(1)
     raise SystemExit(0)
 if "-M" in argv:
     root = Path(os.environ["XDG_CONFIG_HOME"])
@@ -78,6 +81,12 @@ if "-M" in argv:
             (Path(os.environ["XDG_CONFIG_HOME"]) / "waiting-for-passphrase").touch()
             assert terminal.readline() == "fixture phrase\n"
     raise SystemExit(0)
+if os.environ.get("TEST_OWNER_REAP_SIGNAL") and "-E" in argv:
+    (Path(os.environ["XDG_CONFIG_HOME"]) / "owner-pid").write_text(str(os.getpid()))
+    sys.stdout.buffer.write(b"x" * 65537 + b"\n")
+    sys.stdout.buffer.flush()
+    time.sleep(20)
+    raise SystemExit(1)
 if os.environ.get("TEST_OWNER_DIAGNOSTICS"):
     sys.stderr.write("[Remote preparation failed] fixture\n" * 40)
     raise SystemExit(7)
@@ -416,7 +425,8 @@ raise SystemExit(namespace["main"]())
                         os.close(fd)
 
     def test_launcher_releases_owned_vm_on_soft_termination(self):
-        for number, closed in ((signal.SIGTERM, False), (signal.SIGHUP, False), (signal.SIGTERM, True)):
+        for number, closed in ((signal.SIGINT, False), (signal.SIGTERM, False),
+                               (signal.SIGHUP, False), (signal.SIGTERM, True)):
             with self.subTest(number=number, closed_stderr=closed), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 oncolab, env = self.fake_commands(root)
@@ -439,6 +449,28 @@ raise SystemExit(namespace["main"]())
                     finally:
                         if proc.poll() is None:
                             proc.kill()
+
+    def test_signal_during_ssh_cleanup_still_reaps_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oncolab, env = self.fake_commands(root)
+            pid_file = root / "owner-pid"
+            env.update(TEST_OWNER_REAP_SIGNAL="1", ONCOLAB_PARALLEL_SETUP="1",
+                       TEST_RELEASE_MARKER=str(root / "released"))
+            try:
+                result = subprocess.run([oncolab, "--attempts", "1", "--", "true"],
+                                        env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=12)
+                self.assertEqual(result.returncode, 143, result.stderr)
+                self.assertTrue((root / "released").exists())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(pid_file.read_text()), 0)
+                pid_file.unlink()
+            finally:
+                if pid_file.exists():
+                    try:
+                        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
     def test_process_group_termination_does_not_interrupt_release(self):
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):

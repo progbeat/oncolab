@@ -27,8 +27,11 @@ class Protocol(unittest.TestCase):
                   patch("sys.stderr", new_callable=io.StringIO) as stderr):
                 session = vm.VMSession(None, False, debug=debug)
                 session.record = ("fixture-vm", None)
-                with session:
-                    pass
+                async def release():
+                    async with session:
+                        pass
+
+                asyncio.run(release())
                 lines = stderr.getvalue().splitlines()
                 self.assertTrue(session.unconfirmed)
                 self.assertIn("[VM release unconfirmed]", lines[0])
@@ -43,8 +46,11 @@ class Protocol(unittest.TestCase):
               patch("sys.stderr", new_callable=io.StringIO) as stderr):
             session = vm.VMSession(None, False, debug=True)
             session.record = ("fixture-vm", None)
-            with session:
-                pass
+            async def release():
+                async with session:
+                    pass
+
+            asyncio.run(release())
             self.assertIn("Worker status 2: Could not open the release worker", stderr.getvalue())
             self.assertNotIn(tmp, stderr.getvalue())
 
@@ -351,7 +357,7 @@ class Protocol(unittest.TestCase):
             proc = SimpleNamespace(stdout=stdout, send_signal=cancel, wait=wait)
             diagnostics = []
             status = await allocation.supervise(proc, allocation.AllocationLabel(),
-                                                allocation.Cancellation(), diagnostics,
+                                                diagnostics,
                                                 Mock(side_effect=AssertionError("worker exited cleanly")),
                                                 debug=False, budget=0)
             return status, diagnostics
@@ -363,6 +369,28 @@ class Protocol(unittest.TestCase):
                 self.assertEqual([label for label, _ in diagnostics],
                                  (["VM status unconfirmed"] if unconfirmed else []) + ["VM creation timed out"])
                 self.assertNotIn(allocation.CHECK, str(diagnostics))
+
+    def test_signal_during_allocation_timeout_does_not_restart_reconciliation(self):
+        async def exercise():
+            interrupted = asyncio.Event()
+            proc = SimpleNamespace(
+                stdout=asyncio.StreamReader(), send_signal=Mock(side_effect=lambda _: interrupted.set()),
+                wait=unittest.mock.AsyncMock(return_value=130),
+            )
+            cleanup = asyncio.create_task(allocation.supervise(
+                proc, allocation.AllocationLabel(), [], Mock(), debug=False, budget=0,
+            ))
+            async with asyncio.timeout(2):
+                await interrupted.wait()
+                cleanup.cancel()
+                await asyncio.sleep(0)
+                proc.stdout.feed_eof()
+                with self.assertRaises(asyncio.CancelledError):
+                    await cleanup
+            proc.send_signal.assert_called_once_with(signal.SIGINT)
+            proc.wait.assert_awaited_once()
+
+        asyncio.run(exercise())
 
     def test_cancellation_cleanup_releases_only_the_matching_vm(self):
         backend = worker.Allocation(None, "NONE", "DEFAULT", False)
@@ -581,18 +609,11 @@ class Protocol(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as tmp:
                     store = Path(tmp) / "sessions.json"
                     store.write_text(json.dumps({"oncolab-000000000000": {"endpoint": "fixture-vm", "_release_grant": grant}}))
-                    installed = {}
+                    async def allocated(*args):
+                        signal.raise_signal(signal.SIGINT)
+                        return 0
 
-                    def change_handler(number, handler):
-                        if number in installed and number == signal.SIGINT:
-                            # The last signal delivered to the allocator's handler
-                            # arrives just before restoring the previous handler.
-                            installed[number]()
-                        installed[number] = handler
-                        return signal.default_int_handler
-
-                    with (patch.object(cli, "signal", side_effect=change_handler),
-                          patch.object(cli, "run_allocator", return_value=0),
+                    with (patch.object(cli, "run_allocator", side_effect=allocated),
                           patch("oncolab.vm.stop_vm", return_value=0) as stop,
                           patch.object(cli, "cancel_footer")):
                         self.assertEqual(cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None,
@@ -644,6 +665,47 @@ class InstalledCLI(unittest.TestCase):
             self.assertEqual(out, "")
             self.assertEqual(err, "[VM creation failed] HTTP 429: Colab is rate limiting requests; retry after 1.1d\n")
 
+    def test_cancel_during_allocator_spawn_still_signals_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            started, cancelled = Path(tmp) / "started", Path(tmp) / "cancelled"
+            script = """
+import signal, sys, time
+from pathlib import Path
+def stop(*_):
+    Path(sys.argv[2]).touch()
+    raise SystemExit(130)
+signal.signal(signal.SIGINT, stop)
+Path(sys.argv[1]).touch()
+time.sleep(4)
+"""
+
+            async def exercise():
+                loop = asyncio.get_running_loop()
+                spawn = loop.subprocess_exec
+                finish_spawn = asyncio.Event()
+
+                async def delayed_spawn(*args, **kwargs):
+                    transport = await spawn(*args, **kwargs)
+                    await finish_spawn.wait()
+                    return transport
+
+                with patch.object(loop, "subprocess_exec", side_effect=delayed_spawn):
+                    worker_task = asyncio.create_task(allocation.launch(
+                        [sys.executable, "-c", script, str(started), str(cancelled)],
+                        allocation.AllocationLabel(), [], debug=False, budget=5,
+                    ))
+                    async with asyncio.timeout(3):
+                        while not started.exists():
+                            await asyncio.sleep(.01)
+                        worker_task.cancel()
+                        await asyncio.sleep(0)
+                        finish_spawn.set()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await worker_task
+
+            asyncio.run(exercise())
+            self.assertTrue(cancelled.exists())
+
     def test_hard_cancel_does_not_wait_for_inherited_allocator_stdout(self):
         with tempfile.TemporaryDirectory() as tmp:
             ready = Path(tmp) / "helper"
@@ -655,17 +717,17 @@ class InstalledCLI(unittest.TestCase):
             )
 
             async def exercise():
-                cancellation = allocation.Cancellation()
                 launch = asyncio.create_task(allocation.launch(
                     [sys.executable, "-c", worker_script, str(ready)], allocation.AllocationLabel(),
-                    cancellation, [], debug=False, budget=15,
+                    [], debug=False, budget=15,
                 ))
                 try:
                     async with asyncio.timeout(4):
                         while not ready.exists() or not ready.read_text():
                             await asyncio.sleep(.02)
-                    cancellation.request()
-                    return await asyncio.wait_for(launch, 2)
+                    launch.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(launch, 2)
                 finally:
                     if ready.is_file() and ready.read_text():
                         try:
@@ -674,7 +736,7 @@ class InstalledCLI(unittest.TestCase):
                             pass
 
             with patch.object(allocation, "CANCEL_GRACE", .15):
-                self.assertEqual(asyncio.run(exercise()), 130)
+                asyncio.run(exercise())
 
     def test_catchable_signals_during_backoff_exit_promptly(self):
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):

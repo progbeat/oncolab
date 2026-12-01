@@ -20,17 +20,17 @@ import subprocess as sp
 import sys
 import termios
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, contextmanager, nullcontext, suppress
 from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
-from signal import SIGHUP, SIGINT, SIGTERM, SIGTTOU, SIG_BLOCK, SIG_IGN, SIG_SETMASK, getsignal, pthread_sigmask, signal
+from signal import SIGINT, SIGTTOU, SIG_BLOCK, SIG_SETMASK, pthread_sigmask
 from tempfile import TemporaryDirectory, TemporaryFile
-from threading import Event, Lock, Thread
-from time import monotonic, sleep
+from threading import Event, Lock
+from time import monotonic
 
 from . import diagnostics, ssh_pipeline
-from .allocation import AllocationError, AllocationLabel, Cancellation, run_allocator, write_diagnostic, write_diagnostics
+from .allocation import AllocationError, AllocationLabel, run_allocator, write_diagnostic, write_diagnostics
 from .config import plan, read_rclone_config
 from .copy import ARCHIVE_WORKERS, COPY_FAILED, INPUT_CLOSED, copy_plan, send_archive, send_input
 from .diagnostics import outcome, safe_subprocess_details
@@ -39,7 +39,7 @@ from .env import expand_profile_env, parse_env
 from .volumes import LocalVolumes
 from .progress import (
     ALLOCATING, CONNECTING, STARTING_RUNNER, WAITING, SetupTimeline, completed_steps, display_label, preparation_labels,
-    progress, run_step, setup_summary_socket,
+    progress, progress_async, run_step, setup_summary_socket,
 )
 from .vm import VMSession
 
@@ -82,19 +82,17 @@ def colab_command(store):
     return ["colab", "--config", str(store)] if store is not None else ["colab"]
 
 
-def allocate(args, terminal, color, store, labels):
-    cancellation = Cancellation()
+async def allocate(args, terminal, color, store, labels):
     name = "oncolab-" + secrets.token_hex(6)
-    with ExitStack() as handlers:
-        for number in (SIGINT, SIGTERM, SIGHUP):
-            if number == SIGINT or getsignal(number) != SIG_IGN:
-                handlers.callback(signal, number, signal(number, cancellation.request))
-        started = monotonic()
-        with without_echo(terminal) as echo_was_on:
-            status = run_allocator(args, store, name, terminal, color, cancellation, labels)
-    if cancellation.requested or status == 130:
+    started = monotonic()
+    with without_echo(terminal) as echo_was_on:
+        try:
+            status = await run_allocator(args, store, name, terminal, color, labels)
+        except asyncio.CancelledError:
+            status = 130
+    if status == 130:
         cancel_footer(echo_was_on, color)
-        return None, 128 + (cancellation.number or SIGINT)
+        return None, 130
     if status == 0 and getattr(args, "timings", False):
         completed_steps([(0, ALLOCATING, started, monotonic())], labels, color)
     return (name, 0) if status == 0 else (None, status)
@@ -243,33 +241,51 @@ def upload(ssh, target, result, sources=(), targets=(), modes=None, *, debug=Fal
     return error, notified
 
 
-def call_with_upload(argv, transfer, *, on_interrupt=None):
-    process = sp.Popen(argv)
+async def finish_ssh_cleanup(cleanup):
+    # A signal can arrive after cleanup has started. Do not abandon the
+    # SSH process on cancellation; propagate it once cleanup is complete.
+    task = asyncio.create_task(cleanup)
     try:
-        while not transfer.done():
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
+
+
+async def terminate_ssh(process):
+    with suppress(ProcessLookupError):
+        process.terminate()
+    try:
+        await asyncio.wait_for(process.wait(), timeout=1)
+    except TimeoutError:
+        with suppress(ProcessLookupError):
+            process.kill()
+        await process.wait()
+
+
+async def call_with_upload(argv, transfer=None, *, on_interrupt=None):
+    process = await asyncio.create_subprocess_exec(*argv)
+    try:
+        if transfer is None:
+            return await process.wait()
+        async with asyncio.TaskGroup() as tasks:
+            finished = tasks.create_task(process.wait())
+            copied = asyncio.wrap_future(transfer)
+            # SSH may finish first; run_session still owns the archive's
+            # concurrent Future, so do not cancel it or print its late error.
+            copied.add_done_callback(lambda future: None if future.cancelled() else future.exception())
             try:
-                status = process.wait(timeout=.2)
-            except sp.TimeoutExpired:
-                continue
-            return status
-        _, notified = transfer.result()
-        # Otherwise the remote runner could wait for a marker that cannot arrive.
-        if not notified and process.poll() is None:
-            return 255
-        return process.wait()
+                await asyncio.wait((finished, copied), return_when=asyncio.FIRST_COMPLETED)
+                if process.returncode is None and not copied.result()[1]:
+                    return 255
+                return await finished
+            finally:
+                finished.cancel()
     finally:
-        if process.poll() is None:
+        if process.returncode is None:
             if on_interrupt is not None:
                 on_interrupt()
-            with suppress(ProcessLookupError):
-                process.terminate()
-            try:
-                process.wait(timeout=1)
-            except sp.TimeoutExpired:
-                with suppress(ProcessLookupError):
-                    process.kill()
-                with suppress(sp.TimeoutExpired):
-                    process.wait(timeout=1)
+            await finish_ssh_cleanup(terminate_ssh(process))
 
 
 def show_remote_handoff(color):
@@ -332,7 +348,7 @@ def control_master_unavailable(log):
                for line in log.splitlines())
 
 
-def call_command_ssh(argv, log_path, transfer, owner, *, terminal=False, on_wait_cancel=None):
+async def call_command_ssh(argv, log_path, transfer, owner, *, terminal=False, on_wait_cancel=None):
     status = None
     interrupted = False
 
@@ -345,18 +361,18 @@ def call_command_ssh(argv, log_path, transfer, owner, *, terminal=False, on_wait
         for pause in (1, 2, None):
             log_path.unlink(missing_ok=True)
             status = None
-            status = (call_with_upload(argv, transfer, on_interrupt=interrupt_terminal) if transfer else sp.call(argv))
+            status = await call_with_upload(argv, transfer, on_interrupt=interrupt_terminal)
             log = log_tail(log_path) if status == 255 else b""
             refused = session_open_refused(log)
-            if not refused or owner is None or pause is None or owner.poll() is not None:
+            if not refused or owner is None or pause is None or owner.returncode is not None:
                 return status, log, refused
             try:
-                sleep(pause)
-            except KeyboardInterrupt:
+                await asyncio.sleep(pause)
+            except (KeyboardInterrupt, asyncio.CancelledError):
                 if on_wait_cancel:
                     on_wait_cancel()
                 raise
-            if owner.poll() is not None:
+            if owner.returncode is not None:
                 return status, log, refused
 
 
@@ -533,80 +549,49 @@ def log_tail(path):
         return b""
 
 
-def feed_staging(stream, data):
-    with stream:
+async def read_setup_summary(path, labels, color, before_rows=None):
+    while True:
         try:
-            stream.write(data)
-        except BrokenPipeError:
-            pass
-
-
-def read_setup_summary(path, stop, labels, color, before_rows=None):
-    while not stop.is_set():
-        try:
-            with socket.socket(socket.AF_UNIX) as peer:
-                peer.settimeout(.25)
-                peer.connect(path)
-                buffer = bytearray()
-                while not stop.is_set():
-                    try:
-                        data = peer.recv(65536)
-                    except TimeoutError:
-                        continue
-                    if not data:
-                        break  # The remote listener may not be up yet.
-                    buffer.extend(data)
-                    if len(buffer) > ssh_pipeline.CONTROL_LIMIT:
-                        return
-                    if buffer.endswith(b"\n"):
-                        rows = json.loads(buffer)
-                        if not isinstance(rows, list) or any(
-                            not isinstance(row, list) or len(row) != 4 or type(row[0]) is not int or row[0] not in (0, 2)
-                            or not isinstance(row[1], str)
-                            or any(type(n) not in (int, float) or not math.isfinite(n) for n in row[2:])
-                            or row[2] > row[3] for row in rows
-                        ):
-                            return
-                        try:
-                            if before_rows is not None:
-                                before_rows()
-                            completed_steps(rows, labels, color)
-                        finally:
-                            peer.sendall(b"1")
-                        return
-        except (OSError, OverflowError, ValueError):
-            pass
-        stop.wait(.12)
+            stream, peer = await asyncio.open_unix_connection(path, limit=ssh_pipeline.CONTROL_LIMIT)
+            try:
+                raw = await stream.readuntil(b"\n")
+                rows = json.loads(raw)
+                if not isinstance(rows, list) or any(
+                    not isinstance(row, list) or len(row) != 4 or type(row[0]) is not int or row[0] not in (0, 2)
+                    or not isinstance(row[1], str)
+                    or any(type(n) not in (int, float) or not math.isfinite(n) for n in row[2:])
+                    or row[2] > row[3] for row in rows
+                ):
+                    return
+                try:
+                    if before_rows is not None:
+                        before_rows()
+                    completed_steps(rows, labels, color)
+                finally:
+                    peer.write(b"1")
+                    await peer.drain()
+                return
+            finally:
+                peer.close()
+                await peer.wait_closed()
+        except asyncio.LimitOverrunError:
+            return
+        except (OSError, asyncio.IncompleteReadError, OverflowError, ValueError):
+            await asyncio.sleep(.12)
 
 
 async def wait_setup_listener(process):
-    loop = asyncio.get_running_loop()
-    fd = process.stdout.fileno()
-    pending = loop.create_future()
-    partial = b""
-
-    def read():
-        nonlocal partial
-        if pending.done():
-            return
-        try:
-            data = os.read(fd, 65536)
-            if not data:
-                pending.set_result(False)
-            else:
-                partial += data
-                if ssh_pipeline.SETUP_LISTENING in partial.splitlines(keepends=True):
-                    pending.set_result(True)
-                elif len(partial) > 65536:
-                    pending.set_result(False)
-        except OSError as exc:
-            pending.set_exception(exc)
-
-    loop.add_reader(fd, read)
+    total = 0
     try:
-        return await pending
-    finally:
-        loop.remove_reader(fd)
+        while line := await process.stdout.readline():
+            if line == ssh_pipeline.SETUP_LISTENING:
+                return True
+            total += len(line)
+            if total > 65536:
+                break
+    except ValueError:  # The subprocess stream's line limit was exceeded.
+        pass
+    return False
 
 
 def embedded_gate(protocol, render_source):
@@ -633,14 +618,14 @@ async def reverse_port(ssh, target, port):
     return int(value)
 
 
-def run_session(name, config, rclone_ini, known_hosts, command, forward, terminal, color, attempted, *,
+async def run_session(name, config, rclone_ini, known_hosts, command, forward, terminal, color, attempted, *,
                 copies=(), task_copies=None, store=None, debug=False, connect_label=CONNECTING, unclaimed=None, timings=False, finish_connect=None,
-                volumes=None, transfers=None, on_remote_exit=None):
+                volumes=None, transfers=None, on_remote_exit=None, check_interrupted=lambda: None):
     proxy, identity, public = ssh_options(name, store)
     target = "root@colab-runtime"
     drive_stage = "/dev/shm/oncolab-" + secrets.token_hex(12)
     render_source = tuple(inspect.getsource(item) for item in
-                          (format_duration, display_label, SetupTimeline, completed_steps, setup_summary_socket, progress))
+                          (format_duration, display_label, SetupTimeline, completed_steps, setup_summary_socket, progress_async, progress))
     remote = "\n".join((f"_ONCOLAB_DEBUG = {debug!r}", *render_source, inspect.getsource(diagnostics),
                         inspect.getsource(expand_profile_env), files("oncolab").joinpath("remote.py").read_text()))
     jobdir = drive_stage + "-job"
@@ -729,10 +714,11 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             staged_input = json.dumps(encoded_staging).encode() if staging else b""
     trust = (["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}"]
              if known_hosts else ["-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={os.devnull}"])
-    with (TemporaryDirectory(prefix="oc-", dir="/tmp") as tmp,
-          (nullcontext(transfers) if transfers is not None else ThreadPoolExecutor(3)) as transfers,
-          (TemporaryFile() if parallel else nullcontext()) as owner_errors,
-          ExitStack() as resources):
+    async with AsyncExitStack() as resources:
+        tmp = resources.enter_context(TemporaryDirectory(prefix="oc-", dir="/tmp"))
+        if transfers is None:
+            transfers = resources.enter_context(ThreadPoolExecutor(3))
+        owner_errors = resources.enter_context(TemporaryFile()) if parallel else None
         ssh = ["ssh", "-F", os.devnull, "-S", f"{tmp}/ssh", "-o", "LogLevel=ERROR", "-A" if forward else "-a"]
         # ControlPersist can hide ProxyCommand stderr before SSH exits,
         # including Colab's definitive authentication diagnostics.
@@ -748,7 +734,6 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             connect_options.extend(("-o", "ExitOnForwardFailure=yes"))
         if endpoint:
             connect_options.extend(("-L", f"{endpoint}:{jobdir}/stdin.sock"))
-        summary_stop = Event()
         summary_reader = None
         local_summary = f"{tmp}/summary.sock" if summary_path else None
         if local_summary:
@@ -777,6 +762,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
             pending = []  # The setup owner directly claims its staged files.
         master_closed = False
         owner = None
+        owner_transport = None
 
         channels = CopyChannels() if sources or groups else None
         channel_options = {"channels": channels} if channels else {}
@@ -807,23 +793,23 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 except (OSError, sp.TimeoutExpired):
                     pass
 
-        def reap_owner():
-            if owner is not None:
-                try:
-                    owner.wait(timeout=5)
-                except sp.TimeoutExpired:
+        async def reap_owner():
+            if owner is None:
+                return
+            try:
+                await asyncio.wait_for(owner.communicate(), timeout=5)
+            except TimeoutError:
+                with suppress(ProcessLookupError):
                     owner.kill()
-                    owner.wait()
-                finally:
-                    owner.stdout.close()
+            finally:
+                owner_transport.close()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(owner.wait(), timeout=1)
 
-        def stop_summary():
-            summary_stop.set()
-            if summary_reader is not None:
-                summary_reader.join(.3)
+        async def close_owner():
+            await finish_ssh_cleanup(reap_owner())
 
-        resources.callback(stop_summary)
-        resources.callback(reap_owner)
+        resources.push_async_callback(close_owner)
         resources.callback(close_master)
 
         def stop_transfers():
@@ -846,6 +832,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         owner_log = Path(tmp) / "owner-ssh.log"
 
         def dispatch():
+            check_interrupted()
             # A signal can interrupt either subprocess launch or cleanup.
             # Preserve possibly dirty local caches before remote work starts.
             if volumes:
@@ -858,22 +845,26 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 volumes.dispatched = False
 
         async def start_owner():
-            nonlocal owner
+            nonlocal owner, owner_transport
             # The first exec publishes its socket; setup can then overlap the
             # config transfer and the second exec as before.
             dispatch()
             owner_code = shlex.join([*python, remote, drive_stage, str(int(color)), json.dumps(config)])
             try:
-                owner = sp.Popen(
-                    [*ssh, "-E", str(owner_log), "-T", "-o", "ProxyCommand=false",
-                     "-o", "ControlMaster=no", "-o", "IgnoreUnknown=LogVerbose",
-                     "-o", "LogVerbose=*:mux_client_request_session():*,*:muxclient():*", target, owner_code],
+                loop = asyncio.get_running_loop()
+                owner_transport, protocol = await loop.subprocess_exec(
+                    lambda: asyncio.subprocess.SubprocessStreamProtocol(limit=64 * 1024, loop=loop),
+                    *ssh, "-E", str(owner_log), "-T", "-o", "ProxyCommand=false",
+                    "-o", "ControlMaster=no", "-o", "IgnoreUnknown=LogVerbose",
+                    "-o", "LogVerbose=*:mux_client_request_session():*,*:muxclient():*", target, owner_code,
                     stdin=sp.PIPE, stdout=sp.PIPE, stderr=owner_errors,
                 )
             except OSError:
                 refuse_dispatch()
                 raise
-            transfers.submit(feed_staging, owner.stdin, staged_input)
+            owner = asyncio.subprocess.Process(owner_transport, protocol, loop)
+            owner.stdin.write(staged_input)
+            owner.stdin.close()
             try:
                 async with asyncio.timeout(45):
                     return await wait_setup_listener(owner)
@@ -882,6 +873,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
 
         async def connect_and_prepare():
             connected = await connect()
+            check_interrupted()
             if connected.returncode:
                 return connected, False
             if volumes:
@@ -894,8 +886,9 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
         try:
             connect_started = monotonic()
             with without_echo(terminal_connect):
-                connected, ready = run_step(connect_label, connect_and_prepare, terminal_connect, color,
+                connected, ready = await run_step(connect_label, connect_and_prepare, terminal_connect, color,
                                             labels=labels, started_at=connect_started)
+            check_interrupted()
             if connected.returncode:
                 if connected.returncode in (-SIGINT, 130):
                     raise KeyboardInterrupt
@@ -912,13 +905,14 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 if not terminal_connect:
                     # Native prompts own the terminal during authentication.
                     # Once they are done, continue the same SSH phase.
-                    ready = run_step(connect_label, start_owner, live_payload, color,
+                    ready = await run_step(connect_label, start_owner, live_payload, color,
                                      labels=labels, started_at=connect_started)
+                check_interrupted()
                 if not ready:
                     log = log_tail(owner_log)
                     try:
-                        status = owner.wait(timeout=1)
-                    except sp.TimeoutExpired:
+                        status = await asyncio.wait_for(owner.wait(), timeout=1)
+                    except TimeoutError:
                         status = None
                     if session_open_refused(log) or (status == 255 and control_master_unavailable(log)):
                         refuse_dispatch()
@@ -950,9 +944,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
 
             handoff = live_payload and show_remote_handoff(color)
             if local_summary:
-                summary_reader = Thread(target=read_setup_summary,
-                                        args=(local_summary, summary_stop, labels, color, serial_connected), daemon=True)
-                summary_reader.start()
+                summary_reader = asyncio.create_task(read_setup_summary(local_summary, labels, color, serial_connected))
             if parallel:
                 if handoff:
                     command_plan["terminal_handoff"] = STARTING_RUNNER
@@ -987,7 +979,7 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                                   "-o", "LogVerbose=*:mux_client_request_session():*,*:muxclient():*"]
             argv = [*ssh, *mux_status_logging, "-E", str(ssh_log), "-o", "ProxyCommand=false",
                     "-o", "ControlMaster=no", tty, target, payload]
-            status, ssh_error, refused = call_command_ssh(
+            status, ssh_error, refused = await call_command_ssh(
                 argv, ssh_log, transfer, owner, terminal=tty == "-t",
                 on_wait_cancel=erase_remote_handoff if handoff else None,
             )
@@ -1009,8 +1001,8 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 try:
                     # A rejected payload can't join the gate. Let the owner
                     # time out and clean up before closing its transport.
-                    owner_status = owner.wait(timeout=25 if refused else 2)
-                except sp.TimeoutExpired:
+                    owner_status = await asyncio.wait_for(owner.wait(), timeout=25 if refused else 2)
+                except TimeoutError:
                     owner_status = None
                 remote_exit = remote_exit and owner_status == status
                 if owner_status != status and status != 130:
@@ -1029,12 +1021,12 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 stop_transfers()
                 return status
             if transfer:
-                error, _ = transfer.result()
+                error, _ = await asyncio.wrap_future(transfer)
                 if error:
                     status = status or 1
             if task_upload:
                 try:
-                    transfer_errors = task_upload.result(timeout=3)
+                    transfer_errors = await asyncio.wait_for(asyncio.wrap_future(task_upload), timeout=3)
                 except TimeoutError:
                     # Local filesystem I/O may outlive a cancelled SSH copy.
                     stop_transfers()
@@ -1046,7 +1038,10 @@ def run_session(name, config, rclone_ini, known_hosts, command, forward, termina
                 status = status or 125
             return status
         finally:
-            summary_stop.set()
+            if summary_reader is not None:
+                summary_reader.cancel()
+                with suppress(asyncio.CancelledError):
+                    await summary_reader
             if volumes:
                 volumes.close_mount_admission()
             if channels:
@@ -1277,8 +1272,8 @@ def command_line(parser, args, command):
             return 1
 
 
-def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups, terminal, color, store, attempted,
-              *, volumes=None, transfers=None, on_remote_exit=None):
+async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups, terminal, color, store, attempted,
+              *, volumes=None, transfers=None, on_remote_exit=None, check_interrupted=lambda: None):
     labels = preparation_labels(config, bool(copies))
     unclaimed = set()
     connection = AllocationLabel()
@@ -1286,32 +1281,29 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
     number = 0
     started = monotonic()
     settled = False
-    timing_lock = Lock()
 
     def finish_connect(ok, ended=None):
         nonlocal settled
-        if not args.timings:
-            return
-        with timing_lock:
-            if not settled:
-                settled = True
-                completed_steps([(0, CONNECTING, started, monotonic() if ended is None else ended)],
-                                labels, color, failed=not ok)
+        if args.timings and not settled:
+            settled = True
+            completed_steps([(0, CONNECTING, started, monotonic() if ended is None else ended)],
+                            labels, color, failed=not ok)
 
     try:
         while True:
+            check_interrupted()
             number += 1
             count = f"{number}/{args.attempts}" if args.attempts else str(number)
             prefix = f"SSH · attempt {count}"
             connection.state = (CONNECTING, "", None, prefix)
             try:
-                return run_session(name, config, ini, known_hosts, command,
+                return await run_session(name, config, ini, known_hosts, command,
                                    args.forward_agent, terminal, color, attempted, copies=copies,
                                    store=store, debug=args.debug, task_copies=task_groups,
                                    connect_label=connection, unclaimed=unclaimed, timings=args.timings, finish_connect=finish_connect,
                                    **({"volumes": volumes} if volumes else {}),
                                    **({"transfers": transfers} if transfers is not None else {}),
-                                   on_remote_exit=on_remote_exit)
+                                   on_remote_exit=on_remote_exit, check_interrupted=check_interrupted)
             except SSHBootstrapError as exc:
                 if attempted.is_set():
                     raise
@@ -1328,41 +1320,50 @@ def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups
                         await asyncio.sleep(delay)
 
                     with without_echo(terminal):
-                        run_step(wait, backoff, terminal, color, labels=labels)
+                        await run_step(wait, backoff, terminal, color, labels=labels)
     finally:
         finish_connect(False)
 
 
 def execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *, volumes=None):
+    return asyncio.run(execute_async(args, command, config, ini, known_hosts, copies, task_groups,
+                                     terminal, color, store, volumes=volumes))
+
+
+async def execute_async(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *, volumes=None):
     vm = VMSession(store, color, debug=args.debug)
     attempted = Event()
     # Stop the VM before joining local I/O that SSH cancellation cannot wake.
-    with ThreadPoolExecutor(3) as transfers, vm:
-        try:
+    with ThreadPoolExecutor(3) as transfers:
+        async with vm:
             try:
-                name, status = allocate(args, terminal, color, store, preparation_labels(config, bool(copies)))
-                if name:
-                    vm.capture()
-                    status = retry_ssh(name, args, config, ini, known_hosts, command, copies,
-                                       task_groups, terminal, color, store, attempted, transfers=transfers, on_remote_exit=vm.finish,
-                                       **({"volumes": volumes} if volumes else {}))
-                    if attempted.is_set() and status < 0:
-                        write_diagnostic(outcome("SSH outcome unconfirmed",
-                                                 "The remote command may have run; it was not retried.", color=color))
-            except (AllocationError, OSError) as exc:
-                write_diagnostic(outcome("Could not start session", str(exc), color=color))
-                status = 1
-            except Exception as exc:
-                write_diagnostic(outcome("oncolab failed", "Unexpected internal error. Use --debug for details.", color=color))
-                if args.debug:
-                    debug_internal(exc)
-                status = 1
-        except KeyboardInterrupt:
-            cancel_footer(False, color)
-            status = 130
-        finally:
-            # Defer new signals before Python enters the outer __exit__.
-            vm.closing = True
+                try:
+                    vm.check_interrupted()
+                    name, status = await allocate(args, terminal, color, store, preparation_labels(config, bool(copies)))
+                    if name:
+                        vm.check_interrupted()
+                        vm.capture()
+                        status = await retry_ssh(name, args, config, ini, known_hosts, command, copies,
+                                           task_groups, terminal, color, store, attempted, transfers=transfers, on_remote_exit=vm.finish,
+                                           check_interrupted=vm.check_interrupted,
+                                           **({"volumes": volumes} if volumes else {}))
+                        if attempted.is_set() and status < 0:
+                            write_diagnostic(outcome("SSH outcome unconfirmed",
+                                                     "The remote command may have run; it was not retried.", color=color))
+                except (AllocationError, OSError) as exc:
+                    write_diagnostic(outcome("Could not start session", str(exc), color=color))
+                    status = 1
+                except Exception as exc:
+                    write_diagnostic(outcome("oncolab failed", "Unexpected internal error. Use --debug for details.", color=color))
+                    if args.debug:
+                        debug_internal(exc)
+                    status = 1
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                cancel_footer(False, color)
+                status = 130
+            finally:
+                # Defer new signals before Python enters the outer __aexit__.
+                vm.closing = True
     if vm.termination_signal is not None:
         return 128 + vm.termination_signal
     if vm.unconfirmed:

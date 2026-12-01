@@ -220,8 +220,8 @@ def setup_summary_socket(path):
                 os.unlink(path)
 
 
-def progress(work, live, color, *, capture=False, labels=(), timed=True, idle=None, takeover=None,
-             setup=False, timings=False, summary_path=None):
+async def progress_async(work, live, color, *, capture=False, labels=(), timed=True, idle=None, takeover=None,
+                         setup=False, timings=False, summary_path=None):
     import asyncio
     import os
     from contextlib import ExitStack, contextmanager, suppress
@@ -512,7 +512,7 @@ def progress(work, live, color, *, capture=False, labels=(), timed=True, idle=No
         run.reserve = reserve
         if setup:
             run.setup_event = setup_event
-        result = asyncio.run(work(run))
+        result = await work(run)
         stack.close()
         if timings and timeline is not None and timeline.status == 0:
             rows = timeline.rows(True)
@@ -523,14 +523,14 @@ def progress(work, live, color, *, capture=False, labels=(), timed=True, idle=No
         return result
 
 
-def run_step(label, command, live, color, *, labels=(), timed=True, started_at=None):
+def progress(*args, **kwargs):
     import asyncio
-    from .async_scope import run_interruptible
 
+    return asyncio.run(progress_async(*args, **kwargs))
+
+
+async def run_step(label, command, live, color, *, labels=(), timed=True, started_at=None):
     async def step(run):
-        return await run_interruptible(lambda: run(label, command, started_at=started_at))
+        return await run(label, command, started_at=started_at)
 
-    try:
-        return progress(step, live, color, labels=labels, timed=timed)
-    except asyncio.CancelledError:
-        raise KeyboardInterrupt from None
+    return await progress_async(step, live, color, labels=labels, timed=timed)

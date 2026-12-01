@@ -735,11 +735,11 @@ target = "/mnt/work"
 
                 with (patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
                       patch.object(cli, "bootstrap_ssh", side_effect=lambda argv, data: run(argv, input=data)),
-                      patch.object(cli.sp, "run", side_effect=run), patch.object(cli.sp, "call", return_value=255),
+                      patch.object(cli.sp, "run", side_effect=run), patch.object(cli, "call_with_upload", return_value=255),
                       patch("sys.stderr", new_callable=io.StringIO) as stderr):
-                    result = cli.run_session("failed-session", {"setup": {}, "env": {"TEST_SECRET": "fixture"}},
+                    result = asyncio.run(cli.run_session("failed-session", {"setup": {}, "env": {"TEST_SECRET": "fixture"}},
                                              b"private", None,
-                                             ["true"], False, False, False, Event())
+                                             ["true"], False, False, False, Event()))
                 self.assertEqual(result, 255)
                 self.assertEqual(operations[1:], ["recover", "close"])
                 self.assertEqual(stderr.getvalue(), '')
@@ -765,7 +765,7 @@ target = "/mnt/work"
               patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
               patch.object(cli, "bootstrap_ssh", side_effect=lambda argv, data: ssh(argv, input=data)),
               patch.object(cli.sp, "run", side_effect=ssh),
-              patch.object(cli.sp, "call", return_value=0) as run_payload,
+              patch.object(cli, "call_with_upload", return_value=0) as run_payload,
               patch("sys.stderr", new_callable=io.StringIO) as stderr):
             self.assertEqual(cli.main(), 0)
         allocate.assert_called_once()
@@ -832,7 +832,7 @@ target = "/mnt/work"
                   patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
                   patch.object(cli, "bootstrap_ssh", side_effect=lambda argv, data: run(argv, input=data)),
                   patch.object(cli.sp, "run", side_effect=run),
-                  patch.object(cli.sp, "call", side_effect=lambda argv: run(argv).returncode),
+                  patch.object(cli, "call_with_upload", side_effect=lambda argv, *_args, **_kwargs: run(argv).returncode),
                   patch("sys.stderr", new_callable=io.StringIO) as stderr):
                 self.assertEqual(cli.main(), 0)
             self.assertNotIn("SECRET_FIXTURE", stderr.getvalue())
@@ -1001,7 +1001,7 @@ target = "/mnt/work"
                 store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
                 dispatched = []
 
-                def retry(*args, **kwargs):
+                async def retry(*args, **kwargs):
                     async def connected():
                         signal.raise_signal(number)
                         try:
@@ -1010,7 +1010,8 @@ target = "/mnt/work"
                             pass  # A nested wait can consume cancellation on Python 3.11.
                         return True
 
-                    cli.run_step("Connecting", connected, False, False)
+                    await cli.run_step("Connecting", connected, False, False)
+                    kwargs["check_interrupted"]()
                     dispatched.append(True)
                     return 0
 
@@ -1035,7 +1036,7 @@ target = "/mnt/work"
 
                 def signal_at_exit(frame, event, _):
                     nonlocal delivered
-                    if event == "call" and frame.f_code is cli.VMSession.__exit__.__code__ and not delivered:
+                    if event == "call" and frame.f_code is cli.VMSession.__aexit__.__code__ and not delivered:
                         delivered = True
                         signal.raise_signal(number)
                     return None
@@ -1085,7 +1086,7 @@ target = "/mnt/work"
               patch.object(cli, "terminal_settings", return_value=nullcontext((None, None))),
               patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)),
               patch.object(cli, "call_command_ssh", return_value=(0, b"", False)) as launch):
-            self.assertEqual(cli.run_session("test", config, None, None, ["true"], False, True, False, Event()), 0)
+            self.assertEqual(asyncio.run(cli.run_session("test", config, None, None, ["true"], False, True, False, Event())), 0)
         handoff.assert_called_once()
         arguments = shlex.split(launch.call_args.args[0][-1])
         self.assertNotIn("terminal_handoff", json.loads(arguments[-2]))

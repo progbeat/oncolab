@@ -1,3 +1,4 @@
+import asyncio
 import errno
 import inspect
 import io
@@ -18,7 +19,7 @@ from unittest.mock import Mock, patch
 from oncolab import ssh_pipeline
 from oncolab.cli import call_command_ssh, embedded_gate
 from oncolab.duration import format_duration
-from oncolab.progress import SetupTimeline, completed_steps, display_label, progress, setup_summary_socket
+from oncolab.progress import SetupTimeline, completed_steps, display_label, progress, progress_async, setup_summary_socket
 from oncolab.remote import run_teardown
 from oncolab.ssh_pipeline import SETUP_LISTENING, packet
 
@@ -132,7 +133,7 @@ class ParallelSSH(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "ssh.log"
             owner = Mock()
-            owner.poll.return_value = None
+            owner.returncode = None
             for cases, expected, waits in (
                 ([(255, refused), (255, refused), (0, None)], (0, b"", False), [1, 2]),
                 ([(255, refused)] * 3, (255, refused, True), [1, 2]),
@@ -143,15 +144,15 @@ class ParallelSSH(unittest.TestCase):
                 with self.subTest(cases=cases):
                     reports = iter(cases)
 
-                    def run(argv):
+                    def run(argv, *_args, **_kwargs):
                         self.assertFalse(log.exists())
                         status, diagnostic = next(reports)
                         if diagnostic is not None:
                             log.write_bytes(diagnostic)
                         return status
 
-                    with patch("oncolab.cli.sp.call", side_effect=run) as ssh, patch("oncolab.cli.sleep") as sleep:
-                        self.assertEqual(call_command_ssh(["ssh"], log, None, owner), expected)
+                    with patch("oncolab.cli.call_with_upload", side_effect=run) as ssh, patch("oncolab.cli.asyncio.sleep", new_callable=unittest.mock.AsyncMock) as sleep:
+                        self.assertEqual(asyncio.run(call_command_ssh(["ssh"], log, None, owner)), expected)
                         self.assertEqual(ssh.call_count, len(cases))
                         self.assertEqual([args[0] for args, _ in sleep.call_args_list], waits)
 
@@ -520,7 +521,7 @@ print("teardown finished", flush=True)
                         'assert "ONCOLAB_MOUNT_WORK" not in os.environ'
                     )
                 gate = embedded_gate(inspect.getsource(ssh_pipeline),
-                                     tuple(inspect.getsource(fn) for fn in (format_duration, display_label, SetupTimeline, completed_steps, setup_summary_socket, progress)))
+                                     tuple(inspect.getsource(fn) for fn in (format_duration, display_label, SetupTimeline, completed_steps, setup_summary_socket, progress_async, progress)))
                 command = ["/bin/sh", "-c", 'test "$PYTHONHOME" = /nonexistent && cat; exit 255'] if native_env else [
                     sys.executable, "-c", spawn]
                 if cancel_owner:
