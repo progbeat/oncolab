@@ -540,8 +540,7 @@ async def upload_tasks(ssh, target, jobdir, groups, endpoint=None, *, debug=Fals
     async def report_failure(error):
         if channels:
             channels.record_failure(error)
-        await write_diagnostic_async(outcome("Copy failed", error))
-        if channels:
+        if await write_diagnostic_async(outcome("Copy failed", error)) and channels:
             channels.reported(error)
 
     # A service can wait on another input stream. Keep stream workers

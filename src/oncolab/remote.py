@@ -676,6 +676,32 @@ async def active_setup(setup, roots, environment):
 
 async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
     lifecycle = lifecycle or Lifecycle()
+    reports = asyncio.Queue()
+
+    async def write_reports():
+        while (transcript := await reports.get()) is not None:
+            for data in transcript:
+                await lifecycle.write_setup_output(data)
+
+    writer = asyncio.create_task(write_reports())
+    try:
+        try:
+            result = await run_setup_jobs(run, plan, drive, lifecycle, drive_config, reports.put_nowait)
+        except Exception:
+            # A normal setup error doesn't erase completed reports. Task
+            # cancellation bypasses this drain and stops the writer instead.
+            reports.put_nowait(None)
+            await asyncio.gather(writer, return_exceptions=True)
+            raise
+        reports.put_nowait(None)
+        await writer
+        return result
+    finally:
+        writer.cancel()
+        await asyncio.gather(writer, return_exceptions=True)
+
+
+async def run_setup_jobs(run, plan, drive, lifecycle, drive_config, report):
     tasks = {}
     setup_event = getattr(run, "setup_event", None)
 
@@ -705,21 +731,21 @@ async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
                 if setup_event:
                     setup_event("setup-done", name, time.monotonic(), status)
             if status:
+                transcript = []
                 if name in ("fuse", "rclone"):
                     # Built-in installers are managed commands, not profile
                     # hooks. Their free-form output may contain internal traces.
                     if plan.get("debug"):
                         text = b"\n".join((result.stdout or b"", result.stderr or b"")).decode(errors="replace")
-                        for detail in safe_subprocess_details(text):
-                            await lifecycle.write_setup_output(detail)
+                        transcript.extend(safe_subprocess_details(text))
                 else:
-                    if result.stdout:
-                        await lifecycle.write_setup_output(result.stdout)
-                    if result.stderr:
-                        await lifecycle.write_setup_output(result.stderr)
+                    transcript.extend(data for data in (result.stdout, result.stderr) if data)
                 if name != "copy":  # The local transfer reports its concrete error.
-                    await lifecycle.write_setup_output(remote_outcome("Setup failed",
-                                                                f"{description} (exit {result.returncode})."))
+                    transcript.append(remote_outcome("Setup failed", f"{description} (exit {result.returncode})."))
+                # Publishing the result to its dependents never waits for
+                # this or another job's diagnostic output.
+                if transcript:
+                    report(transcript)
                 return result.returncode
             return 0
         tasks[name] = asyncio.create_task(execute())
@@ -874,9 +900,9 @@ async def setup_all(run, plan, drive, lifecycle=None, drive_config=None):
                         except RuntimeError:
                             if not (any(mount_results) or lifecycle.interrupted):
                                 raise
-                            await lifecycle.write_setup_output(remote_outcome(
+                            report([remote_outcome(
                                 "Drive cleanup incomplete", "Could not detach rclone from its staging path.",
-                            ))
+                            )])
             finally:
                 drive.seal()
             if setup_event:

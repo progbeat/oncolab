@@ -489,6 +489,116 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(remote.setup_all(run, {"setup": setup}, None), 1), 0)
         self.assertEqual(finishes[-1], "last")
 
+    async def test_concurrent_setup_failures_keep_each_jobs_diagnostics_together(self):
+        output = []
+        lifecycle = remote.Lifecycle()
+
+        async def sink(data):
+            output.append(data)
+            await asyncio.sleep(0)
+
+        async def run(label, _):
+            return subprocess.CompletedProcess([], 7, label.encode() + b" stdout", label.encode() + b" stderr")
+
+        lifecycle.setup_sink = sink
+        setup = {name: {"description": name, "argv": ["true"], "needs": []} for name in ("left", "right")}
+        self.assertEqual(await remote.setup_all(run, {"setup": setup}, None, lifecycle), 7)
+        self.assertEqual(len(output), 6)
+        for name, offset in ((output[0].split()[0], 0), (output[3].split()[0], 3)):
+            self.assertEqual(output[offset:offset + 2], [name + b" stdout", name + b" stderr"])
+            self.assertIn(name.decode(), output[offset + 2])
+        self.assertNotEqual(output[0], output[3])
+
+    async def test_setup_exception_does_not_erase_another_jobs_report(self):
+        lifecycle = remote.Lifecycle()
+        writing = asyncio.Event()
+        output = []
+
+        async def sink(data):
+            writing.set()
+            await asyncio.sleep(.02)
+            output.append(data)
+
+        async def run(label, _command):
+            if label == "failed":
+                return subprocess.CompletedProcess([], 7, b"job stdout", b"job stderr")
+            await writing.wait()
+            raise FileNotFoundError("second command")
+
+        lifecycle.setup_sink = sink
+        setup = {name: {"description": name, "argv": ["true"], "needs": []} for name in ("failed", "missing")}
+        with self.assertRaisesRegex(FileNotFoundError, "second command"):
+            await remote.setup_all(run, {"setup": setup}, None, lifecycle)
+        self.assertEqual(output[:2], [b"job stdout", b"job stderr"])
+        self.assertIn("failed (exit 7).", output[2])
+
+    async def test_drive_cancellation_seals_config_despite_a_stalled_job_report(self):
+        lifecycle = remote.Lifecycle()
+        writing, daemon_started, peer_started, peer_cancelled = (asyncio.Event() for _ in range(4))
+
+        async def stalled_report(data):
+            if data == b"job output":
+                writing.set()
+                await asyncio.Future()
+
+        async def start_drive():
+            daemon_started.set()
+            await asyncio.Future()
+
+        async def run(label, command):
+            if label == "noisy":
+                return subprocess.CompletedProcess([], 7, b"job output", None)
+            if label == "peer":
+                peer_started.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    peer_cancelled.set()
+            if label == "Starting Drive mounts…":
+                return await command()
+
+        lifecycle.setup_sink = stalled_report
+        drive = Mock(start=AsyncMock(side_effect=start_drive),
+                     rc=AsyncMock(side_effect=RuntimeError("rclone stopped")))
+        drive.socket.exists.return_value = True
+        setup = {name: {"description": name, "argv": ["true"], "needs": []} for name in ("noisy", "peer")}
+        plan = {"setup": setup, "mounts": {"mounts.work": {"target": "/unused"}}}
+        async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+            prepare = tasks.create_task(lifecycle.prepare(run, plan, drive))
+            await asyncio.gather(writing.wait(), daemon_started.wait(), peer_started.wait())
+            lifecycle.interrupt(signal.SIGTERM, None)
+            self.assertEqual(await prepare, 128 + signal.SIGTERM)
+        self.assertTrue(peer_cancelled.is_set())
+        drive.seal.assert_called_once()
+
+    async def test_drive_failure_seals_config_before_unrelated_diagnostics_drain(self):
+        lifecycle = remote.Lifecycle()
+        writing, drained, sealed = (asyncio.Event() for _ in range(3))
+
+        async def stalled_report(data):
+            if data == b"job output":
+                writing.set()
+                await drained.wait()
+
+        async def run(label, _command):
+            if label == "noisy":
+                return subprocess.CompletedProcess([], 7, b"job output", None)
+            if label == "Preparing FUSE…":
+                await writing.wait()
+                return subprocess.CompletedProcess([], 3)
+
+        lifecycle.setup_sink = stalled_report
+        drive = Mock(seal=sealed.set)
+        drive.socket.exists.return_value = False
+        plan = {"setup": {"noisy": {"description": "noisy", "argv": ["true"], "needs": []}},
+                "mounts": {"mounts.work": {"target": "/unused"}}}
+        async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+            prepare = tasks.create_task(lifecycle.prepare(run, plan, drive))
+            await sealed.wait()
+            self.assertFalse(prepare.done(), "setup should still drain diagnostics")
+            drained.set()
+            self.assertEqual(await prepare, 3)
+
     async def test_unmount_failure_does_not_kill_daemon(self):
         with tempfile.TemporaryDirectory() as tmp:
             drive = remote.DriveMounts(tmp)
@@ -1239,7 +1349,7 @@ target = "/mnt/work"
     def test_one_failed_stream_is_not_hidden_by_another_pending_stream(self):
         from contextlib import nullcontext
 
-        async def check(reply_pending):
+        async def check(reply_pending, blocked_diagnostic):
             blocked, unblock = Event(), Event()
             reported = asyncio.Event()
             loop = asyncio.get_running_loop()
@@ -1247,6 +1357,7 @@ target = "/mnt/work"
             output.feed_data(b"task-0-input\ntask-1-input\n")
             output.feed_eof()
             messages = []
+            diagnostic_attempts = 0
             broker = Mock(stdout=output, returncode=0, wait=AsyncMock(return_value=0))
 
             def stream(_endpoint, _key, source, **_kwargs):
@@ -1261,9 +1372,15 @@ target = "/mnt/work"
                 return None, True
 
             async def report(message, **_kwargs):
-                if "fixture read failed" in message:
-                    messages.append(message)
-                    reported.set()
+                nonlocal diagnostic_attempts
+                if "fixture read failed" not in message:
+                    return True
+                diagnostic_attempts += 1
+                reported.set()
+                if blocked_diagnostic and diagnostic_attempts == 1:
+                    return False
+                messages.append(message)
+                return True
 
             async def payload(*args, **kwargs):
                 await asyncio.wait_for(reported.wait(), 2)
@@ -1291,9 +1408,9 @@ target = "/mnt/work"
             finished.assert_not_called()
             self.assertEqual(len(messages), 1)
 
-        for pending in (False, True):
-            with self.subTest(reply_pending=pending):
-                asyncio.run(check(pending))
+        for pending, blocked in ((False, False), (True, False), (False, True)):
+            with self.subTest(reply_pending=pending, blocked_diagnostic=blocked):
+                asyncio.run(check(pending, blocked))
 
     def test_local_copy_timeout_does_not_mark_normal_release(self):
         async def pending_upload(*args, **kwargs):
