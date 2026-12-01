@@ -389,6 +389,15 @@ class Teardown(unittest.TestCase):
                 cleanup.assert_not_called()
                 self.release.assert_called_once()
 
+    def test_failed_teardown_leaves_ssh_time_to_drain_command_output(self):
+        plan = {"entrypoint": [], "mounts": {}, "setup": {}, "workdir": "/"}
+        argv = ["remote.py", "/unused", "0", json.dumps(plan), "/bin/sh", "-c", "exit 7"]
+        with (patch("sys.argv", argv), patch.dict(os.environ), patch.object(remote, "enter_workdir"),
+              patch.object(remote.Lifecycle, "cleanup", return_value=False),
+              tempfile.TemporaryFile(mode="w+") as stderr, patch("sys.stderr", stderr)):
+            self.assertEqual(remote.main(), 125)
+        self.release.assert_not_called()
+
     def test_shutdown_helper_failure_does_not_replace_command_exit(self):
         plan = {"entrypoint": [], "mounts": {}, "setup": {}, "workdir": "/"}
         argv = ["remote.py", "/unused", "0", json.dumps(plan), "/bin/sh", "-c", "exit 7"]
@@ -1098,20 +1107,24 @@ target = "/mnt/work"
                 signal.raise_signal(signal.SIGTERM)
                 if backup_failed:
                     raise OSError("could not launch background worker")
+                return 4321
 
             with (patch.object(cli, "allocate", return_value=("test", 0)),
                   patch.object(cli, "retry_ssh", side_effect=confirmed),
                   patch("oncolab.vm.check_release_in_background", side_effect=interrupted_backup),
-                  patch("oncolab.vm.stop_vm", return_value=0) as stop):
+                  patch("oncolab.vm.stop_vm", return_value=0) as stop,
+                  patch("oncolab.vm.waitpid", return_value=(4321, 0)) as wait):
                 result = cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None, (), {},
                                      False, False, store)
             self.assertEqual(result, 143)
             if backup_failed:
                 stop.assert_awaited_once_with("own-vm", "a" * 64)
+                wait.assert_not_called()
             else:
                 stop.assert_not_awaited()
+                wait.assert_called_once_with(4321, os.WNOHANG)
 
-    def test_local_failure_with_a_pending_archive_uses_only_foreground_release(self):
+    def test_release_with_a_pending_archive_has_one_owner(self):
         for late_exception in (False, True):
             with self.subTest(late_exception=late_exception):
                 self.check_release_before_archive_join(late_exception)
@@ -1147,13 +1160,25 @@ target = "/mnt/work"
                 release.set()
                 return 0
 
+            started_before_join = []
+
+            def backup_vm(*args):
+                started_before_join.append(not joining.is_set())
+                return 4321
+
+            def wait_for_backup(pid):
+                self.assertEqual(pid, 4321)
+                release.set()
+                return 0
+
             sender = Thread(target=interrupt_join)
             sender.start()
             try:
                 with (patch.object(cli, "ThreadPoolExecutor", JoiningPool),
                       patch.object(cli, "allocate", return_value=("test", 0)),
                       patch.object(cli, "retry_ssh", side_effect=confirmed),
-                      patch("oncolab.vm.check_release_in_background") as backup,
+                      patch("oncolab.vm.check_release_in_background", side_effect=backup_vm) as backup,
+                      patch("oncolab.vm.wait_for_backup", side_effect=wait_for_backup) as wait,
                       patch("oncolab.vm.stop_vm", side_effect=stop_vm) as stop,
                       patch("sys.stderr", new_callable=io.StringIO)):
                     result = cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None,
@@ -1163,8 +1188,53 @@ target = "/mnt/work"
                 sender.join()
             self.assertEqual(released_before_join, [True])
             self.assertEqual(result, 1 if late_exception else 130)
-            stop.assert_awaited_once_with("own-vm", "a" * 64)
-            backup.assert_not_called()
+            if late_exception:
+                stop.assert_awaited_once_with("own-vm", "a" * 64)
+                backup.assert_not_called()
+                wait.assert_not_awaited()
+            else:
+                self.assertEqual(started_before_join, [True])
+                backup.assert_called_once_with("own-vm", "a" * 64)
+                wait.assert_awaited_once_with(4321)
+                stop.assert_not_awaited()
+
+    def test_command_copy_reports_source_failure_before_a_stalled_receiver_finishes(self):
+        from contextlib import nullcontext
+
+        async def check(source):
+            waiting = asyncio.Event()
+            messages = []
+
+            async def wait_receiver():
+                waiting.set()
+                await asyncio.Future()
+
+            async def payload(*args, **kwargs):
+                await asyncio.wait_for(waiting.wait(), 2)
+                return 42, b"", False
+
+            async def report(message, **kwargs):
+                messages.append(message)
+
+            receiver = Mock(wait=AsyncMock(side_effect=wait_receiver))
+            config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
+            finished = Mock()
+            with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
+                  patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
+                  patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
+                  patch.object(cli, "ssh_cleanup", return_value=0),
+                  patch.object(cli, "call_command_ssh", side_effect=payload),
+                  patch.object(cli, "copy_process", return_value=nullcontext(receiver)),
+                  patch.object(cli, "write_diagnostic_async", side_effect=report)):
+                status = await cli.run_session("vm", config, None, None, ["true"], False, False, False,
+                                               Event(), copies=[(source, "/content/file")],
+                                               on_remote_exit=finished)
+            self.assertEqual(status, 42)
+            self.assertEqual(len([m for m in messages if "[Copy failed]" in m and source.name in m]), 1)
+            finished.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asyncio.run(check(Path(tmp) / "fixture-copy-missing"))
 
     def test_one_failed_stream_is_not_hidden_by_another_pending_stream(self):
         from contextlib import nullcontext

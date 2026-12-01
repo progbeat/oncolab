@@ -68,6 +68,35 @@ class Protocol(unittest.TestCase):
                 else:
                     stop.assert_not_called()
 
+    def test_background_release_cannot_confirm_absence_under_a_different_grant(self):
+        for grant in ("a" * 64, None):
+            with (self.subTest(grant=grant),
+                  patch.object(worker, "connect", return_value=(Mock(), None)),
+                  patch.object(worker, "release_grant", return_value="b" * 64),
+                  patch.object(worker.Allocation, "assignments", return_value={"unrelated-vm"}),
+                  patch.object(worker.Allocation, "stop") as stop):
+                status = worker.stop_owned_vm("fixture-vm", grant, only_if_assigned=True)
+                self.assertEqual(status, worker.STOP_NOT_VISIBLE)
+                stop.assert_not_called()
+
+    def test_background_release_keeps_pid_if_closing_credentials_fails(self):
+        with tempfile.TemporaryFile() as credentials:
+            class CloseError:
+                write = credentials.write
+                seek = credentials.seek
+                fileno = credentials.fileno
+                def __enter__(self):
+                    return self
+                def __exit__(self, *_):
+                    self.close()
+                def close(self):
+                    raise OSError("temporary credential close failed")
+            with (patch.object(vm, "TemporaryFile", return_value=CloseError()),
+                  patch.object(vm, "release_command", return_value=[sys.executable]),
+                  patch.object(vm, "spawn_with_fds", return_value=4321) as spawn):
+                self.assertEqual(vm.check_release_in_background("fixture-vm", "a" * 64), 4321)
+            spawn.assert_called_once()
+
     def test_detached_release_does_not_inherit_the_callers_extra_descriptors(self):
         from oncolab.processes import spawn_with_fds
 

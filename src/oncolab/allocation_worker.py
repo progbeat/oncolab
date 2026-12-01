@@ -446,7 +446,8 @@ def stop_owned_vm(endpoint, grant, *, only_if_assigned=False):
     # With a changed or missing grant, require positive evidence that
     # this exact VM is visible to these credentials before stopping it.
     try:
-        if only_if_assigned or not grant or release_grant(session) != grant:
+        same_account = bool(grant) and release_grant(session) == grant
+        if only_if_assigned or not same_account:
             # Authentication may finish late. Give ownership lookup its own
             # window, while reserving time for the stop and verification.
             now = monotonic()
@@ -460,7 +461,7 @@ def stop_owned_vm(endpoint, grant, *, only_if_assigned=False):
                 lambda budget: backend.assignments(timeout=min(2, budget)),
                 now + lookup_window)
             if endpoint not in assignments:
-                return 0 if only_if_assigned else STOP_NOT_VISIBLE
+                return 0 if only_if_assigned and same_account else STOP_NOT_VISIBLE
     except (Failure, OSError):
         return STOP_LOOKUP
     try:

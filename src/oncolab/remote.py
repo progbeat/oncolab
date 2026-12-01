@@ -1185,11 +1185,14 @@ def run_remote(runner):
         except (OSError, ValueError):
             pass
     shutdown_warning = None
-    # An unknown command state forbids teardown, not VM shutdown.
-    try:
-        queue_vm_release()
-    except OSError:
-        shutdown_warning = remote_outcome("VM shutdown could not start", "The VM may still be running.")
+    # A failed teardown after a confirmed command exit can still have
+    # payload output queued by SSH. Let the launcher recover after SSH
+    # drains it instead of starting a shutdown timer here.
+    if cleanup_ok or not command_stopped:
+        try:
+            queue_vm_release()
+        except OSError:
+            shutdown_warning = remote_outcome("VM shutdown could not start", "The VM may still be running.")
     if gate is not None:
         try:
             if gate.peer is not None:
