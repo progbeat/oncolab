@@ -497,7 +497,7 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
         async def still_running():
             await asyncio.Future()
 
-        child = Mock(returncode=None, wait=still_running)
+        child = Mock(returncode=None, wait=still_running, confirm_exec=AsyncMock())
         step = {"start": ["fixture"], "ready": ["probe"], "description": "Fixture"}
         with (patch.object(remote, "ManagedGroup", return_value=child),
               patch.object(remote, "command_result", side_effect=ready_probe)):
@@ -593,17 +593,72 @@ raise SystemExit(4)
 
 
     async def test_service_launch_failure_reports_actual_exec_error(self):
-        lifecycle = remote.Lifecycle()
-        lifecycle.environment = os.environ.copy()
+        spawn = os.posix_spawn
+
+        def without_setsid(*args, **kwargs):
+            if kwargs.get("setsid"):
+                raise NotImplementedError("setsid unavailable")
+            return spawn(*args, **kwargs)
+
         with tempfile.TemporaryDirectory() as tmp:
             missing = str(Path(tmp) / "missing")
+            for platform in (nullcontext(), patch.object(os, "posix_spawn", without_setsid)):
+                lifecycle = remote.Lifecycle()
+                lifecycle.environment = os.environ.copy()
+                lifecycle.nodes = {
+                    "volume": ({"description": "volume", "local_volume_writeback": True, "teardown": ["flush"]}, ()),
+                    "service": ({"description": "service", "start": [missing], "teardown": ["finish"]}, ("volume",)),
+                }
+                lifecycle.began.update(lifecycle.nodes)
+                try:
+                    with platform, self.assertRaises(FileNotFoundError) as missing_error:
+                        await lifecycle.start("service", lifecycle.nodes["service"][0], remote.DEVNULL)
+                    self.assertEqual(missing_error.exception.filename, missing)
+                    teardown = AsyncMock(side_effect=[False, True])
+                    with patch.object(remote, "report_async", new_callable=AsyncMock):
+                        self.assertFalse(await lifecycle.cleanup(None, run_hook=teardown))
+                    self.assertEqual([call.args[0] for call in teardown.await_args_list], [["finish"], ["flush"]])
+                    self.assertFalse(lifecycle.services)
+                finally:
+                    if service := lifecycle.services.get("service"):
+                        await service.stop()
+
+            lifecycle = remote.Lifecycle()
+            lifecycle.environment = os.environ.copy()
+            step = {"description": "service", "start": [sys.executable, "-c", "raise SystemExit(127)"],
+                    "ready": ["false"]}
             try:
-                with self.assertRaises(FileNotFoundError) as missing_error:
-                    await lifecycle.start("service", {"description": "service", "start": [missing]}, remote.DEVNULL)
-                self.assertEqual(missing_error.exception.filename, missing)
+                with patch.object(os, "posix_spawn", without_setsid), self.assertRaisesRegex(RuntimeError, r"exit 127"):
+                    await lifecycle.start("service", step, remote.DEVNULL)
             finally:
                 if service := lifecycle.services.get("service"):
                     await service.stop()
+
+    async def test_managed_fallback_does_not_skip_invalid_path_candidate(self):
+        native_spawn = os.posix_spawn
+
+        def fallback(*args, **kwargs):
+            if kwargs.get("setsid"):
+                raise NotImplementedError("setsid unavailable")
+            return native_spawn(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "first"
+            second = Path(directory) / "second"
+            for path, source in ((first, "not an executable format"), (second, "#!/bin/sh\nexit 42\n")):
+                path.mkdir()
+                binary = path / "fixture"
+                binary.write_text(source)
+                binary.chmod(0o700)
+            env = dict(os.environ, PATH=os.pathsep.join(map(str, (first, second))))
+            with patch.object(os, "posix_spawn", fallback):
+                group = processes.ManagedGroup(["fixture"], env, remote.DEVNULL)
+            try:
+                with self.assertRaises(OSError) as error:
+                    await group.confirm_exec()
+                self.assertEqual(error.exception.errno, errno.ENOEXEC)
+            finally:
+                await group.stop()
 
     async def test_ready_attempt_can_use_more_than_two_seconds(self):
         lifecycle = remote.Lifecycle()
@@ -886,8 +941,22 @@ time.sleep(20)
                 async with asyncio.timeout(2):
                     while not ready.exists():
                         await asyncio.sleep(.01)
-                self.assertTrue(await group.stop(grace=.25))
-                self.assertEqual(group.returncode, -SIGKILL)
+                killpg = os.killpg
+                hard_signals = []
+
+                def miss_first_group_kill(pid, number):
+                    if number == SIGKILL:
+                        hard_signals.append(pid)
+                        if len(hard_signals) == 1:
+                            # Model setsid/fork occurring between ESRCH and
+                            # the direct signal to this still-pinned leader.
+                            raise ProcessLookupError
+                    return killpg(pid, number)
+
+                pinned = group.pid
+                with patch.object(os, "killpg", miss_first_group_kill):
+                    self.assertTrue(await group.stop(grace=.25))
+                self.assertEqual((group.returncode, hard_signals), (-SIGKILL, [pinned, pinned]))
             finally:
                 await group.stop(grace=.25)
 

@@ -1,10 +1,15 @@
 """Own child process lifetimes and inherited descriptors."""
 import asyncio
+import fcntl
+import json
 import os
+import signal
 import sys
+from base64 import b64encode
 from collections import namedtuple
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from signal import SIGKILL, SIGTERM
+from tempfile import TemporaryFile
 
 
 ProcessResult = namedtuple("ProcessResult", "args returncode stdout stderr")
@@ -67,7 +72,117 @@ async def command_result(argv, env=None, stdin=asyncio.subprocess.DEVNULL, *, ti
     return ProcessResult(argv, proc.returncode, stdout, stderr)
 
 
-def spawn_with_fds(argv, *, env=None, file_actions=(), keep=(), setsid=False, executable=None, **options):
+CHILD_SIGNALS = tuple(getattr(signal, name) for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ")
+                      if hasattr(signal, name))
+EXEC_IN_GROUP = r"""
+import errno, json, os, signal, sys
+from base64 import b64decode
+# Keep native Ctrl+C semantics even between terminal handoff and exec.
+if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+mode, defaults, fd, error_fd = sys.argv[1:]
+fd, error_fd = int(fd), int(error_fd)
+if error_fd >= 0:
+    os.set_inheritable(error_fd, False)
+with os.fdopen(fd) as source:
+    arguments, variables = json.load(source)
+argv = list(map(b64decode, arguments))
+environment = {b64decode(key): b64decode(value) for key, value in variables.items()}
+try:
+    if mode == "terminal":
+        previous = signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        os.tcsetpgrp(0, os.getpgrp())
+        signal.signal(signal.SIGTTOU, previous)
+    else:
+        os.setsid()
+    for number in defaults.split():
+        signal.signal(int(number), signal.SIG_DFL)
+    if mode == "session" and error_fd >= 0:
+        # Managed launch skips missing/non-executable candidates, but an
+        # invalid executable must not silently select another hook.
+        denied = None
+        for path in (b"",) if b"/" in argv[0] else map(os.fsencode, os.get_exec_path(environment)):
+            try:
+                os.execve(os.path.join(path, argv[0]), argv, environment)
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            except PermissionError as exc:
+                denied = exc
+        raise denied or FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), argv[0])
+    os.execvpe(argv[0], argv, environment)
+except OSError as exc:
+    # Leave diagnostics to the owner, never block before exiting.
+    if error_fd >= 0:
+        try:
+            os.write(error_fd, str(exc.errno).encode())
+        except BrokenPipeError:
+            pass
+    raise SystemExit(127 if isinstance(exc, FileNotFoundError) else 126) from None
+"""
+
+
+def private_fd(fd):
+    if fd > 2:
+        return fd
+    try:
+        return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+    finally:
+        os.close(fd)
+
+
+def exec_error_pipe():
+    reader, writer = os.pipe()
+    try:
+        reader = private_fd(reader)
+    except OSError:
+        os.close(writer)
+        raise
+    try:
+        return reader, private_fd(writer)
+    except OSError:
+        os.close(reader)
+        raise
+
+
+@contextmanager
+def exec_in_group(argv, environment, mode, defaults=(), *, error_fd=-1):
+    # Start the bootstrap without payload loader/locale settings. The
+    # private descriptor carries the exact argv and environment, and closes
+    # on exec. The small error pipe is also closed by a successful exec.
+    try:
+        stream = os.fdopen(os.memfd_create("oncolab-exec", os.MFD_CLOEXEC), "w+")
+    except (AttributeError, OSError):
+        stream = TemporaryFile(mode="w+")
+    with stream:
+        def encode(value):
+            return b64encode(os.fsencode(value)).decode("ascii")
+        json.dump((list(map(encode, argv)), {encode(key): encode(value) for key, value in environment.items()}), stream)
+        stream.seek(0)
+        fd = stream.fileno()
+        duplicate = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3) if fd <= 2 else None
+        try:
+            inherited = fd if duplicate is None else duplicate
+            command = [sys.executable, "-I", "-S", "-c", EXEC_IN_GROUP, mode,
+                       " ".join(str(number) for number in defaults), str(inherited), str(error_fd)]
+            yield command, inherited
+        finally:
+            if duplicate is not None:
+                os.close(duplicate)
+
+
+async def read_exec_errno(pipe):
+    loop = asyncio.get_running_loop()
+    stream = asyncio.StreamReader()
+    transport, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(stream), pipe)
+    try:
+        error = await stream.read()
+    finally:
+        transport.close()
+    return int(error) if error else None
+
+
+def spawn_with_fds(argv, *, env=None, file_actions=(), keep=(), setsid=False, executable=None,
+                   exec_status=None, **options):
     """Admit only the listed descriptors to an intentionally native spawn."""
     # Python-created descriptors already close on exec. The caller, however,
     # may have inherited arbitrary open files from its own parent.
@@ -79,19 +194,37 @@ def spawn_with_fds(argv, *, env=None, file_actions=(), keep=(), setsid=False, ex
                 if os.get_inheritable(fd):
                     actions.append((os.POSIX_SPAWN_CLOSE, fd))
     env = os.environ if env is None else env
-    if executable is not None:
-        # VM-side hooks need synchronous exec errors for the PATH search.
-        return os.posix_spawn(executable, argv, env, file_actions=actions, setsid=setsid, **options)
     try:
+        if executable is not None:
+            return os.posix_spawn(executable, argv, env, file_actions=actions, setsid=setsid, **options)
         return os.posix_spawnp(argv[0], argv, env, file_actions=actions, setsid=setsid, **options)
     except NotImplementedError:
         if not setsid:
             raise
-    # Some Python/libc builds lack POSIX_SPAWN_SETSID. The child can
-    # create the same session before exec without creating another PID.
-    trampoline = "import os, sys; os.setsid(); os.execvpe(sys.argv[1], sys.argv[1:], os.environ)"
-    command = [sys.executable, "-I", "-S", "-c", trampoline, *argv]
-    return os.posix_spawn(command[0], command, env, file_actions=actions, **options)
+    # Some Python/libc builds lack POSIX_SPAWN_SETSID. An exec-only
+    # bootstrap preserves the native PID that pins the group's identity.
+    # The bootstrap searches the supplied environment's full PATH instead of
+    # the single candidate that happened to trigger this fallback.
+    reader = None
+    writer = -1
+    if exec_status is not None:
+        read_fd, writer = exec_error_pipe()
+        reader = os.fdopen(read_fd, "rb")
+    try:
+        with exec_in_group(argv, env, "session", options.get("setsigdef", ()), error_fd=writer) as (command, fd):
+            for inherited in (fd, writer) if writer >= 0 else (fd,):
+                os.set_inheritable(inherited, True)
+            pid = os.posix_spawn(command[0], command, {}, file_actions=actions, **options)
+    except BaseException:
+        if reader is not None:
+            reader.close()
+        raise
+    finally:
+        if writer >= 0:
+            os.close(writer)
+    if reader is not None:
+        exec_status.append(reader)
+    return pid
 
 
 def child_status(pid):
@@ -130,15 +263,14 @@ class ManagedGroup:
             actions.append((os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0))
         elif stdin is not None:
             actions.append((os.POSIX_SPAWN_DUP2, stdin, 0))
-        import signal
-        defaults = tuple(getattr(signal, name) for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ")
-                         if hasattr(signal, name))
+        self.executable, self.exec_status = argv[0], []
         paths = ("",) if "/" in argv[0] else os.get_exec_path(env)
         denied = None
         for path in paths:
             try:
                 self.pid = spawn_with_fds(argv, env=env, file_actions=actions,
-                                          executable=os.path.join(path, argv[0]), setsid=True, setsigdef=defaults)
+                                          executable=os.path.join(path, argv[0]), setsid=True,
+                                          setsigdef=CHILD_SIGNALS, exec_status=self.exec_status)
                 break
             except (FileNotFoundError, NotADirectoryError):
                 pass
@@ -148,6 +280,18 @@ class ManagedGroup:
             from errno import ENOENT
             raise denied or FileNotFoundError(ENOENT, os.strerror(ENOENT), argv[0])
         self.code = None
+
+    async def confirm_exec(self):
+        if not self.exec_status:
+            return  # Native posix_spawn already confirmed exec.
+        with self.exec_status.pop() as pipe:
+            number = await read_exec_errno(pipe)
+        if number is not None:
+            # This bootstrap has positively rejected exec. Reap it so it
+            # cannot be mistaken for a service that might have written.
+            with suppress(OSError):
+                await self.stop()
+            raise OSError(number, os.strerror(number), self.executable)
 
     @property
     def returncode(self):
@@ -164,13 +308,18 @@ class ManagedGroup:
         try:
             os.killpg(self.pid, number)
         except ProcessLookupError:
-            pass
+            # The fallback can still be between spawn and setsid. Its
+            # unreaped PID is uniquely ours even before its group exists.
+            with suppress(ProcessLookupError):
+                os.kill(self.pid, number)
         except PermissionError:
             # Darwin returns EPERM for a group containing only its dead leader.
             if sys.platform != "darwin" or self.returncode is None:
                 raise
 
     async def stop(self, *, grace=5):
+        if self.exec_status:
+            self.exec_status.pop().close()
         if self.pid is None:
             return True
         self.signal(SIGTERM)
@@ -182,6 +331,10 @@ class ManagedGroup:
             await asyncio.wait_for(self.wait(), grace)
         except TimeoutError:
             return False
+        # A fallback child can create its session and fork between the
+        # failed group signal and its direct PID signal. Recheck while its
+        # unreaped leader still pins the group.
+        self.signal(SIGKILL)
         os.waitpid(self.pid, 0)
         self.pid = None
         return True

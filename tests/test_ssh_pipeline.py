@@ -218,12 +218,96 @@ remote.queue_vm_release()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             plan = teardown_plan(directory, "from pathlib import Path; Path('teardown').touch()")
-            command = 'read -r line; test "$line" = fixture; trap "exit 42" TERM; kill -TERM 0; exit 99'
-            argv = ["-c", NO_VM_RUNNER, "/unused", "0", json.dumps(plan), "sh", "-ec", command]
+            command = """
+trap '' TTIN
+status=0
+read -r line || status=$?
+touch read-attempted
+test "$status" = 0 && test "$line" = fixture || exit 43
+trap "exit 42" TERM
+kill -TERM 0
+exit 99
+"""
+            # Force the child to try reading before the parent resumes from spawn.
+            runner = """
+import asyncio
+from pathlib import Path
+spawn = asyncio.create_subprocess_exec
+async def delayed_spawn(*args, **kwargs):
+    child = await spawn(*args, **kwargs)
+    if kwargs.get("pass_fds") or "read-attempted" in args[-1]:
+        async with asyncio.timeout(3):
+            while not Path("read-attempted").exists():
+                await asyncio.sleep(.01)
+    return child
+asyncio.create_subprocess_exec = delayed_spawn
+""" + NO_VM_RUNNER
+            argv = ["-c", runner, "/unused", "0", json.dumps(plan), "sh", "-ec", command]
             with forked_pty(argv) as (pid, fd):
                 os.write(fd, b"fixture\n")
                 wait_file(root / "teardown")
                 self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 42)
+
+    def test_tty_bootstrap_preserves_the_payload_environment(self):
+        runner = """
+import asyncio
+from oncolab.remote import Lifecycle, run_payload
+environment = {"PATH": "/usr/bin:/bin", "LANG": "C", "PYTHONHOME": "/unused"}
+exit(asyncio.run(run_payload(["/usr/bin/env"], environment, Lifecycle())))
+"""
+        with forked_pty(["-c", runner]) as (pid, fd):
+            output = read_pty(fd, b"never", timeout=3)
+            self.assertEqual(set(output.decode().splitlines()), {
+                "PATH=/usr/bin:/bin", "LANG=C", "PYTHONHOME=/unused",
+            })
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+
+    def test_tty_exec_error_does_not_wait_for_blocked_stderr(self):
+        runner = """
+import asyncio, os, sys
+from oncolab.remote import Lifecycle, start_payload
+with os.fdopen(int(sys.argv[1]), "wb") as pipe:
+    os.dup2(pipe.fileno(), 2)
+state = Lifecycle()
+state.configure_environment({}, {})
+status = asyncio.run(start_payload(state, [sys.argv[2]], "/usr/bin:/bin", {}, {}))
+print(f"payload-start-status={status}", flush=True)
+"""
+        reader, writer = os.pipe()
+        try:
+            with os.fdopen(writer, "wb", buffering=0) as pipe:
+                os.set_blocking(writer, False)
+                with suppress(BlockingIOError):
+                    while True:
+                        os.write(writer, bytes(4096))
+                os.set_blocking(writer, True)
+                for executable, status in (("not-an-oncolab-fixture-command", 127), ("", 126)):
+                    with self.subTest(executable=executable), forked_pty(
+                        ["-c", runner, str(writer), executable], inherit=pipe,
+                    ) as (pid, fd):
+                        marker = f"payload-start-status={status}".encode()
+                        self.assertIn(marker, read_pty(fd, marker))
+                        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+        finally:
+            os.close(reader)
+
+    def test_ctrl_c_after_terminal_claim_does_not_raise_in_the_bootstrap(self):
+        runner = """
+import asyncio
+from oncolab import processes
+from oncolab.remote import Lifecycle, start_payload
+claim = "os.tcsetpgrp(0, os.getpgrp())"
+processes.EXEC_IN_GROUP = processes.EXEC_IN_GROUP.replace(
+    claim, claim + "; print('tty-claimed', flush=True); signal.pause()")
+state = Lifecycle()
+state.configure_environment({}, {})
+raise SystemExit(asyncio.run(start_payload(state, ["true"], "/usr/bin:/bin", {}, {})))
+"""
+        with forked_pty(["-c", runner]) as (pid, fd):
+            self.assertIn(b"tty-claimed", read_pty(fd, b"tty-claimed"))
+            os.write(fd, b"\x03")
+            self.assertNotIn(b"KeyboardInterrupt", read_pty(fd, b"never"))
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 130)
 
     def test_native_quit_goes_to_the_payload_and_keeps_teardown(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -278,7 +362,7 @@ from oncolab import remote
 spawn = asyncio.create_subprocess_exec
 async def spawn_after_claim(*args, **kwargs):
     process = await spawn(*args, **kwargs)
-    if "claimed-tty" in args[-1]:
+    if kwargs.get("pass_fds") or "claimed-tty" in args[-1]:
         async with asyncio.timeout(3):
             while not Path("claimed-tty").exists():
                 await asyncio.sleep(.01)

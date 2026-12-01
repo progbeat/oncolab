@@ -21,7 +21,7 @@ from unittest.mock import patch
 from oncolab.diagnostics import outcome
 from oncolab.duration import format_duration
 from oncolab.cli import read_setup_summary
-from oncolab.progress import SetupTimeline, display_label, setup_summary_socket
+from oncolab.progress import SetupTimeline, display_label, progress_async, setup_summary_socket
 from oncolab.remote import Lifecycle
 
 
@@ -192,6 +192,24 @@ assert asyncio.run(diagnostic_bytes_async(b'diagnostic\n'))
         result = subprocess.run([sys.executable, "-c", program], capture_output=True,
                                 start_new_session=True, timeout=5)
         self.assertEqual((result.returncode, result.stderr), (0, b"diagnostic\n"))
+
+    def test_headless_timings_confirm_ssh_before_setup(self):
+        seen = []
+
+        async def send(rows):
+            seen.append(rows)
+
+        def summary(_):
+            yield send
+
+        async def setup(_):
+            self.assertEqual(seen, [None])
+            return 1
+
+        with patch("oncolab.progress.setup_summary_socket", summary):
+            self.assertEqual(asyncio.run(progress_async(
+                setup, False, False, setup=True, timings=True, summary_path="fixture",
+            )), 1)
 
     def test_forwarded_setup_summary_acknowledges_after_the_local_write(self):
         from contextlib import contextmanager

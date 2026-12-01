@@ -15,16 +15,19 @@ import stat
 import sys
 import time
 from asyncio.subprocess import DEVNULL
-from contextlib import asynccontextmanager, redirect_stderr, suppress
+from contextlib import ExitStack, asynccontextmanager, redirect_stderr, suppress
 from functools import partial
 from pathlib import Path
-from signal import SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTTOU, SIG_IGN, signal
+from signal import SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTTOU, SIG_IGN, signal
 from tempfile import TemporaryFile
 
 if __package__:
     from .diagnostics import Diagnostics, diagnostic_bytes_async, outcome, safe_subprocess_details
     from .env import expand_profile_env
-    from .processes import ManagedGroup, ProcessResult, command_result, finish_spawn, spawn_with_fds
+    from .processes import (
+        CHILD_SIGNALS, ManagedGroup, ProcessResult, command_result, exec_error_pipe, exec_in_group, finish_spawn,
+        read_exec_errno, spawn_with_fds,
+    )
     from .progress import progress_async
 
 
@@ -67,6 +70,7 @@ class TeardownUnconfirmed(RuntimeError):
 async def run_teardown_group(argv, environment, output):
     group = ManagedGroup(argv, environment, DEVNULL, output=output)
     try:
+        await group.confirm_exec()
         return await group.wait() == 0
     finally:
         try:
@@ -204,6 +208,12 @@ class DriveMounts:
     async def start(self):
         argv = ["rclone", "--config", str(self.config), "rcd", "--rc-addr", str(self.socket), "--rc-no-auth"]
         self.server = ManagedGroup(argv, self.environment, DEVNULL)
+        try:
+            await self.server.confirm_exec()
+        except OSError:
+            if self.server.pid is None:
+                self.server = None
+            raise
         for _ in range(150):
             if self.socket.is_socket():
                 return
@@ -514,6 +524,12 @@ class Lifecycle:
     async def start(self, name, step, stdin, on_start=None):
         argv = step["start"]
         service = self.services[name] = ManagedGroup(argv, self.environment, stdin)
+        try:
+            await service.confirm_exec()
+        except OSError:
+            if service.pid is None:
+                del self.services[name]
+            raise
         if on_start:
             on_start()
         # Give an immediate exit a chance to become observable before admission.
@@ -1054,28 +1070,40 @@ def set_foreground_group(group):
 
 async def run_payload(argv, environment, lifecycle):
     lifecycle.payload = asyncio.current_task()
-    command = foreground = None
+    command = foreground = exec_error = None
+    resources = ExitStack()
     if sys.stdin.isatty():
         with suppress(OSError):
             foreground = os.tcgetpgrp(0)
-
     def own(process):
         nonlocal command
         command = process
-        if foreground is not None and not lifecycle.interrupted:
-            with suppress(OSError):
-                set_foreground_group(process.pid)
-                # Wake an early tty read stopped by SIGTTIN before handoff.
-                os.killpg(process.pid, SIGCONT)
 
     async def spawn():
+        nonlocal exec_error
         # A queued signal can run after finish_spawn schedules this coroutine.
         if lifecycle.interrupted:
             raise asyncio.CancelledError
-        return await asyncio.create_subprocess_exec(*argv, env=environment, process_group=0)
+        if foreground is None or not argv[0]:
+            return await asyncio.create_subprocess_exec(*argv, env=environment, process_group=0)
+        # The child claims the terminal before exec, without a parent-side
+        # race or a synthetic SIGCONT delivered to the user's command.
+        reader, writer = exec_error_pipe()
+        exec_error = resources.enter_context(os.fdopen(reader, "rb"))
+        try:
+            with exec_in_group(argv, environment, "terminal", CHILD_SIGNALS, error_fd=writer) as (child_argv, fd):
+                return await asyncio.create_subprocess_exec(
+                    *child_argv, env={}, pass_fds=(fd, writer), process_group=0,
+                )
+        finally:
+            os.close(writer)
 
     try:
         await finish_spawn(spawn(), own)
+        if exec_error is not None:
+            number = await read_exec_errno(exec_error)
+            if number is not None:
+                raise OSError(number, os.strerror(number), argv[0])
         code = await command.wait()
         lifecycle.payload_lost = bool(lifecycle.interrupted)
         lifecycle.payload_completed = not lifecycle.payload_lost
@@ -1095,6 +1123,7 @@ async def run_payload(argv, environment, lifecycle):
         if foreground is not None and command is not None:
             with suppress(OSError):
                 set_foreground_group(foreground)
+        resources.close()
 
 
 def queue_vm_release(*, grace=1):

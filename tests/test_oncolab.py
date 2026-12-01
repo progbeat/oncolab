@@ -454,7 +454,7 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             drive = remote.DriveMounts(tmp)
             drive.environment = {"PATH": "/profile/bin:/usr/bin", "MODE": "shared"}
-            with (patch.object(remote, "ManagedGroup", return_value=Mock()) as daemon, patch.object(Path, "is_socket", return_value=True),
+            with (patch.object(remote, "ManagedGroup", return_value=Mock(confirm_exec=AsyncMock())) as daemon, patch.object(Path, "is_socket", return_value=True),
                   patch.object(remote, "command_result", new_callable=AsyncMock) as client):
                 client.return_value = subprocess.CompletedProcess([], 0)
                 await drive.start()

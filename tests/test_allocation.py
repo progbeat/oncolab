@@ -78,10 +78,39 @@ class Protocol(unittest.TestCase):
     def test_native_spawn_has_a_session_fallback_without_posix_spawn_setsid(self):
         from oncolab.processes import spawn_with_fds
 
-        command = [sys.executable, "-c", "import os,sys; sys.exit(os.getsid(0) != os.getpid())"]
-        with patch.object(os, "posix_spawnp", side_effect=NotImplementedError("setsid unavailable")):
-            pid = spawn_with_fds(command, setsid=True)
-        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+        spawn, spawnp = os.posix_spawn, os.posix_spawnp
+
+        def without_setsid(start):
+            def run(*args, **kwargs):
+                if kwargs.get("setsid"):
+                    raise NotImplementedError("setsid unavailable")
+                return start(*args, **kwargs)
+            return run
+
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "fixture"
+            binary.write_text(f"#!{sys.executable}\nimport os,sys; sys.exit(os.getsid(0) != os.getpid())\n")
+            binary.chmod(0o700)
+            env = dict(os.environ, PATH=directory)
+            for argv, executable in (([str(binary)], None), (["fixture"], "/nonexistent/fixture")):
+                with (
+                    self.subTest(executable=executable),
+                    patch.object(os, "posix_spawn", without_setsid(spawn)),
+                    patch.object(os, "posix_spawnp", without_setsid(spawnp)),
+                ):
+                    pid = spawn_with_fds(argv, env=env, executable=executable, setsid=True)
+                    self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+
+    def test_exec_bootstrap_does_not_add_overhead_to_payload_argv(self):
+        from base64 import b64decode
+        from oncolab.processes import exec_in_group
+
+        argv = ["/bin/true", "large payload argument" * 512]
+        with exec_in_group(argv, {"FIXTURE": os.fsdecode(b"\xe9")}, "session") as (command, fd):
+            self.assertNotIn(argv[1], command)
+            arguments, variables = json.loads(os.pread(fd, 1 << 16, 0))
+            self.assertEqual(list(map(b64decode, arguments)), list(map(os.fsencode, argv)))
+            self.assertEqual({b64decode(k): b64decode(v) for k, v in variables.items()}, {b"FIXTURE": b"\xe9"})
 
     def test_default_retry_starts_at_one_second_and_respects_server_delay(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["oncolab", "true"]):

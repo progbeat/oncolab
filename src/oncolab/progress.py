@@ -239,12 +239,12 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
     timeline = SetupTimeline() if setup else None
     with ExitStack() as outer, ExitStack() as stack:
         send_summary = outer.enter_context(contextmanager(setup_summary_socket)(summary_path)) if summary_path else None
+        # The forwarded timing stream confirms that SSH entered the runner
+        # before setup, even when there is no terminal to render on.
+        if send_summary is not None:
+            await send_summary(None)
         bar = None
         if live:
-            # The forwarded timing stream can confirm that SSH actually
-            # entered the runner before we render setup on its terminal.
-            if send_summary is not None:
-                await send_summary(None)
             from prompt_toolkit.filters import Condition
             from prompt_toolkit.layout import ConditionalContainer, Dimension, FormattedTextControl, HSplit, Window
             from prompt_toolkit.utils import get_cwidth
