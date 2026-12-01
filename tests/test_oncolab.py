@@ -1049,6 +1049,28 @@ target = "/mnt/work"
                 self.assertEqual(result, 128 + number)
                 stop.assert_awaited_once_with("own-vm", "a" * 64)
 
+    def test_local_signal_during_background_release_uses_foreground_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "sessions.json"
+            store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
+
+            def confirmed(*args, on_remote_exit, **kwargs):
+                on_remote_exit()
+                return 42
+
+            def interrupted_backup(*args):
+                signal.raise_signal(signal.SIGTERM)
+                raise OSError("could not launch background worker")
+
+            with (patch.object(cli, "allocate", return_value=("test", 0)),
+                  patch.object(cli, "retry_ssh", side_effect=confirmed),
+                  patch("oncolab.vm.check_release_in_background", side_effect=interrupted_backup),
+                  patch("oncolab.vm.stop_vm", return_value=0) as stop):
+                result = cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None, (), {},
+                                     False, False, store)
+            self.assertEqual(result, 143)
+            stop.assert_awaited_once_with("own-vm", "a" * 64)
+
     def test_signal_at_vm_scope_exit_does_not_skip_release(self):
         import signal
 

@@ -144,6 +144,9 @@ if retry_owner := os.environ.get("TEST_OWNER_REFUSE"):
             time.sleep(4)
     else:
         (root / "payload-entered").touch()
+        if os.environ.get("TEST_PAYLOAD_SOCKET_LOST"):
+            log.write_text('debug1: mux.c:muxclient(): fixture: Control socket "/tmp/fixture-mux" does not exist')
+            raise SystemExit(255)
         print("done")
     raise SystemExit(0)
 if os.environ.get("TEST_SSH_DELAYED_OWNER"):
@@ -464,6 +467,20 @@ raise SystemExit(namespace["main"]())
             result = subprocess.run([oncolab, "--config", str(config), "--attempts", "1", "--", "true"],
                                     env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
             self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"done\n", b""))
+
+    def test_lost_parallel_control_socket_is_reported_without_replaying_setup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oncolab, env = self.fake_commands(root)
+            env.update(TEST_OWNER_REFUSE="0", TEST_PAYLOAD_SOCKET_LOST="1", ONCOLAB_PARALLEL_SETUP="1",
+                       TEST_RELEASE_MARKER=str(root / "released"))
+            result = subprocess.run([oncolab, "--attempts", "3", "--", "true"],
+                                    env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+            self.assertEqual((result.returncode, result.stdout), (255, b""))
+            self.assertEqual(result.stderr, b"[SSH connection failed] SSH lost its control connection "
+                                            b"before opening the command channel.\n")
+            self.assertEqual((root / "owner-attempts").read_text(), "1")
+            self.assertTrue((root / "released").exists())
 
     def test_final_payload_status_does_not_wait_for_owner_ssh(self):
         with tempfile.TemporaryDirectory() as tmp:

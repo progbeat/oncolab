@@ -1071,6 +1071,8 @@ def ssh_transport_error(log):
     # in an exit packet. Ignore progress/debug chatter on valid exits.
     if b"Received exit status from master" in log:
         return b""
+    if control_master_unavailable(log):
+        return log  # Mux connection diagnostics can be prefixed with "debug".
     lost = b"Control master terminated unexpectedly"
     if lost in log:
         return lost

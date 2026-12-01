@@ -109,7 +109,9 @@ class VMSession:
                 if grant_valid:
                     with suppress(AllocationError, OSError):
                         check_release_in_background(endpoint, grant)
-                return
+                # The launcher can be interrupted while starting the backup.
+                if self.termination_signal is None:
+                    return
             self.unconfirmed = True
             detail = "Invalid release credentials"
             if grant_valid:
