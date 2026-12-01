@@ -1148,11 +1148,11 @@ def main():
         except (OSError, ValueError):
             pass
     shutdown_warning = None
-    if command_stopped:
-        try:
-            queue_vm_release()
-        except OSError:
-            shutdown_warning = remote_outcome("VM shutdown could not start", "The VM may still be running.")
+    # An unknown command state forbids teardown, not VM shutdown.
+    try:
+        queue_vm_release()
+    except OSError:
+        shutdown_warning = remote_outcome("VM shutdown could not start", "The VM may still be running.")
     if gate is not None:
         try:
             if gate.peer is not None:

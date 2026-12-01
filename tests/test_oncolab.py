@@ -370,6 +370,25 @@ class Teardown(unittest.TestCase):
                 self.assertIn("[Command could not start] [launch.env].VALUE", diagnostics)
                 self.release.assert_called_once()
 
+    def test_unknown_command_state_skips_teardown_but_requests_vm_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gate = Mock()
+            gate.receive_status.side_effect = remote.CommandStateUnknown("fixture")
+            plan = {"entrypoint": [], "mounts": {}, "workdir": "/", "pipeline_role": "setup",
+                    "pipeline_control": str(root / "control" / "gate"), "pipeline_dirs": {}}
+            argv = ["remote.py", str(root / "drive"), "0", json.dumps(plan)]
+            with (patch("sys.argv", argv), patch.dict(os.environ), patch.object(remote, "enter_workdir"),
+                  patch.object(remote, "SetupGate", return_value=gate),
+                  patch.object(remote, "progress", return_value=(0, {}, {}, {})),
+                  patch.object(remote, "send_setup_output"), patch.object(remote, "receive", return_value=["drained"]),
+                  patch.object(remote.Lifecycle, "cleanup") as cleanup,
+                  tempfile.TemporaryFile(mode="w+") as stderr, patch("sys.stderr", stderr),
+                  tempfile.TemporaryFile(mode="w+") as stdout, patch("sys.stdout", stdout)):
+                self.assertEqual(remote.main(), 125)
+                cleanup.assert_not_called()
+                self.release.assert_called_once()
+
     def test_shutdown_helper_failure_does_not_replace_command_exit(self):
         plan = {"entrypoint": [], "mounts": {}, "setup": {}, "workdir": "/"}
         argv = ["remote.py", "/unused", "0", json.dumps(plan), "/bin/sh", "-c", "exit 7"]
