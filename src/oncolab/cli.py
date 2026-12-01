@@ -697,7 +697,7 @@ def log_tail(path):
         return b""
 
 
-async def read_setup_summary(path, labels, color, finish_connect=None, after_ack=None):
+async def read_setup_summary(path, labels, color, finish_connect=None, on_admission=None):
     while True:
         try:
             stream, peer = await asyncio.open_unix_connection(path, limit=16 * 1024 * 1024)
@@ -716,11 +716,13 @@ async def read_setup_summary(path, labels, color, finish_connect=None, after_ack
                         finish_connect = None
                     if rows is not None:
                         await diagnostic_bytes_async(completed_rows(rows, labels, color))
-                    peer.write(b"1")
-                    await peer.drain()
-                    if after_ack is not None:
-                        await after_ack()
-                        after_ack = None
+                    try:
+                        peer.write(b"1")
+                        await peer.drain()
+                    finally:
+                        if on_admission is not None:
+                            notify, on_admission = on_admission, None
+                            await notify()
                     if rows is not None:
                         return
             finally:
@@ -966,19 +968,19 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             # copies cannot: the broker waits for a request from the runner.
             retry_payload = not sources
             ssh_log = Path(tmp) / "payload-ssh.log"
-            runner_acknowledged = False
+            runner_observed = False
             deferred_failure = None
 
             def defer_failure(error):
                 nonlocal deferred_failure
-                if not retry_payload or runner_acknowledged or b"master session id:" in log_tail(ssh_log):
+                if not retry_payload or runner_observed or b"master session id:" in log_tail(ssh_log):
                     return False
                 deferred_failure = error
                 return True
 
-            async def acknowledge_runner():
-                nonlocal runner_acknowledged
-                runner_acknowledged = True
+            async def observe_runner():
+                nonlocal runner_observed
+                runner_observed = True
                 if deferred_failure and await write_diagnostic_async(outcome("Copy failed", deferred_failure, color=color)):
                     channels.reported(deferred_failure)
 
@@ -991,7 +993,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             handoff = live_payload and not timings and await show_remote_handoff(color)
             if local_summary:
                 summary_reader = asyncio.create_task(read_setup_summary(
-                    local_summary, labels, color, finish_ssh, acknowledge_runner))
+                    local_summary, labels, color, finish_ssh, observe_runner))
             if handoff or live_payload and timings:
                 config["terminal_handoff" if handoff else "terminal_idle"] = STARTING_RUNNER
             payload = shlex.join(["uv", "run", "--no-project", "python3", "-c", remote,

@@ -1677,12 +1677,14 @@ target = "/mnt/work"
             refused = interrupted or case == "refused"
             attempted = Event()
             copies = [(Path("/cli-source"), "/content/cli-target")] if case == "cli-copy" else []
-            args = SimpleNamespace(timings=case == "runner", attempts=2, retry_backoff=0, forward_agent=False, debug=False)
+            runner = case in {"runner", "runner-ack-reset"}
+            args = SimpleNamespace(timings=runner, attempts=2, retry_backoff=0, forward_agent=False, debug=False)
             config = {"setup": {"copy": {"description": "Copy", "needs": []}}, "workdir": "/content",
                       "entrypoint": [], "mounts": {}}
             task_copies = {"copy": [(Path("/fixture"), "/content/target", 0o600)]}
             failed = asyncio.Event()
-            peer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+            peer = Mock(drain=AsyncMock(side_effect=ConnectionResetError if case == "runner-ack-reset" else None),
+                        wait_closed=AsyncMock())
 
             async def open_summary(*args, **kwargs):
                 await failed.wait()
@@ -1706,7 +1708,7 @@ target = "/mnt/work"
                 await asyncio.wait_for(failed.wait(), 2)
                 if case in {"cli-copy", "admitted"}:
                     self.assertTrue(report.await_count)
-                if case == "runner":
+                if runner:
                     await asyncio.wait_for(reported.wait(), 2)
                     peer.write.assert_called_once_with(b"1")
                 if cancelled_in_ssh:
@@ -1748,7 +1750,7 @@ target = "/mnt/work"
                 report.assert_awaited_once_with("[Copy failed] could not start copy broker")
 
         for case in ("refused", "interrupted-refusal", "cancelled-in-ssh", "signalled-after-refusal",
-                     "kept", "cli-copy", "admitted", "runner"):
+                     "kept", "cli-copy", "admitted", "runner", "runner-ack-reset"):
             with self.subTest(case=case):
                 asyncio.run(exercise(case))
 
