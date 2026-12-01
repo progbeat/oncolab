@@ -21,7 +21,7 @@ import sys
 import termios
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AsyncExitStack, contextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, ExitStack, contextmanager, nullcontext, suppress
 from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
@@ -1279,15 +1279,15 @@ def command_line(parser, args, command):
     color = not os.environ.get("NO_COLOR")
     terminal = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
     volumes = config.pop("volumes", {})
-    with TemporaryDirectory(prefix="oncolab-session-") as directory:
+    with TemporaryDirectory(prefix="oncolab-session-") as directory, ExitStack() as local:
         store = Path(directory) / "sessions.json"
-        if not volumes:
-            return execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store)
         try:
-            with LocalVolumes(volumes, color) as local:
-                return execute(args, command, config, ini, known_hosts, copies, task_groups,
-                               terminal, color, store, volumes=local)
+            mounts = local.enter_context(LocalVolumes(volumes, color)) if volumes else None
+            return execute(args, command, config, ini, known_hosts, copies, task_groups,
+                           terminal, color, store, volumes=mounts, local=local)
         except OSError as exc:
+            if not volumes:
+                raise
             write_diagnostic(outcome("Local volume setup failed", str(exc), color=color))
             return 1
 
@@ -1345,18 +1345,36 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
         finish_connect(False)
 
 
-def execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *, volumes=None):
+def execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *,
+            volumes=None, local=None):
     return asyncio.run(execute_async(args, command, config, ini, known_hosts, copies, task_groups,
-                                     terminal, color, store, volumes=volumes))
+                                     terminal, color, store, volumes=volumes, local=local))
 
 
-async def execute_async(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *, volumes=None):
+async def finish_local_cleanup(vm, close):
+    # Blocking local file/volume scopes may outlive a cancelled SSH command.
+    # Keep the asyncio launcher free to stop the VM without waiting for them.
+    cleanup = asyncio.create_task(asyncio.to_thread(close))
+    try:
+        vm.check_interrupted()
+        await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        try:
+            await vm.release(failed=True)
+        finally:
+            await cleanup
+        raise
+
+
+async def execute_async(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *,
+                        volumes=None, local=None):
     vm = VMSession(store, color, debug=args.debug)
     attempted = Event()
     status = 1
     async with vm:
-        transfers = ThreadPoolExecutor(3)
+        local = local if local is not None else ExitStack()
         try:
+            transfers = local.enter_context(ThreadPoolExecutor(3))
             try:
                 vm.check_interrupted()
                 name, status = await allocate(args, terminal, color, store, preparation_labels(config, bool(copies)))
@@ -1387,17 +1405,15 @@ async def execute_async(args, command, config, ini, known_hosts, copies, task_gr
             try:
                 await vm.release()
             finally:
-                if copies or task_groups:
-                    transfers.shutdown(wait=False)
+                if copies or task_groups or volumes:
                     try:
-                        vm.check_interrupted()
-                        await asyncio.to_thread(transfers.shutdown)
+                        await finish_local_cleanup(vm, local.close)
                     except asyncio.CancelledError:
                         if status != 130:
                             cancel_footer(False, color)
                         status = 130
                 else:
-                    transfers.shutdown()
+                    local.close()
     if vm.termination_signal is not None:
         return 128 + vm.termination_signal
     if vm.unconfirmed:

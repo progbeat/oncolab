@@ -986,7 +986,7 @@ target = "/mnt/work"
                       patch("oncolab.vm.stop_vm", return_value=0) as stop,
                       patch("oncolab.vm.check_release_in_background", side_effect=backup_error) as backup):
                     copies = [(Path("/fixture"), "/content/file")] if status == 2 else ()
-                    transfers.return_value.submit.return_value = Future()
+                    transfers.return_value.__enter__.return_value.submit.return_value = Future()
                     result = cli.execute(args, ["true"], config, None, None, copies, {}, False, False, store)
                 self.assertEqual(result, status)
                 stop.assert_not_called()
@@ -1130,6 +1130,79 @@ target = "/mnt/work"
                 self.assertEqual(released_before_join, [True])
                 self.assertEqual(result, 130)
                 stop.assert_awaited_once_with("own-vm", "a" * 64)
+
+    def test_local_volume_startup_remains_interruptible_before_allocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            config.touch()
+            argv = ["oncolab", "--config", str(config), "-v", f"{tmp}:/content/export", "--", "true"]
+
+            def start_export(*args):
+                signal.raise_signal(signal.SIGINT)
+                raise OSError("exporter readiness expired")
+
+            with (patch("sys.argv", argv), patch.object(cli, "LocalVolumes") as volumes,
+                  patch.object(cli, "allocate") as allocate,
+                  patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                volumes.return_value.__enter__.side_effect = start_export
+                self.assertEqual(cli.main(), 130)
+            allocate.assert_not_called()
+            self.assertIn("[cancelled]", stderr.getvalue())
+            self.assertNotIn("exporter readiness expired", stderr.getvalue())
+
+    def test_local_signal_during_volume_close_stops_vm_before_exporter_finishes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            config.touch()
+            argv = ["oncolab", "--config", str(config), "-v", f"{tmp}:/content/export", "--", "true"]
+            closing, released, unblock = Event(), Event(), Event()
+            released_before_close = []
+
+            class Exports:
+                def __init__(self, *args):
+                    pass
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    closing.set()
+                    unblock.wait()
+
+            def allocate(args, terminal, color, store, labels):
+                store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
+                return "test", 0
+
+            def confirmed(*args, on_remote_exit, **kwargs):
+                on_remote_exit()
+                return 42
+
+            def interrupt_close():
+                if closing.wait(2):
+                    os.kill(os.getpid(), signal.SIGINT)
+                    released_before_close.append(released.wait(2))
+                unblock.set()
+
+            def stop_vm(*args):
+                released.set()
+                return 0
+
+            sender = Thread(target=interrupt_close)
+            sender.start()
+            try:
+                with (patch("sys.argv", argv), patch.object(cli, "LocalVolumes", Exports),
+                      patch.object(cli, "allocate", side_effect=allocate),
+                      patch.object(cli, "retry_ssh", side_effect=confirmed),
+                      patch("oncolab.vm.check_release_in_background", side_effect=OSError("fixture")),
+                      patch("oncolab.vm.stop_vm", side_effect=stop_vm) as stop,
+                      patch("sys.stderr", new_callable=io.StringIO)):
+                    result = cli.main()
+            finally:
+                unblock.set()
+                sender.join()
+            self.assertEqual(released_before_close, [True])
+            self.assertEqual(result, 130)
+            stop.assert_awaited_once_with("own-vm", "a" * 64)
 
     def test_signal_at_vm_scope_exit_does_not_skip_release(self):
         import signal
