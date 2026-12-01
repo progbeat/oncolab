@@ -126,7 +126,7 @@ remote.queue_vm_release()
             with self.subTest(number=number), patch.object(sys.stdin, "isatty", return_value=True):
                 asyncio.run(check(number))
 
-    def test_native_ctrl_c_does_not_mask_later_remote_abort(self):
+    def test_runner_propagates_an_external_hangup(self):
         from oncolab import remote
 
         async def check():
@@ -139,12 +139,10 @@ remote.queue_vm_release()
 
             child = Mock(wait=wait)
             with (patch.object(remote.asyncio, "create_subprocess_exec", return_value=child),
-                  patch.object(sys.stdin, "isatty", return_value=True)):
+                  patch.object(sys.stdin, "isatty", return_value=False)):
                 task = asyncio.create_task(remote.run_payload(["true"], {}, state))
                 async with asyncio.timeout(2):
                     await ready.wait()
-                    state.interrupt(signal.SIGINT, None)
-                    self.assertFalse(state.interrupted)
                     state.interrupt(signal.SIGHUP, None)
                     self.assertEqual(await task, -signal.SIGHUP)
             child.send_signal.assert_called_once_with(signal.SIGHUP)
@@ -216,6 +214,17 @@ remote.queue_vm_release()
             self.assertEqual(result.returncode, 42, result.stderr)
             self.assertTrue((root / "teardown").exists())
 
+    def test_foreground_payload_can_read_tty_and_signal_its_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plan = teardown_plan(directory, "from pathlib import Path; Path('teardown').touch()")
+            command = 'read -r line; test "$line" = fixture; trap "exit 42" TERM; kill -TERM 0; exit 99'
+            argv = ["-c", NO_VM_RUNNER, "/unused", "0", json.dumps(plan), "sh", "-ec", command]
+            with forked_pty(argv) as (pid, fd):
+                os.write(fd, b"fixture\n")
+                wait_file(root / "teardown")
+                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 42)
+
     def test_native_quit_goes_to_the_payload_and_keeps_teardown(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -250,13 +259,38 @@ else:
     def test_native_payload_returns_the_foreground_group_before_teardown(self):
         with tempfile.TemporaryDirectory() as directory:
             plan = teardown_plan(directory, "print('teardown visible', flush=True)")
-            job_control = (
-                "import os, signal, termios; os.setpgid(0, 0); "
-                "signal.signal(signal.SIGTTOU, signal.SIG_IGN); os.tcsetpgrp(0, os.getpgrp()); "
-                "settings = termios.tcgetattr(0); settings[3] |= termios.TOSTOP; "
-                "termios.tcsetattr(0, termios.TCSANOW, settings)"
-            )
-            argv = ["-m", "oncolab.remote", "/unused", "0", json.dumps(plan), sys.executable, "-c", job_control]
+            job_control = """
+import os, signal, termios
+from pathlib import Path
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+os.tcsetpgrp(0, os.getpgrp())
+settings = termios.tcgetattr(0)
+settings[3] |= termios.TOSTOP
+termios.tcsetattr(0, termios.TCSANOW, settings)
+Path("claimed-tty").touch()
+while not Path("spawn-observed").exists():
+    os.sched_yield()
+"""
+            runner = """
+import asyncio, os
+from pathlib import Path
+from oncolab import remote
+spawn = asyncio.create_subprocess_exec
+async def spawn_after_claim(*args, **kwargs):
+    process = await spawn(*args, **kwargs)
+    if "claimed-tty" in args[-1]:
+        async with asyncio.timeout(3):
+            while not Path("claimed-tty").exists():
+                await asyncio.sleep(.01)
+        Path("spawn-observed").touch()
+    return process
+asyncio.create_subprocess_exec = spawn_after_claim
+def released(**_):
+    assert os.tcgetpgrp(0) == os.getpgrp()
+remote.queue_vm_release = released
+raise SystemExit(remote.main())
+"""
+            argv = ["-c", runner, "/unused", "0", json.dumps(plan), sys.executable, "-c", job_control]
             with forked_pty(argv) as (pid, fd):
                 self.assertIn(b"teardown visible", read_pty(fd, b"teardown visible", timeout=6))
                 self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)

@@ -1489,6 +1489,32 @@ target = "/mnt/work"
 
         asyncio.run(check())
 
+    def test_failed_ssh_timing_excludes_connection_cleanup(self):
+        now = 0
+
+        async def bootstrap(*_args, **_kwargs):
+            nonlocal now
+            now = 2
+            return subprocess.CompletedProcess([], 0)
+
+        async def close(*_args, **_kwargs):
+            nonlocal now
+            now = 42
+            return 0
+
+        config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
+        args = SimpleNamespace(timings=True, attempts=1, forward_agent=False, debug=False)
+        diagnostic = AsyncMock()
+        refusal = b"mux_client_request_session: session request failed: Session open refused by peer"
+        with (connected_ssh(cleanup=close), patch.object(cli, "bootstrap_ssh", side_effect=bootstrap),
+              patch.object(cli, "monotonic", side_effect=lambda: now),
+              patch.object(cli, "call_command_ssh", return_value=(255, refusal, True)),
+              patch.object(cli, "diagnostic_bytes_async", diagnostic),
+              patch.object(cli, "show_ssh_error")):
+            self.assertEqual(asyncio.run(cli.retry_ssh("test", args, config, None, None, ["true"],
+                                                      (), {}, False, False, None, Event())), 255)
+        self.assertRegex(diagnostic.await_args.args[0].decode(), r"✗ Connecting via SSH… +2\.0s")
+
     def test_headless_ssh_timing_excludes_remote_execution(self):
         now = 2
 

@@ -939,7 +939,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 if handoff:
                     await erase_remote_handoff()
                 refuse_dispatch()
-                raise SSHBootstrapError(status, ssh_error)
+                raise SSHBootstrapError(status, ssh_error, stopped_at=connected_at)
             remote_exit = not refused and ssh_exit_confirmed(status, ssh_error)
             if timings or not live_payload:
                 await finish_ssh(remote_exit or b"master session id:" in ssh_error)
@@ -977,6 +977,10 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             # an orderly launch. Recover this VM before joining host I/O.
             normal_release = remote_exit and not local_failure
             return status
+        except SSHBootstrapError as exc:
+            if exc.stopped_at is None:
+                exc.stopped_at = monotonic()
+            raise
         finally:
             if summary_reader is not None:
                 summary_reader.cancel()
@@ -1080,7 +1084,8 @@ def staging_error(text):
 
 
 class SSHBootstrapError(Exception):
-    def __init__(self, status, stderr, *, retry=None):
+    def __init__(self, status, stderr, *, retry=None, stopped_at=None):
+        self.stopped_at = stopped_at
         self.status = status
         self.stderr = stderr
         text = (stderr or b"").decode(errors="replace")
@@ -1258,7 +1263,7 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
                 if attempted.is_set():
                     raise
                 if not exc.retry or (args.attempts and number >= args.attempts):
-                    await finish_connect(False)
+                    await finish_connect(False, exc.stopped_at)
                     await show_ssh_error(exc.stderr, args.debug, status=exc.status)
                     return exc.status
                 delay = min(120, args.retry_backoff * 2 ** min(number - 1, 16))

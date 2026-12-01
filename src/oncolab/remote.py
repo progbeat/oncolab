@@ -15,10 +15,10 @@ import stat
 import sys
 import time
 from asyncio.subprocess import DEVNULL
-from contextlib import asynccontextmanager, redirect_stderr
+from contextlib import asynccontextmanager, redirect_stderr, suppress
 from functools import partial
 from pathlib import Path
-from signal import SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTTOU, SIG_IGN, signal
+from signal import SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTTOU, SIG_IGN, signal
 from tempfile import TemporaryFile
 
 if __package__:
@@ -439,7 +439,7 @@ class SetupPreflightError(RuntimeError):
 class Lifecycle:
     def __init__(self):
         self.setup = self.payload = None
-        self.payload_admitted = self.payload_completed = self.payload_lost = False
+        self.payload_completed = self.payload_lost = False
         self.interrupted = 0
         self.environment = None
         self.profile_environment = None
@@ -475,8 +475,6 @@ class Lifecycle:
             await self.diagnostics.write_async(data if isinstance(data, bytes) else (data + "\n").encode())
 
     def interrupt(self, number, _):
-        if self.payload_admitted and number in (SIGINT, SIGQUIT) and sys.stdin.isatty():
-            return  # The native PTY already delivered Ctrl+C to its foreground command.
         if not self.interrupted:
             self.interrupted = number
             if task := self.setup or self.payload:
@@ -1046,34 +1044,35 @@ async def start_payload(lifecycle, argv, ssh_path, profile_env, cli_env):
     return code if code >= 0 else 128 - code
 
 
-def restore_foreground_group():
+def set_foreground_group(group):
+    previous = signal(SIGTTOU, SIG_IGN)
     try:
-        group = os.getpgrp()
-        if os.tcgetpgrp(0) != group:
-            previous = signal(SIGTTOU, SIG_IGN)
-            try:
-                os.tcsetpgrp(0, group)
-            finally:
-                signal(SIGTTOU, previous)
-    except OSError:
-        pass  # Non-PTY execution or terminal disconnected.
+        os.tcsetpgrp(0, group)
+    finally:
+        signal(SIGTTOU, previous)
 
 
 async def run_payload(argv, environment, lifecycle):
     lifecycle.payload = asyncio.current_task()
-    command = None
-    terminal = sys.stdin.isatty()
+    command = foreground = None
+    if sys.stdin.isatty():
+        with suppress(OSError):
+            foreground = os.tcgetpgrp(0)
 
     def own(process):
         nonlocal command
         command = process
-        lifecycle.payload_admitted = True
+        if foreground is not None and not lifecycle.interrupted:
+            with suppress(OSError):
+                set_foreground_group(process.pid)
+                # Wake an early tty read stopped by SIGTTIN before handoff.
+                os.killpg(process.pid, SIGCONT)
 
     async def spawn():
         # A queued signal can run after finish_spawn schedules this coroutine.
         if lifecycle.interrupted:
             raise asyncio.CancelledError
-        return await asyncio.create_subprocess_exec(*argv, env=environment, process_group=None if terminal else 0)
+        return await asyncio.create_subprocess_exec(*argv, env=environment, process_group=0)
 
     try:
         await finish_spawn(spawn(), own)
@@ -1093,9 +1092,9 @@ async def run_payload(argv, environment, lifecycle):
         return -lifecycle.interrupted
     finally:
         lifecycle.payload = None
-        lifecycle.payload_admitted = False
-        if terminal and command is not None and not lifecycle.payload_lost:
-            restore_foreground_group()
+        if foreground is not None and command is not None:
+            with suppress(OSError):
+                set_foreground_group(foreground)
 
 
 def queue_vm_release(*, grace=1):
