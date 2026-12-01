@@ -75,7 +75,7 @@ async def command_result(argv, env=None, stdin=asyncio.subprocess.DEVNULL, *, ti
 CHILD_SIGNALS = tuple(getattr(signal, name) for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ")
                       if hasattr(signal, name))
 EXEC_IN_GROUP = r"""
-import errno, json, os, signal, sys
+import json, os, signal, sys
 from base64 import b64decode
 # Keep native Ctrl+C semantics even between terminal handoff and exec.
 if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
@@ -97,18 +97,6 @@ try:
         os.setsid()
     for number in defaults.split():
         signal.signal(int(number), signal.SIG_DFL)
-    if mode == "session" and error_fd >= 0:
-        # Managed launch skips missing/non-executable candidates, but an
-        # invalid executable must not silently select another hook.
-        denied = None
-        for path in (b"",) if b"/" in argv[0] else map(os.fsencode, os.get_exec_path(environment)):
-            try:
-                os.execve(os.path.join(path, argv[0]), argv, environment)
-            except (FileNotFoundError, NotADirectoryError):
-                pass
-            except PermissionError as exc:
-                denied = exc
-        raise denied or FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), argv[0])
     os.execvpe(argv[0], argv, environment)
 except OSError as exc:
     # Leave diagnostics to the owner, never block before exiting.
@@ -265,20 +253,22 @@ class ManagedGroup:
             actions.append((os.POSIX_SPAWN_DUP2, stdin, 0))
         self.executable, self.exec_status = argv[0], []
         paths = ("",) if "/" in argv[0] else os.get_exec_path(env)
-        denied = None
+        first_useful_error = last_error = None
         for path in paths:
             try:
                 self.pid = spawn_with_fds(argv, env=env, file_actions=actions,
                                           executable=os.path.join(path, argv[0]), setsid=True,
                                           setsigdef=CHILD_SIGNALS, exec_status=self.exec_status)
                 break
-            except (FileNotFoundError, NotADirectoryError):
-                pass
-            except PermissionError as exc:
-                denied = exc
+            except OSError as exc:
+                last_error = exc
+                # Match execvp: a later executable can win even if an
+                # earlier candidate was present but could not be executed.
+                if first_useful_error is None and not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                    first_useful_error = exc
         else:
-            from errno import ENOENT
-            raise denied or FileNotFoundError(ENOENT, os.strerror(ENOENT), argv[0])
+            error = first_useful_error or last_error
+            raise OSError(error.errno, error.strerror, argv[0])
         self.code = None
 
     async def confirm_exec(self):

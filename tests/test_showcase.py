@@ -634,7 +634,7 @@ raise SystemExit(4)
                 if service := lifecycle.services.get("service"):
                     await service.stop()
 
-    async def test_managed_fallback_does_not_skip_invalid_path_candidate(self):
+    async def test_managed_spawn_preserves_path_search_and_first_exec_error(self):
         native_spawn = os.posix_spawn
 
         def fallback(*args, **kwargs):
@@ -651,14 +651,28 @@ raise SystemExit(4)
                 binary.write_text(source)
                 binary.chmod(0o700)
             env = dict(os.environ, PATH=os.pathsep.join(map(str, (first, second))))
-            with patch.object(os, "posix_spawn", fallback):
-                group = processes.ManagedGroup(["fixture"], env, remote.DEVNULL)
-            try:
-                with self.assertRaises(OSError) as error:
+            for platform in (nullcontext, lambda: patch.object(os, "posix_spawn", fallback)):
+                with platform():
+                    group = processes.ManagedGroup(["fixture"], env, remote.DEVNULL)
+                try:
                     await group.confirm_exec()
-                self.assertEqual(error.exception.errno, errno.ENOEXEC)
-            finally:
-                await group.stop()
+                    self.assertEqual(await group.wait(), 42)
+                finally:
+                    await group.stop()
+
+            (first / "fixture").chmod(0o600)
+            (second / "fixture").write_text("not an executable format either")
+            for platform in (nullcontext, lambda: patch.object(os, "posix_spawn", fallback)):
+                group = None
+                try:
+                    with platform(), self.assertRaises(OSError) as error:
+                        group = processes.ManagedGroup(["fixture"], env, remote.DEVNULL)
+                        await group.confirm_exec()
+                    self.assertEqual(error.exception.errno, errno.EACCES)
+                    self.assertEqual(error.exception.filename, "fixture")
+                finally:
+                    if group is not None:
+                        await group.stop()
 
     async def test_ready_attempt_can_use_more_than_two_seconds(self):
         lifecycle = remote.Lifecycle()
