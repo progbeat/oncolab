@@ -18,7 +18,7 @@ from asyncio.subprocess import DEVNULL
 from contextlib import asynccontextmanager, redirect_stderr, suppress
 from functools import partial
 from pathlib import Path
-from signal import SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTTOU, SIG_BLOCK, SIG_SETMASK, pthread_sigmask
+from signal import SIGTTOU, SIG_BLOCK, SIG_SETMASK, pthread_sigmask
 from tempfile import TemporaryFile
 
 if __package__:
@@ -615,7 +615,7 @@ async def schedule_setup(jobs, run, plan, drive, lifecycle, report):
 
 
 def main():
-    return asyncio.run(run_until_signal(run_remote(), (SIGINT, SIGQUIT, SIGHUP, SIGTERM)))
+    return asyncio.run(run_until_signal(run_remote()))
 
 
 def load_staged_json(directory, key, label):

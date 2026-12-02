@@ -444,9 +444,14 @@ Changing only `HOME` does not change the UID.
   `colab-runtime`. Do not use a key copied from an unverified connection.
 - oncolab can retry a recoverable connection failure while it knows setup
   has not started. If setup might already have started, a nonzero exit from
-  setup, the command, or SSH ends the launch. oncolab requests a stop for
-  the allocated VM and returns the exit status. A successful session
-  requests shutdown on the VM and returns without waiting for deallocation.
+  setup, the command, or SSH ends the launch. The launcher uses the exit
+  status returned by SSH. On failure it requests a stop for the allocated
+  VM and returns that status. A setup hook or command that starts a
+  separate background session is responsible for detaching its standard
+  streams. A descendant that keeps stdout or stderr open can delay setup
+  completion or keep the SSH channel open.
+  A successful session requests shutdown on the VM and returns without
+  waiting for deallocation.
 - In an interactive session the foreground command receives terminal signals
   directly. Interrupting setup or teardown cancels it and stops the VM.
 

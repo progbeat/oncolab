@@ -1,10 +1,7 @@
 """Own child process lifetimes and inherited descriptors."""
 import asyncio
-import fcntl
 import os
 import signal
-import termios
-from array import array
 from collections import namedtuple
 from contextlib import suppress
 from signal import SIGKILL, SIGTERM
@@ -20,23 +17,6 @@ class CommandStreams(asyncio.subprocess.SubprocessStreamProtocol):
         if self._transport.get_returncode():
             with suppress(ProcessLookupError):
                 os.killpg(self._transport.get_pid(), SIGKILL)
-            # A detached descendant can retain a writer. Deliver all bytes
-            # already in each pipe without waiting for that descendant's EOF.
-            for fd in (1, 2):
-                pipe = self._transport.get_pipe_transport(fd)
-                if pipe is not None and not pipe.is_closing():
-                    reader = pipe.get_extra_info("pipe").fileno()
-                    available = array("i", [0])
-                    fcntl.ioctl(reader, termios.FIONREAD, available)
-                    remaining = available[0]
-                    while remaining:
-                        data = os.read(reader, remaining)
-                        if not data:
-                            break
-                        # The transport may have already queued earlier bytes.
-                        self._loop.call_soon(self.pipe_data_received, fd, data)
-                        remaining -= len(data)
-                    pipe.close()
         super().process_exited()
 
 
@@ -96,7 +76,7 @@ async def command_result(argv, env=None, stdin=asyncio.subprocess.DEVNULL, *, ti
     return ProcessResult(argv, proc.returncode, stdout, stderr)
 
 
-async def run_until_signal(work, signals):
+async def run_until_signal(work):
     """Cancel the launch once and give its finally blocks time to finish."""
     loop = asyncio.get_running_loop()
     task = asyncio.create_task(work)
@@ -110,7 +90,7 @@ async def run_until_signal(work, signals):
             task.cancel()
 
     try:
-        for number in signals:
+        for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP, signal.SIGTERM):
             handler = signal.getsignal(number)
             if handler != signal.SIG_IGN:
                 previous[number] = handler

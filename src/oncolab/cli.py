@@ -23,7 +23,7 @@ from contextlib import AsyncExitStack, contextmanager, suppress
 from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
-from signal import SIGHUP, SIGTERM, SIGINT, SIGTTOU, SIG_BLOCK, SIG_SETMASK, pthread_sigmask
+from signal import SIGINT, SIGTTOU, SIG_BLOCK, SIG_SETMASK, pthread_sigmask
 from tempfile import TemporaryDirectory
 from asyncio import Event
 from time import monotonic
@@ -751,7 +751,7 @@ def main():
     args = None
     try:
         parser, args, command = parse_args()
-        return asyncio.run(run_until_signal(command_line(parser, args, command), (SIGINT, SIGTERM, SIGHUP)))
+        return asyncio.run(run_until_signal(command_line(parser, args, command)))
     except KeyboardInterrupt:
         write_diagnostic(cancel_footer(False, not os.environ.get("NO_COLOR")))
         return 130
@@ -914,8 +914,7 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
 def execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *,
             volumes=None):
     return asyncio.run(run_until_signal(execute_async(
-        args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, volumes=volumes),
-        (SIGINT, SIGTERM, SIGHUP)))
+        args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, volumes=volumes)))
 
 
 async def execute_async(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *,

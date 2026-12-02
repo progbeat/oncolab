@@ -173,44 +173,40 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
         finally:
             self.assertTrue(await lifecycle.cleanup(None))
 
-    async def test_failed_or_cancelled_setup_does_not_wait_for_detached_output_writer(self):
+    async def test_cancelled_setup_does_not_wait_for_detached_output_writer(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for cancel in (True, False):
-                with self.subTest(cancel=cancel):
-                    pid_file = Path(tmp) / str(cancel)
-                    command = [sys.executable, "-c", """
+            pid_file = Path(tmp) / "escaped"
+            command = [sys.executable, "-c", """
 import subprocess, sys, time
 from pathlib import Path
 child = subprocess.Popen(["sleep", "20"], start_new_session=True)
-Path(sys.argv[1]).write_text(str(child.pid))
-if sys.argv[2] == "True":
-    time.sleep(20)
-else:
-    sys.stderr.buffer.write(bytes(range(256)) * 800)
-    sys.exit(7)
-""", str(pid_file), str(cancel)]
-                    run = asyncio.create_task(remote.command_result(command))
+pending = Path(sys.argv[1]).with_suffix(".tmp")
+pending.write_text(str(child.pid))
+pending.rename(sys.argv[1])
+time.sleep(20)
+""", str(pid_file)]
+            run = asyncio.create_task(remote.command_result(command, os.environ))
+
+            async def started():
+                while not pid_file.exists():
+                    await asyncio.sleep(.01)
+
+            try:
+                await asyncio.wait_for(started(), 2)
+                run.cancel()
+                done, _ = await asyncio.wait((run,), timeout=1)
+                self.assertIn(run, done)
+                self.assertTrue(run.cancelled())
+            finally:
+                if pid_file.exists():
                     try:
-                        async with asyncio.timeout(2):
-                            while not pid_file.exists() or not pid_file.read_text():
-                                await asyncio.sleep(.01)
-                            if cancel:
-                                run.cancel()
-                                done, _ = await asyncio.wait((run,), timeout=1)
-                                self.assertIn(run, done)
-                                self.assertTrue(run.cancelled())
-                            else:
-                                result = await run
-                                self.assertEqual(result.returncode, 7)
-                                self.assertEqual(result.stderr, bytes(range(256)) * 800)
-                    finally:
-                        if pid_file.exists():
-                            try:
-                                os.kill(int(pid_file.read_text()), SIGKILL)
-                            except ProcessLookupError:
-                                pass
-                        run.cancel()
-                        await asyncio.gather(run, return_exceptions=True)
+                        os.kill(int(pid_file.read_text()), SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                if not run.done():
+                    run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+
 
     async def test_service_launch_failure_reports_actual_exec_error(self):
         lifecycle = remote.Lifecycle()

@@ -70,8 +70,7 @@ if "-M" in argv:
             raise SystemExit(255)
     if os.environ.get("TEST_SSH_FAILURE"):
         raise SystemExit(255)
-    staged = sys.stdin.buffer.read()
-    assert not staged or os.environ.get("TEST_SERIAL_RETRY") == "copied", "SSH bootstrap consumed payload stdin"
+    assert not sys.stdin.buffer.read(), "SSH bootstrap consumed payload stdin"
     if os.environ.get("TEST_SSH_AUTH_PROMPT"):
         assert "BatchMode=yes" not in argv
         with open("/dev/tty") as terminal:
@@ -80,13 +79,7 @@ if "-M" in argv:
     raise SystemExit(0)
 if mode := os.environ.get("TEST_SERIAL_RETRY"):
     root = Path(os.environ["XDG_CONFIG_HOME"])
-    published = root / "copy-published"
     if "-E" not in argv:
-        parts = shlex.split(argv[-1])
-        if parts[:2] == ["python3", "-c"] and "oncolab-copy:" in parts[2]:
-            sys.stdin.buffer.read()
-            with published.open("a") as copies:
-                copies.write("published\n")
         raise SystemExit(0)
     attempts = root / "serial-attempts"
     count = int(attempts.read_text()) if attempts.exists() else 0
@@ -99,12 +92,6 @@ if mode := os.environ.get("TEST_SERIAL_RETRY"):
             log.write_text('debug1: mux.c:muxclient(): example: Control socket "/tmp/fixture-mux" does not exist')
         elif mode == "ambiguous":
             log.write_text("mux_client_request_session: read from master failed: Broken pipe")
-        elif mode == "copied":
-            deadline = time.monotonic() + 3
-            while not published.exists() and time.monotonic() < deadline:
-                time.sleep(.01)
-            assert published.exists()
-            log.write_text("mux_client_request_session: session request failed: Session open refused by peer")
         raise SystemExit(255)
     print("done")
     raise SystemExit(0)
@@ -338,7 +325,7 @@ raise SystemExit(namespace["main"]())
 
     def test_launcher_releases_owned_vm_on_soft_termination(self):
         for number, closed in ((signal.SIGINT, False), (signal.SIGTERM, False),
-                               (signal.SIGHUP, False), (signal.SIGTERM, True)):
+                               (signal.SIGHUP, False), (signal.SIGQUIT, False), (signal.SIGTERM, True)):
             with self.subTest(number=number, closed_stderr=closed), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 oncolab, env = self.fake_commands(root)
