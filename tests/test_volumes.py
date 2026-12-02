@@ -137,7 +137,7 @@ class VolumeLifecycleTests(unittest.TestCase):
                     volume_hook.run("unmount", str(alias), "8000", "ro")
                 execute.assert_not_called()
 
-    def test_local_export_closes_when_launcher_is_killed(self):
+    def rclone_with_nfs(self):
         rclone = shutil.which("rclone")
         if not rclone:
             self.skipTest("requires rclone with NFS support")
@@ -145,6 +145,49 @@ class VolumeLifecycleTests(unittest.TestCase):
         types = subprocess.run([rclone, "rc", "--loopback", "serve/types"], env=env, capture_output=True)
         if types.returncode or "nfs" not in json.loads(types.stdout)["types"]:
             self.skipTest("requires rclone with NFS support")
+        return rclone, env
+
+    def test_consecutive_nfs_writes_coalesce_and_reach_host_on_close(self):
+        rclone, env = self.rclone_with_nfs()
+        try:
+            from pyNfsClient.mount import Mount
+            from pyNfsClient.nfs3 import NFSv3
+        except ImportError:
+            self.skipTest("requires pyNfsClient")
+
+        async def check(root):
+            source = root / "data"
+            source.mkdir()
+            target = source / "result"
+            target.touch()
+            plans = {"out": {"source": str(source), "read_only": False}}
+            blocks = [letter * 65536 for letter in "abcdefgh"]
+            auth = dict(flavor=1, machine_name="test", uid=os.getuid(), gid=os.getgid(), aux_gid=[])
+            async with LocalVolumes(plans, False) as exports:
+                address = ("127.0.0.1", exports.ports["out"])
+                mount = Mount(*address, 5, auth)
+                with socket.create_connection(address, timeout=5) as mount.client:
+                    handle = mount.mnt("/")["mountinfo"]["fhandle"]
+                nfs = NFSv3(*address, 5, auth)
+                with socket.create_connection(address, timeout=5) as nfs.client:
+                    file = nfs.lookup(handle, target.name)["resok"]["object"]["data"]
+                    for i, block in enumerate(blocks):
+                        self.assertEqual(nfs.write(file, i * len(block), len(block), block, 2)["status"], 0)
+                control, = root.glob("oc-vol-*/*.sock")
+                stats = subprocess.check_output([rclone, "rc", "--unix-socket", str(control), "core/stats"], env=env)
+                self.assertLessEqual(json.loads(stats)["bytes"], 2 * sum(map(len, blocks)))
+                # A briefly unreachable RC socket must not discard queued NFS writes.
+                offline = control.rename(control.with_suffix(".offline"))
+                asyncio.get_running_loop().call_later(.1, offline.rename, control)
+            self.assertEqual(target.read_bytes(), "".join(blocks).encode())
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as root, patch(
+            "oncolab.volumes.TemporaryDirectory", lambda **opts: tempfile.TemporaryDirectory(**(opts | {"dir": root})),
+        ):
+            asyncio.run(check(Path(root)))
+
+    def test_local_export_closes_when_launcher_is_killed(self):
+        rclone, env = self.rclone_with_nfs()
 
         launcher = """
 import asyncio, os, signal, socket, sys, tempfile

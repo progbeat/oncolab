@@ -83,9 +83,12 @@ Volume setup rejects a target that is already mounted. Teardown accepts a
 volume the command has already unmounted and refuses to unmount a different filesystem.
 
 Local volumes require rclone 1.76.0 or newer with NFS support. Writable
-volumes use a temporary rclone cache for the session. Local NFS exports stop
-when the launcher exits, including if it is killed. Save or verify any
-important results at their destination while the VM is still running.
+volumes use rclone's full VFS cache. Consecutive writes to an open or repeatedly
+updated file can share one copy back to the source directory. On orderly exit,
+the launcher asks rclone to start pending uploads and waits for its local write
+queue to empty before stopping the export and removing the temporary cache.
+Local NFS exports stop when the launcher exits, including if it is killed.
+Save or verify important results at their destination while the VM is still running.
 An interrupted session can lose pending writes.
 
 ## Profiles
@@ -280,7 +283,8 @@ can keep receiving its input after the main command starts; it may need the
 main command to connect before consuming the rest. A local read failure aborts the session.
 
 After a successful command, each started task's optional `teardown` runs
-before releasing its dependencies. A failed setup, command or teardown causes
+before releasing its dependencies. Oncolab waits for the teardown command to
+exit. The command sets its own timeout if it needs one. A failed setup, command or teardown causes
 the launcher to stop the allocated VM. An interrupted launch can end before
 hooks have run. Saving results is the responsibility of the command or user.
 Use `needs` for dependencies and `run` for commands. Older `depends` and
