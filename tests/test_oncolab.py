@@ -993,7 +993,7 @@ target = "/mnt/work"
 
         asyncio.run(exercise())
 
-    def test_nonzero_session_exit_forces_stop_and_preserves_status(self):
+    def test_local_launcher_stops_the_vm_after_every_ssh_exit_and_preserves_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "sessions.json"
             store.write_text(json.dumps({"vm": {"endpoint": "own-vm"}}))
@@ -1012,11 +1012,8 @@ target = "/mnt/work"
                       patch("oncolab.vm.stop_vm", side_effect=stop_vm) as stop):
                     self.assertEqual(cli.execute(args, ["true"], config, None, None, (), {}, False, False, store), status)
                     launch.assert_awaited_once()
-                    if status:
-                        stop.assert_awaited_once_with("own-vm", None)
-                        self.assertEqual(events[0], "stop VM")
-                    else:
-                        stop.assert_not_called()
+                    stop.assert_awaited_once_with("own-vm", None)
+                    self.assertEqual(events[0], "stop VM")
 
     def test_disconnect_stops_original_vm_without_replaying_command(self):
         with tempfile.TemporaryDirectory() as tmp:

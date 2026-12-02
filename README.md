@@ -8,9 +8,9 @@
 Run a command on a fresh Google Colab VM from your terminal. No notebook needed.
 Use a GPU for a script, open a remote shell, or preview a remote server on localhost.
 oncolab creates the VM and runs setup before your command. On success, the
-remote runner requests VM shutdown. If setup or the command fails, the
-launcher is interrupted, or the SSH connection is lost, oncolab asks Colab
-to stop that VM. Once setup may have started, the launch is never replayed.
+remote runner requests VM shutdown from inside the VM. The local launcher
+also asks Colab to stop that VM after SSH exits or the launch is interrupted.
+Once setup may have started, the launch is never replayed.
 
 [Quick start](https://github.com/progbeat/oncolab/blob/master/README.md#quick-start) · [Run a command](https://github.com/progbeat/oncolab/blob/master/README.md#run-a-command) · [Configure the VM](https://github.com/progbeat/oncolab/blob/master/README.md#configure-the-vm)
 

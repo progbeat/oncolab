@@ -208,7 +208,7 @@ raise SystemExit(namespace["main"]())
                                         capture_output=True, timeout=20)
                 self.assertEqual(result.returncode, 0 if succeeded else 255, result.stderr)
                 self.assertEqual(result.stdout, b"hello\n" if succeeded else b"")
-                self.assertEqual(released.is_file(), not succeeded)
+                self.assertTrue(released.is_file())
                 stores = (root / "bootstrap-stores").read_text().splitlines()
                 self.assertEqual(len(stores), expected_calls)
                 self.assertEqual(len(set(stores)), 1)
@@ -235,7 +235,7 @@ raise SystemExit(namespace["main"]())
                 self.assertEqual(result.stderr.count(f"{marker} Connecting via SSH".encode()), 1, result.stderr)
                 self.assertEqual(result.stderr.count("Connecting via SSH…".encode()), 1, result.stderr)
                 self.assertEqual(result.stdout, b"done\n" if not status else b"")
-                self.assertEqual((root / "released").exists(), status != 0)
+                self.assertTrue((root / "released").is_file())
 
     def test_interactive_ssh_timing_reports_refused_and_unconfirmed_entry(self):
         for mode in ("stale", "ambiguous"):

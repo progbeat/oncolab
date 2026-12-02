@@ -1,4 +1,4 @@
-"""Stop the allocated Colab VM when the local launch fails."""
+"""Release the allocated Colab VM from the local launcher."""
 
 import asyncio
 import json

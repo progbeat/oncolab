@@ -138,9 +138,8 @@ except Exception as exc:
 """
 
 
-async def finish_ssh_cleanup(cleanup):
-    # A signal can arrive after cleanup has started. Do not abandon the
-    # SSH process on cancellation; propagate it once cleanup is complete.
+async def finish_cleanup(cleanup):
+    # Finish the owned cleanup before propagating cancellation.
     task = asyncio.create_task(cleanup)
     try:
         await asyncio.shield(task)
@@ -161,7 +160,7 @@ async def ssh_cleanup(argv, *, timeout=5):
                 return await process.wait()
             finally:
                 if process.returncode is None:
-                    await finish_ssh_cleanup(stop_process(process, grace=1))
+                    await finish_cleanup(stop_process(process, grace=1))
     except (OSError, TimeoutError):
         return 255
 
@@ -530,7 +529,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
 
         async def connect():
             nonlocal connected_at
-            resources.push_async_callback(lambda: finish_ssh_cleanup(close_master()))
+            resources.push_async_callback(lambda: finish_cleanup(close_master()))
             try:
                 connected = await bootstrap_ssh([*ssh, *connect_options, ssh_host, stage], staged_input)
                 if not connected.returncode and volumes:
@@ -940,11 +939,5 @@ async def execute_async(args, command, config, ini, known_hosts, copies, task_gr
             if args.debug:
                 await write_diagnostics_async(debug_details(exc))
         finally:
-            if status != 0:
-                cleanup = asyncio.create_task(vm.stop())
-                try:
-                    await asyncio.shield(cleanup)
-                except asyncio.CancelledError:
-                    await cleanup
-                    raise
+            await finish_cleanup(vm.stop())
     return status if status >= 0 else 128 - status

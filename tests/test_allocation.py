@@ -203,6 +203,13 @@ class Protocol(unittest.TestCase):
             def ok(**payload):
                 return SimpleNamespace(status_code=200, text=json.dumps(payload))
 
+            # The VM may have stopped itself before the local launcher arrives.
+            session.request.reset_mock()
+            session.request.side_effect = [http(404), ok(assignments=[])]
+            backend.stop("own-vm")
+            self.assertEqual([c.args for c in session.request.call_args_list],
+                             [("GET", worker.API + "/unassign/own-vm"), ("GET", worker.API + "/assignments")])
+
             for stop_failure, retry, reauth in (
                 (http(429, 1), True, False),
                 (http(401), True, True),
