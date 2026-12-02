@@ -14,7 +14,7 @@ import time
 import unittest
 from pathlib import Path
 
-from allocator_fixture import fake_colab
+from allocator_fixture import fake_colab, fake_runtime
 
 
 class Terminal(unittest.TestCase):
@@ -175,7 +175,7 @@ raise SystemExit(namespace["main"]())
 ''')
         ssh.chmod(0o755)
         env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", NO_COLOR="1",
-                   TERM="xterm-256color", XDG_CONFIG_HOME=str(root))
+                   TERM="xterm-256color", XDG_CONFIG_HOME=str(root), **fake_runtime(root))
         return oncolab, env
 
     def test_installed_cli_preserves_piped_stdin(self):
@@ -266,22 +266,6 @@ raise SystemExit(namespace["main"]())
                 self.assertEqual(result.returncode, 255, result.stderr)
                 self.assertEqual(result.stderr.count("Connecting via SSH…".encode()), 1)
                 self.assertIn("✗ Connecting via SSH…".encode(), result.stderr)
-
-    def test_serial_does_not_retry_after_independent_copy_publishes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            oncolab, env = self.fake_commands(root)
-            source = root / "source"
-            source.write_text("fixture")
-            env.update(TEST_SERIAL_RETRY="copied",
-                       COLAB_CLI_RETRY_BACKOFF="0", TEST_RELEASE_MARKER=str(root / "released"))
-            result = subprocess.run([oncolab, "--copy", str(source), "--attempts", "2", "--", "true"],
-                                    env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
-            self.assertEqual(result.returncode, 255, result.stderr)
-            self.assertEqual(result.stdout, b"")
-            self.assertEqual((root / "serial-attempts").read_text(), "1")
-            self.assertEqual((root / "copy-published").read_text(), "published\n")
-            self.assertTrue((root / "released").exists())
 
     def test_ctrl_c_during_unlimited_ssh_backoff_releases_vm(self):
         with tempfile.TemporaryDirectory() as tmp:

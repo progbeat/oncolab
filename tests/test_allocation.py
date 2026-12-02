@@ -48,69 +48,11 @@ class Protocol(unittest.TestCase):
                           patch.object(vm, "colab_python", return_value=command), patch("sys.stderr", new_callable=io.StringIO) as stderr):
                         session = vm.VMSession(None, False, debug=debug)
                         session.record = ("fixture-vm", None)
-                        asyncio.run(session.release())
-                    self.assertTrue(session.unconfirmed)
+                        asyncio.run(session.stop())
                     warning, *details = stderr.getvalue().splitlines()
                     self.assertIn("[VM release unconfirmed]", warning)
                     self.assertIn("fixture-vm", warning)
                     self.assertEqual(details, [f"  {detail}"] if debug else [])
-
-    def test_background_release_keeps_pid_if_closing_credentials_fails(self):
-        with tempfile.TemporaryFile() as stream:
-            credentials = Mock(wraps=stream)
-            credentials.close.side_effect = OSError("temporary credential close failed")
-            with (patch.object(vm, "TemporaryFile", return_value=credentials),
-                  patch.object(vm, "release_command", return_value=[sys.executable]),
-                  patch.object(vm, "spawn_with_fds", return_value=4321) as spawn):
-                self.assertEqual(vm.check_release_in_background("fixture-vm", "a" * 64), 4321)
-            spawn.assert_called_once()
-
-    def test_detached_release_does_not_inherit_the_callers_extra_descriptors(self):
-        from oncolab.processes import spawn_with_fds
-
-        with tempfile.TemporaryFile() as extra:
-            fd = extra.fileno()
-            os.set_inheritable(fd, True)
-            code = "import os,sys\ntry: os.fstat(int(sys.argv[1]))\nexcept OSError: sys.exit(0)\nsys.exit(3)"
-            child = spawn_with_fds([sys.executable, "-c", code, str(fd)], setsid=True)
-            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 0)
-
-    def test_native_spawn_has_a_session_fallback_without_posix_spawn_setsid(self):
-        from oncolab.processes import spawn_with_fds
-
-        spawn, spawnp = os.posix_spawn, os.posix_spawnp
-
-        def without_setsid(start):
-            def run(*args, **kwargs):
-                if kwargs.get("setsid"):
-                    raise NotImplementedError("setsid unavailable")
-                return start(*args, **kwargs)
-            return run
-
-        with tempfile.TemporaryDirectory() as directory:
-            binary = Path(directory) / "fixture"
-            binary.write_text(f"#!{sys.executable}\nimport os,sys; sys.exit(os.getsid(0) != os.getpid())\n")
-            binary.chmod(0o700)
-            env = dict(os.environ, PATH=directory)
-            for argv, executable in (([str(binary)], None), (["fixture"], "/nonexistent/fixture")):
-                with (
-                    self.subTest(executable=executable),
-                    patch.object(os, "posix_spawn", without_setsid(spawn)),
-                    patch.object(os, "posix_spawnp", without_setsid(spawnp)),
-                ):
-                    pid = spawn_with_fds(argv, env=env, executable=executable, setsid=True)
-                    self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
-
-    def test_exec_bootstrap_does_not_add_overhead_to_payload_argv(self):
-        from base64 import b64decode
-        from oncolab.processes import exec_in_group
-
-        argv = ["/bin/true", "large payload argument" * 512]
-        with exec_in_group(argv, {"FIXTURE": os.fsdecode(b"\xe9")}, "session") as (command, fd):
-            self.assertNotIn(argv[1], command)
-            arguments, variables = json.loads(os.pread(fd, 1 << 16, 0))
-            self.assertEqual(list(map(b64decode, arguments)), list(map(os.fsencode, argv)))
-            self.assertEqual({b64decode(k): b64decode(v) for k, v in variables.items()}, {b"FIXTURE": b"\xe9"})
 
     def test_default_retry_starts_at_one_second_and_respects_server_delay(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["oncolab", "true"]):
@@ -376,36 +318,6 @@ class Protocol(unittest.TestCase):
         attempt.assert_called_once()
         sleep.assert_not_called()
 
-    def test_allocation_timeout_reports_only_confirmed_cleanup_information(self):
-        async def supervise(unconfirmed):
-            stdout = asyncio.StreamReader()
-
-            def cancel(signum):
-                self.assertEqual(signum, signal.SIGINT)
-                if unconfirmed:
-                    stdout.feed_data(worker_event)
-                stdout.feed_eof()
-
-            async def wait():
-                return 130
-
-            worker_event = b'{"error":"Release not verified.","unconfirmed":true}\n'
-            proc = SimpleNamespace(stdout=stdout, send_signal=cancel, wait=wait)
-            diagnostics = []
-            status = await allocation.supervise(proc, allocation.AllocationLabel(),
-                                                diagnostics,
-                                                Mock(side_effect=AssertionError("worker exited cleanly")),
-                                                debug=False, budget=0)
-            return status, diagnostics
-
-        for unconfirmed in (False, True):
-            with self.subTest(unconfirmed=unconfirmed):
-                status, diagnostics = asyncio.run(supervise(unconfirmed))
-                self.assertEqual(status, 124)
-                self.assertEqual([label for label, _ in diagnostics],
-                                 (["VM status unconfirmed"] if unconfirmed else []) + ["VM creation timed out"])
-                self.assertNotIn(allocation.CHECK, str(diagnostics))
-
     def test_signal_during_allocation_timeout_does_not_restart_reconciliation(self):
         async def exercise():
             interrupted = asyncio.Event()
@@ -414,7 +326,7 @@ class Protocol(unittest.TestCase):
                 wait=unittest.mock.AsyncMock(return_value=130),
             )
             cleanup = asyncio.create_task(allocation.supervise(
-                proc, allocation.AllocationLabel(), [], Mock(), debug=False, budget=0,
+                proc, allocation.AllocationLabel(), [], Mock(), budget=0,
             ))
             async with asyncio.timeout(2):
                 await interrupted.wait()
@@ -427,6 +339,19 @@ class Protocol(unittest.TestCase):
             proc.wait.assert_awaited_once()
 
         asyncio.run(exercise())
+
+    def test_interrupt_during_failed_allocation_finishes_the_stop(self):
+        backend = Mock(endpoint="own-vm")
+        backend.run.return_value = {}  # Missing SSH details after allocation.
+        def stop():
+            signal.raise_signal(signal.SIGINT)
+            backend.stop(backend.endpoint)
+        backend.cleanup.side_effect = stop
+        with tempfile.TemporaryDirectory() as tmp:
+            argv = ["worker", str(Path(tmp) / "store"), "vm", "NONE", "DEFAULT", "0", "1", "0", "2", "1"]
+            with patch.object(worker, "Allocation", return_value=backend), patch.object(sys, "argv", argv):
+                worker.main(io.StringIO())
+        backend.stop.assert_called_once_with("own-vm")
 
     def test_cancellation_cleanup_releases_only_the_matching_vm(self):
         backend = worker.Allocation(None, "NONE", "DEFAULT", False)
@@ -489,24 +414,17 @@ class Protocol(unittest.TestCase):
                                  [.75 if uncertain else .25, 1])
 
     def test_release_only_stops_the_exact_visible_vm(self):
-        for action, grants in (("--stop", ("", "a")), ("--stop-if-assigned", ("", "a", "b"))):
-            for grant in grants:
-                for visible in (False, True):
-                    with self.subTest(action=action, grant=grant, visible=visible):
-                        backend = Mock()
-                        backend.assignments.return_value = {"other-vm"} | ({"own-vm"} if visible else set())
-                        with (patch.object(worker.sys, "argv", ["worker", action, "own-vm"]),
-                              patch.object(worker.sys, "stdin", io.StringIO(grant * 64)),
-                              patch.object(worker, "connect", return_value=(None, None)),
-                              patch.object(worker, "release_grant", return_value="b" * 64),
-                              patch.object(worker, "Allocation", return_value=backend),
-                              patch.object(worker, "sleep"), patch.object(worker, "alarm"), patch.object(worker, "signal")):
-                            self.assertEqual(worker.main(), 0 if visible or grant == "b" else worker.STOP_NOT_VISIBLE)
-                        backend.assignments.assert_called_once()
-                        if visible:
-                            backend.stop.assert_called_once_with("own-vm", timeout=10)
-                        else:
-                            backend.stop.assert_not_called()
+        for visible in (False, True):
+            backend = Mock()
+            backend.assignments.return_value = {"other-vm"} | ({"own-vm"} if visible else set())
+            with (self.subTest(visible=visible), patch.object(worker, "connect", return_value=(None, None)),
+                  patch.object(worker, "Allocation", return_value=backend)):
+                self.assertEqual(worker.stop_owned_vm("own-vm", None), 0 if visible else worker.STOP_NOT_VISIBLE)
+            if visible:
+                backend.stop.assert_called_once()
+                self.assertEqual(backend.stop.call_args.args, ("own-vm",))
+            else:
+                backend.stop.assert_not_called()
 
     def test_worker_release_status_identifies_failed_phase(self):
         for phase, expected in (("auth", worker.STOP_AUTH), ("lookup", worker.STOP_LOOKUP),
@@ -583,27 +501,10 @@ class Protocol(unittest.TestCase):
         backend.uncertain = True
         backend.reconcile_after = 280
         with (patch.object(worker, "monotonic", return_value=100),
-              patch.object(backend, "lookup") as lookup, patch.object(worker, "emit") as emit):
-            backend.cleanup()
+              patch.object(backend, "lookup") as lookup, patch.object(worker, "emit")):
+            warning = backend.cleanup()
         lookup.assert_not_called()
-        self.assertIn("no identified VM could be stopped", emit.call_args.kwargs["error"])
-
-    def test_cleanup_is_armed_before_reporting_a_failed_post(self):
-        backend = Mock()
-        backend.run.side_effect = worker.Failure("POST timed out")
-        argv = ["worker", "/unused/sessions.json", "test", "NONE", "DEFAULT", "0", "1", "0", "120", "10"]
-        observed = []
-
-        def report(**event):
-            if "error" in event:
-                observed.append(handler.call_args.args)
-
-        with (patch.object(worker.sys, "argv", argv), patch.object(worker, "connect", return_value=(None, None)),
-              patch.object(worker, "Allocation", return_value=backend), patch.object(worker, "signal") as handler,
-              patch.object(worker, "emit", side_effect=report)):
-            self.assertEqual(worker.main(), 1)
-        self.assertEqual(observed, [(signal.SIGINT, signal.SIG_IGN)])
-        backend.cleanup.assert_called_once()
+        self.assertIn("no identified VM could be stopped", warning)
 
     def test_session_store_is_private_and_accepts_numeric_string_ttl(self):
         backend = worker.Allocation(None, "NONE", "DEFAULT", False)
@@ -614,19 +515,6 @@ class Protocol(unittest.TestCase):
             worker.save_session(store, "only-test-session", {"runtimeProxyInfo": info}, backend)
             self.assertEqual(store.stat().st_mode & 0o777, 0o600)
             self.assertEqual(json.loads(store.read_text())["only-test-session"]["endpoint"], "only-test-vm")
-
-    def test_signal_during_start_failure_reporting_preserves_status(self):
-        for signum in (signal.SIGTERM, signal.SIGHUP):
-            with self.subTest(signum=signum):
-                def report(message):
-                    if "Could not start session" in message:
-                        os.kill(os.getpid(), signum)
-
-                with (patch.object(cli, "allocate", side_effect=OSError("initialization failed")),
-                      patch.object(cli, "cancel_footer", return_value="[cancelled]"),
-                      patch.object(cli, "write_diagnostic_async", side_effect=report)):
-                    self.assertEqual(cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None,
-                                                 (), {}, False, False, Path("/nonexistent")), 128 + signum)
 
     def test_sigint_at_successful_handoff_releases_vm(self):
         for grant in ("a" * 64, None):

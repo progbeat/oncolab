@@ -2,6 +2,13 @@ import shlex
 import sys
 
 
+def fake_runtime(root):
+    runtime = root / "google" / "colab" / "runtime.py"
+    runtime.parent.mkdir(parents=True)
+    runtime.write_text("def unassign(): pass\n")
+    return {"PYTHONPATH": str(root), "TBE_RUNTIME_ADDR": "fixture"}
+
+
 def fake_colab(root):
     """Use a fake Python launcher so the installed CLI is exercised offline."""
     launcher = root / "python"
@@ -15,11 +22,6 @@ from pathlib import Path
 if Path(sys.argv[1]).name == "colab":
     del sys.argv[1]
 assert sys.argv[1] == "-I" and sys.argv[2].endswith("/allocation_worker.py")
-if sys.argv[3:4] == ["--stop-if-assigned"]:
-    if marker := os.environ.get("TEST_BACKGROUND_RELEASE_MARKER"):
-        assert sys.argv[4] == "fixture-vm" and sys.stdin.read() == "a" * 64
-        Path(marker).touch()
-    raise SystemExit(0)
 if sys.argv[3:4] == ["--stop"]:
     assert sys.argv[4] == "fixture-vm" and sys.stdin.read() == "a" * 64
     if ready := os.environ.get("TEST_RELEASE_READY"):
@@ -35,15 +37,14 @@ if mode == "crash":
     print("RuntimeError: secret-token", file=sys.stderr, flush=True)
     sys.exit(2)
 if mode == "login":
-    print(json.dumps({"error": "No usable Colab credentials. Run 'colab sessions' in a terminal to sign in."}), flush=True)
-    sys.exit(1)
+    print("[VM creation failed] No usable Colab credentials. Run 'colab sessions' in a terminal to sign in.", file=sys.stderr)
+    sys.exit(10)
 if mode == "unconfirmed":
-    print(json.dumps({"error": "HTTP 503: Colab service unavailable"}), flush=True)
-    print(json.dumps({"error": "Could not confirm allocation; check 'colab sessions'.", "unconfirmed": True}), flush=True)
-    sys.exit(1)
+    print("[VM creation unconfirmed] HTTP 503: Colab service unavailable. Could not confirm allocation; check 'colab sessions'.", file=sys.stderr)
+    sys.exit(10)
 if mode == "holdoff":
-    print(json.dumps({"error": "HTTP 429: Colab is rate limiting requests", "retry_after": 90000}), flush=True)
-    sys.exit(1)
+    print("[VM creation failed] HTTP 429: Colab is rate limiting requests; retry after 1.1d", file=sys.stderr)
+    sys.exit(10)
 if mode == "cancel":
     print(json.dumps({"label": "Waiting to retry…", "detail": "TEST_BACKOFF_STARTED", "deadline": time.monotonic() + 40}), flush=True)
     if ready := os.environ.get("TEST_ALLOCATION_READY"):

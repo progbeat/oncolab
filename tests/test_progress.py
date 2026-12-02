@@ -8,7 +8,6 @@ import select
 import signal
 import struct
 import socket
-import tempfile
 import subprocess
 import sys
 import termios
@@ -20,8 +19,7 @@ from unittest.mock import patch
 
 from oncolab.diagnostics import outcome
 from oncolab.duration import format_duration
-from oncolab.cli import read_setup_summary
-from oncolab.progress import SetupTimeline, display_label, progress_async, setup_summary_socket
+from oncolab.progress import SetupTimeline, display_label, progress_async
 from oncolab.remote import Lifecycle
 
 
@@ -210,70 +208,6 @@ assert asyncio.run(diagnostic_bytes_async(b'diagnostic\n'))
             self.assertEqual(asyncio.run(progress_async(
                 setup, False, False, setup=True, timings=True, summary_path="fixture",
             )), 1)
-
-    def test_forwarded_setup_summary_acknowledges_after_the_local_write(self):
-        from contextlib import contextmanager
-        from io import StringIO
-
-        with tempfile.TemporaryDirectory(prefix="oc-summary-", dir="/tmp") as directory:
-            path = directory + "/summary.sock"
-            with socket.socket(socket.AF_UNIX) as probe:
-                try:
-                    probe.bind(directory + "/probe")
-                except OSError as exc:
-                    if exc.errno in (errno.EPERM, errno.EACCES):
-                        self.skipTest("sandbox does not allow Unix sockets")
-                    raise
-            stderr = StringIO()
-            with patch("sys.stderr", stderr), contextmanager(setup_summary_socket)(path) as send:
-                async def transcript():
-                    async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
-                        async def connected(ok):
-                            self.assertTrue(ok)
-                            stderr.write("connected\n")
-
-                        tasks.create_task(read_setup_summary(path, ["Setting up…"], False, connected))
-                        await send(None)
-                        self.assertEqual(stderr.getvalue(), "connected\n")
-                        await send([(0, "Setting up…", 0, 2)])
-                        self.assertRegex(stderr.getvalue(), r"^connected\n✓ Setting up… +2\.0s\n$")
-
-                asyncio.run(transcript())
-            self.assertFalse(os.path.exists(path))
-
-    def test_cancelling_summary_reader_survives_peer_reset(self):
-        async def check():
-            started = asyncio.Event()
-            stream = asyncio.StreamReader()
-            stream.feed_data(b"null\n")
-
-            class Peer:
-                def write(self, _data):
-                    pass
-
-                def close(self):
-                    pass
-
-                async def drain(self):
-                    raise ConnectionResetError
-
-                async def wait_closed(self):
-                    raise ConnectionResetError
-
-            async def finish(_ok):
-                started.set()
-                await asyncio.Future()
-
-            with patch("asyncio.open_unix_connection",
-                       side_effect=[(stream, Peer()), FileNotFoundError]) as connect:
-                reader = asyncio.create_task(read_setup_summary("fixture", (), False, finish))
-                await started.wait()
-                reader.cancel()
-                result, = await asyncio.gather(reader, return_exceptions=True)
-            self.assertIsInstance(result, asyncio.CancelledError)
-            connect.assert_awaited_once()
-
-        asyncio.run(check())
 
     def test_setup_checks_follow_readiness_and_drop_eliminated_branches(self):
         timeline = SetupTimeline()

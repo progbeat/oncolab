@@ -58,9 +58,8 @@ oncolab asks Colab to stop the VM if the connection cannot continue. It
 never retries a command that may have started. Check any expected outputs
 before running it again.
 
-OpenSSH versions older than 8.5 cannot reliably distinguish command exit
-status 255 from a lost connection. In that case, oncolab may attempt to
-stop the VM before returning 255.
+A command that itself exits with status 255 also returns 255 and causes a
+stop request. A lost connection can leave the outcome of the command unknown.
 
 ### oncolab could not confirm the VM stopped
 

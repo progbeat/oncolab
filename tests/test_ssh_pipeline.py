@@ -12,7 +12,6 @@ import time
 import unittest
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
 
 from oncolab.remote import run_teardown
 
@@ -69,12 +68,31 @@ def wait_file(path):
 
 
 NO_VM_RUNNER = (
-    "from oncolab import remote; remote.queue_vm_release = lambda **_: None; "
+    "from unittest.mock import AsyncMock; from oncolab import remote; remote.queue_vm_release = AsyncMock(); "
     "raise SystemExit(remote.main())"
 )
 
 
 class RemoteSSH(unittest.TestCase):
+    def test_failed_command_releases_output_inherited_by_background_children(self):
+        script = "sleep 15 & echo failed >&2; exit 7"
+        for path in ("setup", "payload"):
+            with self.subTest(path=path):
+                code = """
+import asyncio, os, sys
+from oncolab.processes import command_result
+from oncolab.remote import run_payload
+argv = ["sh", "-c", sys.argv[2]]
+if sys.argv[1] == "setup":
+    result = asyncio.run(command_result(argv))
+    sys.stderr.buffer.write(result.stderr)
+    sys.exit(result.returncode)
+sys.exit(asyncio.run(run_payload(argv, os.environ)))
+"""
+                result = subprocess.run([sys.executable, "-c", code, path, script],
+                                        capture_output=True, timeout=2)
+                self.assertEqual((result.returncode, result.stderr), (7, b"failed\n"))
+
     def test_release_worker_starts_python_outside_the_command_workdir(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -89,66 +107,19 @@ class RemoteSSH(unittest.TestCase):
             (modules / "google" / "colab" / "runtime.py").write_text(
                 f"from pathlib import Path\ndef unassign(): Path({str(root / 'released')!r}).touch()")
             worker = """
-import os
+import asyncio, os
 from oncolab import remote
-spawn = remote.spawn_with_fds
-def join(*args, **kwargs):
-    pid = spawn(*args, **kwargs)
-    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
 os.chdir(os.environ["TEST_WORKDIR"])
 os.environ["PYTHONPATH"] = os.pathsep.join((".", os.environ["TEST_MODULES"]))
-remote.spawn_with_fds = join
-remote.queue_vm_release()
+asyncio.run(remote.queue_vm_release(grace=0))
 """
-            subprocess.run([sys.executable, "-c", worker], check=True, timeout=8, env=dict(
-                os.environ, TEST_WORKDIR=str(work), TEST_MODULES=str(modules), TBE_RUNTIME_ADDR="fixture",
-            ))
-            self.assertTrue((root / "released").is_file())
+            env = dict(os.environ, TEST_WORKDIR=str(work), TEST_MODULES=str(modules), TBE_RUNTIME_ADDR="fixture")
+            subprocess.run([sys.executable, "-c", worker], check=True, timeout=8, env=env)
+            wait_file(root / "released")
             self.assertFalse((root / "started-in-workdir").exists())
-
-    def test_signal_during_spawn_has_no_orderly_writeback(self):
-        from oncolab import remote
-
-        async def check(number):
-            state = remote.Lifecycle()
-            child = Mock(wait=AsyncMock(return_value=0))
-
-            async def spawn(*_args, **_kwargs):
-                state.interrupt(number, None)
-                return child
-
-            with patch.object(remote.asyncio, "create_subprocess_exec", side_effect=spawn):
-                self.assertEqual(await remote.run_payload(["true"], {}, state), -number)
-            self.assertTrue(state.payload_lost)
-            child.send_signal.assert_called_once_with(number)
-
-        for number in (signal.SIGINT, signal.SIGTERM):
-            with self.subTest(number=number), patch.object(sys.stdin, "isatty", return_value=True):
-                asyncio.run(check(number))
-
-    def test_runner_propagates_an_external_hangup(self):
-        from oncolab import remote
-
-        async def check():
-            state = remote.Lifecycle()
-            ready = asyncio.Event()
-
-            async def wait():
-                ready.set()
-                await asyncio.Future()
-
-            child = Mock(wait=wait)
-            with (patch.object(remote.asyncio, "create_subprocess_exec", return_value=child),
-                  patch.object(sys.stdin, "isatty", return_value=False)):
-                task = asyncio.create_task(remote.run_payload(["true"], {}, state))
-                async with asyncio.timeout(2):
-                    await ready.wait()
-                    state.interrupt(signal.SIGHUP, None)
-                    self.assertEqual(await task, -signal.SIGHUP)
-            child.send_signal.assert_called_once_with(signal.SIGHUP)
-            self.assertTrue(state.payload_lost)
-
-        asyncio.run(check())
+            (modules / "google" / "colab" / "runtime.py").write_text("raise ImportError('missing runtime')")
+            failed = subprocess.run([sys.executable, "-c", worker], capture_output=True, timeout=8, env=env)
+            self.assertNotEqual(failed.returncode, 0)
 
     def test_external_payload_stop_does_not_run_teardown(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -165,7 +136,7 @@ remote.queue_vm_release()
                     proc.send_signal(signal.SIGTERM)
                     self.assertEqual(proc.wait(timeout=3), 143)
                     self.assertFalse((root / "teardown").exists())
-                    self.assertIn(b"writeback was not confirmed", proc.stderr.read1(4096))
+                    self.assertNotIn(b"Traceback", proc.stderr.read())
                 finally:
                     if proc.poll() is None:
                         proc.kill()
@@ -173,35 +144,8 @@ remote.queue_vm_release()
                         with suppress(ProcessLookupError):
                             os.kill(int((root / "pid").read_text()), signal.SIGKILL)
 
-    def test_interrupted_payload_never_spawns(self):
-        from oncolab import remote
-
-        class InterruptedAtRegistration(remote.Lifecycle):
-            def __setattr__(self, name, value):
-                if name == "payload" and value is not None:
-                    self.interrupt(signal.SIGTERM, None)
-                super().__setattr__(name, value)
-
-        state = InterruptedAtRegistration()
-        with patch.object(remote.asyncio, "create_subprocess_exec") as spawn:
-            self.assertEqual(asyncio.run(remote.run_payload(["true"], {}, state)), -signal.SIGTERM)
-        spawn.assert_not_called()
-
-    def test_interrupt_queued_before_child_creation_never_spawns(self):
-        from oncolab import remote
-
-        async def check():
-            state = remote.Lifecycle()
-            asyncio.get_running_loop().call_soon(state.interrupt, signal.SIGINT, None)
-            with patch.object(remote.asyncio, "create_subprocess_exec") as spawn:
-                self.assertEqual(await remote.run_payload(["true"], {}, state), -signal.SIGINT)
-            spawn.assert_not_called()
-
-        asyncio.run(check())
-
     def test_headless_payload_can_signal_its_group_without_cancelling_runner(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
             plan = teardown_plan(directory, "from pathlib import Path; Path('teardown').touch()")
             command = ("import os, signal, sys; "
                        "signal.signal(signal.SIGINT, lambda *_: sys.exit(42)); "
@@ -212,11 +156,10 @@ remote.queue_vm_release()
                 stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=6,
             )
             self.assertEqual(result.returncode, 42, result.stderr)
-            self.assertTrue((root / "teardown").exists())
+            self.assertFalse(Path(directory, "teardown").exists())
 
     def test_foreground_payload_can_read_tty_and_signal_its_group(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
             plan = teardown_plan(directory, "from pathlib import Path; Path('teardown').touch()")
             command = """
 trap '' TTIN
@@ -245,15 +188,14 @@ asyncio.create_subprocess_exec = delayed_spawn
             argv = ["-c", runner, "/unused", "0", json.dumps(plan), "sh", "-ec", command]
             with forked_pty(argv) as (pid, fd):
                 os.write(fd, b"fixture\n")
-                wait_file(root / "teardown")
                 self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 42)
 
     def test_tty_bootstrap_preserves_the_payload_environment(self):
         runner = """
 import asyncio
-from oncolab.remote import Lifecycle, run_payload
+from oncolab.remote import run_payload
 environment = {"PATH": "/usr/bin:/bin", "LANG": "C", "PYTHONHOME": "/unused"}
-exit(asyncio.run(run_payload(["/usr/bin/env"], environment, Lifecycle())))
+exit(asyncio.run(run_payload(["/usr/bin/env"], environment)))
 """
         with forked_pty(["-c", runner]) as (pid, fd):
             output = read_pty(fd, b"never", timeout=3)
@@ -291,24 +233,6 @@ print(f"payload-start-status={status}", flush=True)
         finally:
             os.close(reader)
 
-    def test_ctrl_c_after_terminal_claim_does_not_raise_in_the_bootstrap(self):
-        runner = """
-import asyncio
-from oncolab import processes
-from oncolab.remote import Lifecycle, start_payload
-claim = "os.tcsetpgrp(0, os.getpgrp())"
-processes.EXEC_IN_GROUP = processes.EXEC_IN_GROUP.replace(
-    claim, claim + "; print('tty-claimed', flush=True); signal.pause()")
-state = Lifecycle()
-state.configure_environment({}, {})
-raise SystemExit(asyncio.run(start_payload(state, ["true"], "/usr/bin:/bin", {}, {})))
-"""
-        with forked_pty(["-c", runner]) as (pid, fd):
-            self.assertIn(b"tty-claimed", read_pty(fd, b"tty-claimed"))
-            os.write(fd, b"\x03")
-            self.assertNotIn(b"KeyboardInterrupt", read_pty(fd, b"never"))
-            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 130)
-
     def test_native_quit_goes_to_the_payload_and_keeps_teardown(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -320,7 +244,6 @@ raise SystemExit(asyncio.run(start_payload(state, ["true"], "/usr/bin:/bin", {},
             with forked_pty(argv) as (pid, fd):
                 wait_file(root / "ready")
                 os.write(fd, b"\x1c")
-                wait_file(root / "teardown")
                 self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 42)
 
     def test_teardown_does_not_inherit_the_payload_controlling_terminal(self):
@@ -369,7 +292,7 @@ async def spawn_after_claim(*args, **kwargs):
         Path("spawn-observed").touch()
     return process
 asyncio.create_subprocess_exec = spawn_after_claim
-def released(**_):
+async def released(**_):
     assert os.tcgetpgrp(0) == os.getpgrp()
 remote.queue_vm_release = released
 raise SystemExit(remote.main())
@@ -393,11 +316,10 @@ raise SystemExit(remote.main())
             with forked_pty(argv) as (pid, fd):
                 wait_file(root / "setup-started")
                 os.write(fd, b"\x03")
-                wait_file(root / "released")
                 self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 130)
                 self.assertFalse((root / "payload-ran").exists())
 
-    def test_serial_native_pty_ctrl_c_keeps_orderly_teardown_running(self):
+    def test_ctrl_c_during_teardown_stops_the_session(self):
         with tempfile.TemporaryDirectory() as directory:
             hook = """
 import signal
@@ -415,9 +337,7 @@ print("teardown finished", flush=True)
             with forked_pty(argv) as (pid, fd):
                 wait_file(Path(directory, "started"))
                 os.write(fd, b"\x03")
-                Path(directory, "continue").touch()
-                self.assertIn(b"teardown finished", read_pty(fd, b"teardown finished", timeout=8))
-                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 130)
 
     def test_serial_teardown_log_does_not_depend_on_spool_writes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -427,7 +347,7 @@ print("teardown finished", flush=True)
                 "os.write(2, b'x' * 131072 + b'teardown log'); Path('finished').touch()"
             )
             plan = teardown_plan(directory, hook)
-            runner = subprocess.run([sys.executable, "-m", "oncolab.remote", "/unused",
+            runner = subprocess.run([sys.executable, "-c", NO_VM_RUNNER, "/unused",
                                      "0", json.dumps(plan), "true"], capture_output=True, timeout=8)
             self.assertEqual(runner.returncode, 0, runner.stderr)
             self.assertTrue(Path(directory, "finished").exists())
@@ -452,7 +372,7 @@ print("teardown finished", flush=True)
                 "os.write(2, b'x' * (8 * 1024 * 1024)); Path('finished').touch()"
             )
             plan = teardown_plan(directory, hook)
-            runner = subprocess.Popen([sys.executable, "-m", "oncolab.remote", "/unused",
+            runner = subprocess.Popen([sys.executable, "-c", NO_VM_RUNNER, "/unused",
                                        "0", json.dumps(plan), "true"], stderr=subprocess.PIPE)
             try:
                 wait_file(Path(directory, "finished"))

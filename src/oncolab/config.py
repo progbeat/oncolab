@@ -219,7 +219,7 @@ def selected_setup(entries, command, cli_needs, cli_volume_names):
         raise ConfigError("Setup dependencies contain a cycle") from exc
 
 
-def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=None, cli_needs=()):
+def parse_plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=None, cli_needs=()):
     if path is None:
         path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "oncolab/config.toml"
         if not path.exists():
@@ -375,14 +375,18 @@ def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=None, cli
         config["volumes"] = volumes
     if forwards:
         config["ports"] = forwards
-    rclone_path = None
-    if mounts:
-        rclone_path = (local_path(rclone["config"], base, "rclone.config")
-                       if "config" in rclone else default_rclone_config())
+    rclone_path = local_path(rclone["config"], base, "rclone.config") if mounts and "config" in rclone else None
     return config, rclone_path, known_hosts
 
 
-def default_rclone_config():
+def plan(path, **options):
+    config, rclone_path, known_hosts = parse_plan(path, **options)
+    if config["mounts"] and rclone_path is None:
+        rclone_path = asyncio.run(default_rclone_config())
+    return config, rclone_path, known_hosts
+
+
+async def default_rclone_config():
     if "RCLONE_CONFIG" in os.environ:
         path = os.environ["RCLONE_CONFIG"]
         if not path or path == os.devnull or Path(path).name == "notfound":
@@ -392,7 +396,7 @@ def default_rclone_config():
 
     if executable := which("rclone"):
         try:
-            result = asyncio.run(command_result([executable, "config", "file"], timeout=5))
+            result = await command_result([executable, "config", "file"], timeout=5)
             if result.returncode:
                 raise OSError("rclone config file failed")
             output = result.stdout

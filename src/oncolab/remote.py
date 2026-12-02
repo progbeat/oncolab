@@ -7,7 +7,7 @@ allocation, local failure recovery, and the SSH transport to the launcher.
 """
 
 import asyncio
-import fcntl
+import socket
 import json
 import os
 import shutil
@@ -15,19 +15,16 @@ import stat
 import sys
 import time
 from asyncio.subprocess import DEVNULL
-from contextlib import ExitStack, asynccontextmanager, redirect_stderr, suppress
+from contextlib import asynccontextmanager, redirect_stderr, suppress
 from functools import partial
 from pathlib import Path
-from signal import SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTTOU, SIG_IGN, signal
+from signal import SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTTOU, SIG_BLOCK, SIG_SETMASK, pthread_sigmask
 from tempfile import TemporaryFile
 
 if __package__:
     from .diagnostics import Diagnostics, diagnostic_bytes_async, outcome, safe_subprocess_details
     from .env import expand_profile_env
-    from .processes import (
-        CHILD_SIGNALS, ManagedGroup, ProcessResult, command_result, exec_error_pipe, exec_in_group, finish_spawn,
-        read_exec_errno, spawn_with_fds,
-    )
+    from .processes import command_result, run_until_signal, start_group, stop_group
     from .progress import progress_async
 
 
@@ -63,22 +60,12 @@ async def spool_diagnostics(diagnostics):
 TEARDOWN_LOG_LIMIT = 4 * 1024 * 1024
 
 
-class TeardownUnconfirmed(RuntimeError):
-    """The VM cannot confirm that a hook stopped using its dependencies."""
-
-
 async def run_teardown_group(argv, environment, output):
-    group = ManagedGroup(argv, environment, DEVNULL, output=output)
+    group = await start_group(argv, environment, DEVNULL, output=output)
     try:
-        await group.confirm_exec()
         return await group.wait() == 0
     finally:
-        try:
-            stopped = await group.stop()
-        except OSError as exc:
-            raise TeardownUnconfirmed(str(exc)) from exc
-        if not stopped:
-            raise TeardownUnconfirmed(f"Could not stop process group {group.pid}.")
+        await stop_group(group)
 
 
 async def run_teardown(hook, environment, *, spool):
@@ -190,7 +177,6 @@ class DriveMounts:
         self.attached = []
         self.server = None
         self.environment = None
-        self.uncertain = False
 
     async def rc(self, method, **parameters):
         command = ["rclone", "--config", "/dev/null", "rc", "--unix-socket", str(self.socket),
@@ -198,22 +184,13 @@ class DriveMounts:
         try:
             result = await command_result(command, self.environment, timeout=45)
         except TimeoutError as exc:
-            if method == "mount/mount":
-                # A timed-out client is not proof that the daemon did not mount.
-                self.uncertain = True
             raise RuntimeError(f"rclone {method} timed out") from exc
         if result.returncode:
             raise RuntimeError(f"rclone {method} failed (exit {result.returncode})")
 
     async def start(self):
         argv = ["rclone", "--config", str(self.config), "rcd", "--rc-addr", str(self.socket), "--rc-no-auth"]
-        self.server = ManagedGroup(argv, self.environment, DEVNULL)
-        try:
-            await self.server.confirm_exec()
-        except OSError:
-            if self.server.pid is None:
-                self.server = None
-            raise
+        self.server = await start_group(argv, self.environment, DEVNULL)
         for _ in range(150):
             if self.socket.is_socket():
                 return
@@ -222,32 +199,14 @@ class DriveMounts:
             await asyncio.sleep(.1)
         raise RuntimeError("rclone did not open its private control socket")
 
-    async def attach(self, mount, *, setup_interrupted):
+    async def attach(self, mount):
         target = Path(mount["target"])
         target.mkdir(parents=True, exist_ok=True)
         if target.resolve() != target or any(target.iterdir()):
             raise RuntimeError(f"Mount target must be an empty directory without symlinks: {target}")
-
-        async def mount_and_record():
-            try:
-                await self.rc("mount/mount", fs=mount["source"], mountPoint=str(target),
-                              vfsOpt={"ReadOnly": mount["read_only"]})
-            except RuntimeError:
-                if target.is_mount():
-                    self.attached.append(target)
-                raise
-            self.attached.append(target)
-
-        operation = asyncio.create_task(mount_and_record())
-        try:
-            await asyncio.shield(operation)
-        except asyncio.CancelledError:
-            # Preserve mount bookkeeping for ordinary failure cleanup, not
-            # for an interrupted setup whose VM will be discarded.
-            if setup_interrupted():
-                operation.cancel()
-            await asyncio.gather(operation, return_exceptions=True)
-            raise
+        await self.rc("mount/mount", fs=mount["source"], mountPoint=str(target),
+                      vfsOpt={"ReadOnly": mount["read_only"]})
+        self.attached.append(target)
 
     def seal(self):
         try:
@@ -266,89 +225,24 @@ class DriveMounts:
             self.attached.remove(target)
         return True
 
-    async def close(self, preserve=(), *, keep_daemon=False):
-        self.seal()
-        results = [await self.detach(path) for path in reversed(self.attached[:]) if path not in preserve]
-        if self.uncertain:
-            await report_async("Cleanup incomplete", "Drive mount state is uncertain; the mount daemon is still running.")
-        if not all(results) or self.attached or keep_daemon or self.uncertain:
-            return False
-        if self.server is not None:
-            if not await stop_managed_group(self.server):
-                return False
-        return True
 
 
-async def wait_copy(result, *, start_timeout=30, broker=None, input_pipe=None):
-    path = Path(result)
-    pid_path = path.with_name("copy-pid")
+@asynccontextmanager
+async def file_stream(plan, key):
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + start_timeout
-    admission_deadline = None
-
-    def read(path):
-        try:
-            return path.read_text()
-        except FileNotFoundError:
-            return ""
-
-    statuses = ("ok", "failed", "short") if input_pipe else ("ok", "failed")
-    while True:
-        if input_pipe and path.with_name("writer-ready").exists():
-            input_pipe.writer_attached()
-        status = read(path)
-        if status in statuses:
-            if input_pipe:
-                input_pipe.release("keeper")
-            return ProcessResult([], int(status == "failed"), None, None)
-
-        pid_text = read(pid_path)
-        try:
-            broker_text = read(broker) if broker else ""
-            broker_alive = broker_text.endswith("\n")
-            if broker_alive:
-                os.kill(int(broker_text), 0)
-                heartbeat = Path(broker).with_name("broker-heartbeat")
-                try:
-                    if time.time() - heartbeat.stat().st_mtime > max(5, start_timeout):
-                        raise ProcessLookupError
-                except FileNotFoundError:
-                    # Startup writes the heartbeat before publishing the PID.
-                    if loop.time() >= deadline:
-                        raise ProcessLookupError
-            if pid_text.endswith("\n"):
-                os.kill(int(pid_text), 0)
-            elif broker_alive and path.with_name("admitted").exists():
-                if admission_deadline is None:
-                    admission_deadline = loop.time() + start_timeout
-                elif loop.time() >= admission_deadline:
-                    raise ProcessLookupError
-            elif not broker_alive and loop.time() >= deadline:
-                raise ProcessLookupError
-        except ProcessLookupError:
-            if read(path) in statuses:
-                continue  # Receiver may have published just before exiting.
-            if broker:
-                try:
-                    path.with_name("cancelled").touch()
-                except FileNotFoundError:
-                    pass
-            return ProcessResult([], 1, None, b"oncolab: copy receiver exited or did not start\n")
-        await asyncio.sleep(.10)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+        stream.setblocking(False)
+        await loop.sock_connect(stream, plan["copy_socket"])
+        await loop.sock_sendall(stream, (key + "\n").encode("ascii"))
+        stream.setblocking(True)  # The consuming subprocess owns reads on this socket.
+        yield stream
 
 
-async def quiesce_archive(result, deadline):
-    lock = Path(result).with_name("publication-lock")
-    with lock.open("a") as publication:
-        while True:
-            try:
-                fcntl.flock(publication, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return True
-            except BlockingIOError:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                await asyncio.sleep(min(.05, remaining))
+async def receive_files(plan, archive):
+    key, targets, modes = archive
+    async with file_stream(plan, key) as stream:
+        return await command_result([sys.executable, "-I", str(Path(plan["jobdir"]) / "copy.py"),
+                                     "receive", json.dumps([targets, modes])], stdin=stream)
 
 
 def enter_workdir(plan):
@@ -357,100 +251,12 @@ def enter_workdir(plan):
     os.chdir(workdir)
 
 
-async def stop_managed_group(group):
-    if await group.stop():
-        return True
-    await report_async("Process still running", f"Could not stop process group {group.pid}.")
-    return False
-
-
-class TaskInput:
-    """One producer, one task, and no access to the session's command stdin."""
-
-    def __init__(self, result, broker):
-        self.result = Path(result)
-        self.broker = broker
-        self.fifo = self.result.with_name("stdin")
-        self.reader = self.keeper = None
-        self.attached = asyncio.Event()
-
-    def release(self, name):
-        fd = getattr(self, name)
-        if fd is not None:
-            setattr(self, name, None)
-            os.close(fd)
-
-    def launched(self):
-        # The child now owns stdin. Keep only a writer until the remote
-        # sender joins the FIFO, so the child cannot see premature EOF.
-        self.release("reader")
-        self.result.with_name("requested").touch()
-
-    def writer_attached(self):
-        self.release("keeper")
-        self.attached.set()
-
-    async def run(self, command, *, service):
-        process = delivery = attachment = None
-        detached = False
-        self.fifo.parent.mkdir(mode=0o700, exist_ok=True)
-        os.mkfifo(self.fifo, 0o600)
-        try:
-            self.reader = os.open(self.fifo, os.O_RDONLY | os.O_NONBLOCK)
-            self.keeper = os.open(self.fifo, os.O_WRONLY | os.O_NONBLOCK)
-            os.set_blocking(self.reader, True)
-            process = asyncio.create_task(command(self.reader, self.launched))
-            delivery = asyncio.create_task(wait_copy(self.result, broker=self.broker, input_pipe=self))
-            await asyncio.wait((process, delivery), return_when=asyncio.FIRST_COMPLETED)
-            if process.done():
-                result = process.result()
-                if result is not None and result.returncode:
-                    return result
-                if not delivery.done():
-                    if service:
-                        attachment = asyncio.create_task(self.attached.wait())
-                        await asyncio.wait((delivery, attachment), return_when=asyncio.FIRST_COMPLETED)
-                        if not delivery.done():
-                            # A ready service may consume input only once the main
-                            # command connects. The SSH helper now owns the
-                            # unnamed pipe's writer; do not wait for it to see EOF.
-                            detached = True
-                            return result
-                    else:
-                        try:
-                            await asyncio.wait_for(asyncio.shield(delivery), 3)
-                        except TimeoutError:
-                            # A successful finite command can intentionally stop
-                            # reading before its writer has even started.
-                            return result
-            transferred = await delivery
-            if transferred.returncode:
-                return transferred
-            return await process
-        finally:
-            try:
-                if not detached and (delivery is None or not delivery.done()):
-                    self.result.with_name("cancelled").touch()
-            finally:
-                self.release("reader")
-                self.release("keeper")
-                self.fifo.unlink(missing_ok=True)
-                tasks = [task for task in (process, delivery, attachment) if task is not None]
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-
 class SetupPreflightError(RuntimeError):
     pass
 
 
 class Lifecycle:
     def __init__(self):
-        self.setup = self.payload = None
-        self.payload_completed = self.payload_lost = False
-        self.interrupted = 0
         self.environment = None
         self.profile_environment = None
         self.nodes = {}
@@ -481,54 +287,27 @@ class Lifecycle:
         for data in deferred or ():
             await self.diagnostics.write_async(data if isinstance(data, bytes) else (data + "\n").encode())
 
-    def interrupt(self, number, _):
-        if not self.interrupted:
-            self.interrupted = number
-            if task := self.setup or self.payload:
-                def cancel_active():
-                    if task in (self.setup, self.payload):
-                        task.cancel()
-                task.get_loop().call_soon_threadsafe(cancel_active)
-
     async def prepare(self, run, plan, drive):
-        self.setup = asyncio.current_task()
         setup_event = getattr(run, "setup_event", None)
         status = 1
         try:
             if setup_event:
                 setup_event("setup-start", time.monotonic())
-            if self.interrupted:
-                return 128 + self.interrupted
             result = await setup_all(run, plan, drive, self)
-            if self.interrupted:
-                result = 128 + self.interrupted
-            elif result == 0:
+            if result == 0:
                 self.check_services()
             status = result
             return status
         except SetupPreflightError as exc:
             await self.write_setup_output(remote_outcome("Setup failed", str(exc)))
             return status
-        except asyncio.CancelledError:
-            if not self.interrupted:
-                raise
-            return 128 + self.interrupted
         finally:
-            self.setup = None
             if setup_event:
                 setup_event("setup-finish", time.monotonic(), status)
 
-    async def start(self, name, step, stdin, on_start=None):
+    async def start(self, name, step, stdin):
         argv = step["start"]
-        service = self.services[name] = ManagedGroup(argv, self.environment, stdin)
-        try:
-            await service.confirm_exec()
-        except OSError:
-            if service.pid is None:
-                del self.services[name]
-            raise
-        if on_start:
-            on_start()
+        service = self.services[name] = await start_group(argv, self.environment, stdin)
         # Give an immediate exit a chance to become observable before admission.
         await asyncio.sleep(.05)
         if service.returncode is None:
@@ -560,71 +339,24 @@ class Lifecycle:
 
     async def cleanup(self, drive, *, run_hook=None):
         run_hook = run_hook or partial(run_teardown, spool=None)
-        held = {}  # Whether a dependent may still be writing.
-        failed = False
-
-        def hold(name, *, may_write=False):
-            may_write = may_write or name in self.services or "mount_target" in self.nodes[name][0]
-            if name not in held or (may_write and not held[name]):
-                held[name] = may_write
-                for dep in self.nodes[name][1]:
-                    hold(dep, may_write=may_write)
-
-        archives = {}
-        for name in self.began:
-            if result := self.nodes[name][0].get("copy_result"):
-                try:
-                    Path(result).with_name("cancelled").touch()
-                    archives[name] = result
-                except OSError as exc:
-                    await report_async("Cleanup incomplete", f"Could not cancel copy for {self.nodes[name][0]['description']}: "
-                           f"{exc.strerror}.")
-                    hold(name, may_write=True)
-                    failed = True
-        deadline = time.monotonic() + 5
-        for name, result in archives.items():
-            try:
-                idle = await quiesce_archive(result, deadline)
-            except OSError:
-                idle = False
-            if not idle:
-                await report_async("Cleanup incomplete", f"Copy for {self.nodes[name][0]['description']} did not stop.")
-                hold(name, may_write=True)
-                failed = True
-
         for name in reversed(self.nodes):
             if name not in self.began:
                 continue
             step, _ = self.nodes[name]
-            # The VM can stop even after a failed user hook.
-            # Give writable host volumes a chance to sync and unmount before
-            # then if managed writers are stopped. Never force an unmount.
-            if name in held and (held[name] or not step.get("local_volume_writeback")):
-                continue
             try:
-                ok = True
                 if hook := step.get("teardown"):
-                    ok = await run_hook(hook, self.environment)
-                if ok and (service := self.services.get(name)) is not None:
-                    ok = await stop_managed_group(service)
-                if ok and (target := step.get("mount_target")) is not None:
-                    ok = await drive.detach(target)
-                if ok:
-                    continue
-                await report_async("Cleanup incomplete", f"Teardown of {step['description']} failed.")
-            except TeardownUnconfirmed as exc:
-                await report_async("Cleanup incomplete", f"Teardown of {step['description']} failed: {exc}")
-                failed = True
-                hold(name, may_write=True)
-                continue
+                    if not await run_hook(hook, self.environment):
+                        await report_async("Cleanup incomplete", f"Teardown of {step['description']} failed.")
+                        return False
+                if service := self.services.get(name):
+                    await stop_group(service)
+                    del self.services[name]
+                if (target := step.get("mount_target")) and not await drive.detach(target):
+                    return False
             except OSError as exc:
                 await report_async("Cleanup incomplete", f"Teardown of {step['description']} failed: {exc.strerror}.")
-            failed = True
-            hold(name)
-        preserve = {Path(step["mount_target"]) for name, (step, _) in self.nodes.items()
-                    if name in held and "mount_target" in step}
-        drive_ok = await drive.close(preserve, keep_daemon="rcd" in held) if drive else True
-        return drive_ok and not failed
+                return False
+        return True
 
 
 async def active_setup(setup, roots, environment):
@@ -689,7 +421,24 @@ async def setup_all(run, plan, drive, lifecycle=None):
         await asyncio.gather(writer, return_exceptions=True)
 
 
+class SetupExit(Exception):
+    def __init__(self, status):
+        self.status = status
+
+
 async def run_setup_jobs(run, plan, drive, lifecycle, report):
+    try:
+        async with asyncio.TaskGroup() as jobs:
+            await schedule_setup(jobs, run, plan, drive, lifecycle, report)
+    except ExceptionGroup as errors:
+        failure = errors.exceptions[0]
+        if isinstance(failure, SetupExit):
+            return failure.status
+        raise failure from None
+    return 0
+
+
+async def schedule_setup(jobs, run, plan, drive, lifecycle, report):
     tasks = {}
     setup_event = getattr(run, "setup_event", None)
 
@@ -705,9 +454,7 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
             reserve(description)
 
         async def execute():
-            results = await asyncio.gather(*(tasks[dep] for dep in dependencies))
-            if any(result for result in results):
-                return 1
+            await asyncio.gather(*(tasks[dep] for dep in dependencies))
             lifecycle.began.add(name)
             if setup_event:
                 setup_event("setup-active", name, time.monotonic())
@@ -731,34 +478,27 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
                 transcript.append(remote_outcome("Setup failed", f"{description} (exit {result.returncode})."))
                 # Publishing the result to its dependents never waits for
                 # this or another job's diagnostic output.
-                if transcript:
-                    report(transcript)
-                return result.returncode
-            return 0
-        tasks[name] = asyncio.create_task(execute())
+                report(transcript)
+                raise SetupExit(status)
 
-    copy_result = plan.get("copy_result")
+        tasks[name] = jobs.create_task(execute())
+
+    archive = plan.get("archive")
     copy_supplies_workdir = plan.get("copy_supplies_workdir", False)
-    if copy_result:
+    if archive:
         async def copy():
-            result = await wait_copy(copy_result)
+            result = await receive_files(plan, archive)
             if copy_supplies_workdir and not result.returncode:
                 enter_workdir(plan)
             return result
-        submit("copy", "Copying files…", copy, step={"copy_result": copy_result})
+        submit("copy", "Copying files…", copy)
 
     configured = plan["setup"]
     setup = configured
     if "setup_roots" in plan:
-        try:
-            if copy_supplies_workdir and (copy_status := await tasks["copy"]):
-                return copy_status
-            setup = await active_setup(configured, plan["setup_roots"], lifecycle.environment)
-        except BaseException:
-            for task in tasks.values():
-                task.cancel()
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
-            raise
+        if copy_supplies_workdir:
+            await tasks["copy"]
+        setup = await active_setup(configured, plan["setup_roots"], lifecycle.environment)
 
     drive_tasks = []
     bash = ["bash", "-eo", "pipefail", "-c"]
@@ -775,9 +515,6 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
         try:
             lifecycle.configure_environment(selected_mounts, lifecycle.profile_environment)
         except RuntimeError as exc:
-            for task in tasks.values():
-                task.cancel()
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
             raise SetupPreflightError(str(exc)) from exc
     environment = lifecycle.environment if lifecycle.environment is not None else os.environ
     workdir_ready = ("copy",) if copy_supplies_workdir else ()
@@ -800,8 +537,6 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
         if use_drive or name in setup:
             executable = name.removeprefix("std:") if name in setup else None
             submit(key, description, partial(install, script, executable), *workdir_ready)
-    def setup_interrupted():
-        return lifecycle.interrupted
 
     if use_drive:
         drive.environment = installer_environment
@@ -811,7 +546,7 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
             mount = plan["mounts"][name]
 
             async def attach(mount=mount):
-                await drive.attach(mount, setup_interrupted=setup_interrupted)
+                await drive.attach(mount)
             submit(name, f"Mounting {name.removeprefix('mounts.')}…", attach, "rcd",
                    step={"mount_target": mount["target"]})
             drive_tasks.append(name)
@@ -832,34 +567,27 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
             mount = plan["mounts"][mount_key]
 
             async def command(mount=mount):
-                await drive.attach(mount, setup_interrupted=setup_interrupted)
+                await drive.attach(mount)
 
             dependencies.append("rcd")
             drive_tasks.append(key)
             step = {**step, "mount_target": mount["target"]}
-        elif lifecycle.environment is not None or {"copy_result", "stdin_result", "start"} & step.keys():
+        elif lifecycle.environment is not None or {"archive", "input", "start"} & step.keys():
             async def command(step=step, key=key):
-                broker = Path(plan.get("jobdir", "/dev/null")) / "broker-pid"
-                if result_path := step.get("copy_result"):
-                    Path(result_path).with_name("requested").touch()
-                    result = await wait_copy(result_path, broker=broker)
+                if archive := step.get("archive"):
+                    result = await receive_files(plan, archive)
                     if result.returncode:
                         return result
 
-                async def launch(stdin=DEVNULL, on_start=None):
+                async def launch(stdin=DEVNULL):
                     if "start" in step:
-                        await lifecycle.start(key, step, stdin, on_start)
-                        return None
-                    if argv := step.get("argv"):
-                        return await command_result(argv, lifecycle.environment, stdin, on_start=on_start)
-                    return None
+                        await lifecycle.start(key, step, stdin)
+                    elif argv := step.get("argv"):
+                        return await command_result(argv, lifecycle.environment, stdin)
 
-                if input_result := step.get("stdin_result"):
-                    service = "start" in step
-                    result = await TaskInput(input_result, broker).run(launch, service=service)
-                    if service and result is None and lifecycle.services[key].returncode is not None:
-                        raise RuntimeError(f"{step['description']} exited while opening task input")
-                    return result
+                if "input" in step:
+                    async with file_stream(plan, step["input"]) as stream:
+                        return await launch(stream)
                 return await launch()
         else:
             command = step.get("argv", lambda: None)
@@ -870,45 +598,24 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
     if use_drive and setup_event:
         setup_event("setup-job", "drive-seal", None, drive_tasks)
         setup_event("setup-active", "drive-seal", time.monotonic())
-    try:
-        if use_drive:
-            try:
-                mount_results = ()
-                try:
-                    mount_results = await asyncio.gather(*(tasks[name] for name in drive_tasks),
-                                                         return_exceptions=True)
-                finally:
-                    if not lifecycle.interrupted and drive.socket.exists():
-                        # Allow the initial OAuth refresh to save to the private tmpfs
-                        # file; an empty path makes rclone retry a failed save.
-                        try:
-                            await drive.rc("config/setpath", path="/dev/null")
-                        except RuntimeError:
-                            if not (any(mount_results) or lifecycle.interrupted):
-                                raise
-                            report([remote_outcome(
-                                "Drive cleanup incomplete", "Could not detach rclone from its staging path.",
-                            )])
-            finally:
-                drive.seal()
-            if setup_event:
-                setup_event("setup-done", "drive-seal", time.monotonic(), 0)
-        elif drive:
+    async def seal_drive():
+        try:
+            await asyncio.gather(*(tasks[name] for name in drive_tasks))
+            if drive.socket.exists():
+                await drive.rc("config/setpath", path="/dev/null")
+        finally:
             drive.seal()
-        results = await asyncio.gather(*tasks.values(), return_exceptions=True)
-    finally:
-        for task in tasks.values():
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks.values(), return_exceptions=True)
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
-    return next((result for result in results if result), 0)
+        if setup_event:
+            setup_event("setup-done", "drive-seal", time.monotonic(), 0)
+
+    if use_drive:
+        jobs.create_task(seal_drive())
+    elif drive:
+        drive.seal()
 
 
 def main():
-    return asyncio.run(run_remote())
+    return asyncio.run(run_until_signal(run_remote(), (SIGINT, SIGQUIT, SIGHUP, SIGTERM)))
 
 
 def load_staged_json(directory, key, label):
@@ -947,7 +654,6 @@ async def run_remote():
     setup_env, command_env, profile_command_env = {}, {}, {}
     lifecycle = Lifecycle()
     status = 1
-    previous = {n: signal(n, lifecycle.interrupt) for n in (SIGINT, SIGQUIT, SIGHUP, SIGTERM)}
     try:
         try:
             if plan["mounts"]:
@@ -975,67 +681,44 @@ async def run_remote():
                 )
             finally:
                 await lifecycle.flush_setup_output()
-            if lifecycle.interrupted:
-                status = 128 + lifecycle.interrupted
-            elif not status:
+            if not status:
                 lifecycle.check_services()
                 await takeover()
                 status = await start_payload(lifecycle, [*plan["entrypoint"], *command],
                                              ssh_path, profile_command_env, command_env)
         except (OSError, RuntimeError) as exc:
             await takeover()
-            if lifecycle.interrupted and isinstance(exc, OSError):
-                status = 128 + lifecycle.interrupted
-            else:
-                await report_async("Remote preparation failed", str(exc))
+            await report_async("Remote preparation failed", str(exc))
             status = status or 1
         except Exception as exc:
             await takeover()
             await internal_error("remote preparation", exc, plan.get("debug"))
             status = status or 1
-        finally:
-            cleanup_ok = False
-            if lifecycle.payload_lost:
-                await report_async("Cleanup incomplete", "The command was interrupted outside its terminal; writeback was not confirmed.")
-            elif not lifecycle.interrupted or lifecycle.payload_completed:
-                # Before command completion, Ctrl+C need not run or finish
-                # teardown. After a normal command exit, keep the writeback path.
-                if not lifecycle.payload_completed:
-                    lifecycle.setup = asyncio.current_task()
-                try:
-                    if not lifecycle.interrupted or lifecycle.payload_completed:
-                        async with spool_diagnostics(lifecycle.diagnostics) as spool:
-                            cleanup_ok = await lifecycle.cleanup(drive, run_hook=partial(run_teardown, spool=spool))
-                            if jobdir:
-                                shutil.rmtree(jobdir, ignore_errors=True)
-                except asyncio.CancelledError:
-                    if not lifecycle.interrupted:
-                        raise
-                except OSError as exc:
-                    await report_async("Cleanup incomplete", f"Cleanup failed: {exc.strerror}.")
-                except Exception as exc:
-                    await internal_error("remote cleanup", exc, plan.get("debug"))
-                finally:
-                    lifecycle.setup = None
-        interrupted = 0 if lifecycle.payload_completed else lifecycle.interrupted
-        endpoint = plan.get("vm_endpoint")
-        vm_name = f"VM {endpoint!r}" if endpoint else "The VM"
-        if cleanup_ok or interrupted:
-            try:
-                if lifecycle.payload_completed and lifecycle.diagnostics.remaining <= 0:
-                    # SSH may still be draining payload output behind an
-                    # unread diagnostic stream. Do not hold the runner open.
-                    queue_vm_release(grace=10)
-                else:
-                    queue_vm_release()
-            except OSError:
-                await report_async("VM shutdown could not start", f"{vm_name} may still be running.")
-        else:
-            await report_async("VM release unconfirmed", f"{vm_name} may still be running after incomplete cleanup.")
-        return 128 + interrupted if interrupted else status if cleanup_ok else 125
+        if status:
+            return 128 - status if status < 0 else status
+        async with spool_diagnostics(lifecycle.diagnostics) as spool:
+            if not await lifecycle.cleanup(drive, run_hook=partial(run_teardown, spool=spool)):
+                endpoint = plan.get("vm_endpoint")
+                vm_name = f"VM {endpoint!r}" if endpoint else "The VM"
+                await report_async("VM release unconfirmed", f"{vm_name} may still be running after incomplete cleanup.")
+                return 125
+        try:
+            await queue_vm_release(grace=10 if lifecycle.diagnostics.remaining <= 0 else 1)
+        except OSError:
+            endpoint = plan.get("vm_endpoint")
+            vm_name = f"VM {endpoint!r}" if endpoint else "The VM"
+            await report_async("VM shutdown could not start", f"{vm_name} may still be running.")
+            return 125
+        return 0
     finally:
-        for number, handler in previous.items():
-            signal(number, handler)
+        if jobdir:
+            shutil.rmtree(jobdir, ignore_errors=True)
+        children = list(lifecycle.services.values())
+        if drive:
+            drive.seal()
+            if drive.server:
+                children.append(drive.server)
+        await asyncio.gather(*(stop_group(child, grace=0) for child in children))
 
 
 def check_private_dir(path):
@@ -1053,7 +736,7 @@ async def start_payload(lifecycle, argv, ssh_path, profile_env, cli_env):
     environment = {key: value for key, value in (lifecycle.environment | expanded | cli_env).items()
                    if value is not None}
     try:
-        code = await run_payload(argv, environment, lifecycle)
+        code = await run_payload(argv, environment)
     except OSError as exc:
         await report_async("Command could not start", f"{argv[0]}: {exc.strerror}.")
         return 127 if isinstance(exc, FileNotFoundError) else 126
@@ -1061,92 +744,60 @@ async def start_payload(lifecycle, argv, ssh_path, profile_env, cli_env):
 
 
 def set_foreground_group(group):
-    previous = signal(SIGTTOU, SIG_IGN)
+    mask = pthread_sigmask(SIG_BLOCK, {SIGTTOU})
     try:
         os.tcsetpgrp(0, group)
     finally:
-        signal(SIGTTOU, previous)
+        pthread_sigmask(SIG_SETMASK, mask)
 
 
-async def run_payload(argv, environment, lifecycle):
-    lifecycle.payload = asyncio.current_task()
-    command = foreground = exec_error = None
-    resources = ExitStack()
+async def run_payload(argv, environment):
+    foreground = None
     if sys.stdin.isatty():
         with suppress(OSError):
             foreground = os.tcgetpgrp(0)
-    def own(process):
-        nonlocal command
-        command = process
+    # On a PTY the child must own the terminal before its first read.
+    # Colab's runner is Linux; these two POSIX calls run before exec.
+    def claim_terminal():
+        set_foreground_group(os.getpgrp())
 
-    async def spawn():
-        nonlocal exec_error
-        # A queued signal can run after finish_spawn schedules this coroutine.
-        if lifecycle.interrupted:
-            raise asyncio.CancelledError
-        if foreground is None or not argv[0]:
-            return await asyncio.create_subprocess_exec(*argv, env=environment, process_group=0)
-        # The child claims the terminal before exec, without a parent-side
-        # race or a synthetic SIGCONT delivered to the user's command.
-        reader, writer = exec_error_pipe()
-        exec_error = resources.enter_context(os.fdopen(reader, "rb"))
-        try:
-            with exec_in_group(argv, environment, "terminal", CHILD_SIGNALS, error_fd=writer) as (child_argv, fd):
-                return await asyncio.create_subprocess_exec(
-                    *child_argv, env={}, pass_fds=(fd, writer), process_group=0,
-                )
-        finally:
-            os.close(writer)
-
+    child = await asyncio.create_subprocess_exec(
+        *argv, env=environment, process_group=0, preexec_fn=claim_terminal if foreground is not None else None)
     try:
-        await finish_spawn(spawn(), own)
-        if exec_error is not None:
-            number = await read_exec_errno(exec_error)
-            if number is not None:
-                raise OSError(number, os.strerror(number), argv[0])
-        code = await command.wait()
-        lifecycle.payload_lost = bool(lifecycle.interrupted)
-        lifecycle.payload_completed = not lifecycle.payload_lost
-        return -lifecycle.interrupted if lifecycle.payload_lost else code
-    except asyncio.CancelledError:
-        lifecycle.payload_lost = command is not None
-        if not lifecycle.interrupted:
-            raise
-        if command is not None:
-            try:
-                command.send_signal(lifecycle.interrupted)
-            except ProcessLookupError:
-                pass
-        return -lifecycle.interrupted
+        return await child.wait()
     finally:
-        lifecycle.payload = None
-        if foreground is not None and command is not None:
+        if child.returncode != 0:
+            await stop_group(child, grace=0)
+        if foreground is not None:
             with suppress(OSError):
                 set_foreground_group(foreground)
-        resources.close()
 
 
-def queue_vm_release(*, grace=1):
+async def queue_vm_release(*, grace=1):
     # Give SSH a moment to deliver the exit status. The helper must not
     # hold a channel open or wait for the launcher to close one.
     program = r'''
 import os, sys
 from time import sleep
-from google.colab import runtime
+from google.colab.runtime import unassign
 key = b"TBE_RUNTIME_ADDR"
 if key not in os.environb:
     os.environb[key] = next(
         entry.partition(b"=")[2] for entry in open("/proc/1/environ", "rb").read().split(b"\0")
         if entry.startswith(key + b"=")
     )
+if os.fork():
+    sys.exit(0)
 sleep(int(sys.argv[1]))
-runtime.unassign()
+unassign()
 '''
-    files = [(os.POSIX_SPAWN_OPEN, fd, os.devnull, mode, 0)
-             for fd, mode in ((0, os.O_RDONLY), (1, os.O_WRONLY), (2, os.O_WRONLY))]
-    # Switch directories before interpreter startup, not from within Python.
-    command = ["/bin/sh", "-c", 'cd / && exec "$@"', "oncolab-release", sys.executable, "-P", "-c", program, str(grace)]
-    spawn_with_fds(command, file_actions=files, setsid=True)
+    # The short-lived parent reports a failed exec or fork. Its child
+    # survives the end of asyncio.run and the closing SSH channel.
+    launcher = await asyncio.create_subprocess_exec(
+        sys.executable, "-P", "-c", program, str(grace),
+        cwd="/", stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, start_new_session=True)
+    if await launcher.wait():
+        raise OSError("Could not start the VM shutdown helper")
 
 
 async def internal_error(operation, exc, debug):

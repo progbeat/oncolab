@@ -1,5 +1,4 @@
 from types import SimpleNamespace
-from threading import Thread
 import asyncio
 import base64
 import io
@@ -11,12 +10,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Event
-from unittest.mock import ANY, AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from oncolab import cli, remote
+from oncolab.remote import queue_vm_release
 from oncolab.config import ConfigError, plan
 
 
@@ -305,6 +305,19 @@ class Teardown(unittest.TestCase):
             self.assertFalse(stage.exists())
 
 
+    def test_occupied_mount_target_names_the_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = {"target": tmp, "source": "remote:", "read_only": True}
+            Path(tmp, "existing").touch()
+            plan = {"mounts": {}, "setup": {}}
+            async def prepare(*args, **kwargs):
+                await remote.DriveMounts(tmp).attach(mount)
+            with (patch("sys.argv", ["remote.py", tmp, "0", json.dumps(plan), "true"]),
+                  patch.dict(os.environ), patch.object(remote, "enter_workdir"),
+                  patch.object(remote, "progress_async", prepare), patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                self.assertEqual(remote.main(), 1)
+            self.assertIn(f"Mount target must be an empty directory without symlinks: {tmp}", stderr.getvalue())
+
     def test_missing_staged_environment_never_starts_a_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             job = Path(tmp) / "job"
@@ -339,7 +352,7 @@ class Teardown(unittest.TestCase):
                   patch.object(remote, "enter_workdir")):
                 self.assertEqual(remote.main(), 0)
 
-    def test_bad_command_env_runs_single_channel_setup_and_teardown(self):
+    def test_bad_command_env_after_setup_skips_payload_and_teardown(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             job = root / "job"
@@ -347,17 +360,12 @@ class Teardown(unittest.TestCase):
             (job / "env.json").write_text(json.dumps([{}, {}, {"VALUE": "${OC_TEST_MISSING}"}]))
             def mark(name):
                 return ["/usr/bin/touch", str(root / name)]
-            def release():
-                self.assertTrue((root / "teardown").exists())
-
-            self.release.side_effect = release
             plan = {"workdir": tmp, "mounts": {}, "jobdir": str(job), "has_env": True,
                     "entrypoint": [], "setup": {"mark": {"description": "Mark", "needs": [],
                     "argv": mark("setup"), "teardown": mark("teardown")}}}
             argv = ["remote.py", str(root / "drive"), "0", json.dumps(plan), *mark("payload")]
             with (patch("sys.argv", argv), patch.dict(os.environ),
                   patch.object(remote, "enter_workdir"),
-
                   tempfile.TemporaryFile(mode="w+") as stderr, patch("sys.stderr", stderr)):
                 os.environ.pop("OC_TEST_MISSING", None)
                 status = remote.main()
@@ -365,14 +373,14 @@ class Teardown(unittest.TestCase):
                 diagnostics = stderr.read()
                 self.assertEqual(status, 1, diagnostics)
                 self.assertTrue((root / "setup").exists(), diagnostics)
-                self.assertTrue((root / "teardown").exists())
+                self.assertFalse((root / "teardown").exists())
                 self.assertFalse((root / "payload").exists())
                 self.assertIn("[Command could not start] [launch.env].VALUE", diagnostics)
-                self.release.assert_called_once()
+                self.release.assert_not_called()
 
-    def test_failed_teardown_leaves_ssh_time_to_drain_command_output(self):
+    def test_failed_teardown_reports_incomplete_cleanup(self):
         plan = {"entrypoint": [], "mounts": {}, "setup": {}, "workdir": "/", "vm_endpoint": "fixture-vm"}
-        argv = ["remote.py", "/unused", "0", json.dumps(plan), "/bin/sh", "-c", "exit 7"]
+        argv = ["remote.py", "/unused", "0", json.dumps(plan), "/bin/sh", "-c", "exit 0"]
         with (patch("sys.argv", argv), patch.dict(os.environ), patch.object(remote, "enter_workdir"),
               patch.object(remote.Lifecycle, "cleanup", return_value=False),
               tempfile.TemporaryFile(mode="w+") as stderr, patch("sys.stderr", stderr)):
@@ -381,27 +389,14 @@ class Teardown(unittest.TestCase):
             self.assertIn("[VM release unconfirmed] VM 'fixture-vm' may still be running", stderr.read())
         self.release.assert_not_called()
 
-    def test_slow_diagnostics_allow_detached_ssh_drain_after_payload(self):
-        async def cleanup(lifecycle, *_args, **_kwargs):
-            lifecycle.diagnostics.remaining = 0
-            return True
-
+    def test_shutdown_helper_failure_returns_nonzero_for_local_stop(self):
         plan = {"entrypoint": [], "mounts": {}, "setup": {}, "workdir": "/"}
-        argv = ["remote.py", "/unused", "0", json.dumps(plan), "/bin/sh", "-c", "exit 7"]
-        with (patch("sys.argv", argv), patch.dict(os.environ), patch.object(remote, "enter_workdir"),
-              patch.object(remote.Lifecycle, "cleanup", cleanup)):
-            self.assertEqual(remote.main(), 7)
-        self.release.assert_called_once_with(grace=10)
-
-    def test_shutdown_helper_failure_does_not_replace_command_exit(self):
-        plan = {"entrypoint": [], "mounts": {}, "setup": {}, "workdir": "/"}
-        argv = ["remote.py", "/unused", "0", json.dumps(plan), "/bin/sh", "-c", "exit 7"]
-        self.release.side_effect = OSError("cannot start helper")
-        with (patch("sys.argv", argv), patch.dict(os.environ), patch.object(remote, "enter_workdir"),
-              tempfile.TemporaryFile(mode="w+") as stderr, patch("sys.stderr", stderr)):
-            self.assertEqual(remote.main(), 7)
-            stderr.seek(0)
-            self.assertIn("[VM shutdown could not start]", stderr.read())
+        argv = ["remote.py", "/unused", "0", json.dumps(plan), "/bin/sh", "-c", "exit 0"]
+        self.release.side_effect = queue_vm_release
+        with (patch.object(sys, "executable", "/nonexistent/oncolab-python"), patch("sys.argv", argv), patch.dict(os.environ), patch.object(remote, "enter_workdir"),
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            self.assertEqual(remote.main(), 125)
+            self.assertIn("[VM shutdown could not start]", stderr.getvalue())
 
 
 class CommandHelp(unittest.TestCase):
@@ -456,7 +451,7 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             drive = remote.DriveMounts(tmp)
             drive.environment = {"PATH": "/profile/bin:/usr/bin", "MODE": "shared"}
-            with (patch.object(remote, "ManagedGroup", return_value=Mock(confirm_exec=AsyncMock())) as daemon, patch.object(Path, "is_socket", return_value=True),
+            with (patch.object(remote, "start_group", new_callable=AsyncMock) as daemon, patch.object(Path, "is_socket", return_value=True),
                   patch.object(remote, "command_result", new_callable=AsyncMock) as client):
                 client.return_value = subprocess.CompletedProcess([], 0)
                 await drive.start()
@@ -504,7 +499,7 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
             self.assertIn(name.decode(), output[offset + 2])
         self.assertNotEqual(output[0], output[3])
 
-    async def test_setup_exception_does_not_erase_another_jobs_report(self):
+    async def test_first_setup_failure_keeps_its_exit_code_and_output(self):
         lifecycle = remote.Lifecycle()
         writing = asyncio.Event()
         output = []
@@ -522,75 +517,9 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
 
         lifecycle.write_setup_output = sink
         setup = {name: {"description": name, "argv": ["true"], "needs": []} for name in ("failed", "missing")}
-        with self.assertRaisesRegex(FileNotFoundError, "second command"):
-            await remote.setup_all(run, {"setup": setup}, None, lifecycle)
+        self.assertEqual(await remote.setup_all(run, {"setup": setup}, None, lifecycle), 7)
         self.assertEqual(output[:2], [b"job stdout", b"job stderr"])
         self.assertIn("failed (exit 7).", output[2])
-
-    async def test_drive_can_seal_while_another_job_is_reporting(self):
-        for cancel in (False, True):
-            with self.subTest(cancel=cancel):
-                await self.check_drive_seals_while_reporting(cancel)
-
-    async def check_drive_seals_while_reporting(self, cancel):
-        lifecycle = remote.Lifecycle()
-        writing, drained, sealed, daemon, peer_finished = (asyncio.Event() for _ in range(5))
-
-        async def report(data):
-            if data == b"job output":
-                writing.set()
-                await drained.wait()
-
-        async def wait_forever(event):
-            event.set()
-            await asyncio.Future()
-
-        async def run(label, command):
-            if label == "noisy":
-                return subprocess.CompletedProcess([], 7, b"job output", None)
-            if label == "Preparing FUSE…" and not cancel:
-                await writing.wait()
-                return subprocess.CompletedProcess([], 3)
-            if label == "Starting Drive mounts…":
-                return await command()
-            if label == "peer":
-                try:
-                    await asyncio.Future()
-                finally:
-                    peer_finished.set()
-
-        lifecycle.write_setup_output = report
-        drive = Mock(seal=sealed.set, start=lambda: wait_forever(daemon),
-                     rc=AsyncMock(side_effect=RuntimeError("rclone stopped")))
-        drive.socket.exists.return_value = cancel
-        names = ("noisy", "peer") if cancel else ("noisy",)
-        setup = {name: {"description": name, "argv": ["true"], "needs": []} for name in names}
-        plan = {"setup": setup, "mounts": {"mounts.work": {"target": "/unused"}}}
-        async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
-            prepare = tasks.create_task(lifecycle.prepare(run, plan, drive))
-            if cancel:
-                await asyncio.gather(writing.wait(), daemon.wait())
-                lifecycle.interrupt(signal.SIGTERM, None)
-            await sealed.wait()
-            if cancel:
-                self.assertEqual(await prepare, 128 + signal.SIGTERM)
-                self.assertTrue(peer_finished.is_set())
-            else:
-                self.assertFalse(prepare.done())
-                drained.set()
-                self.assertEqual(await prepare, 3)
-
-    async def test_unmount_failure_does_not_kill_daemon(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            drive = remote.DriveMounts(tmp)
-            drive.server = Mock()
-            drive.attached = [Path("/mnt/a"), Path("/mnt/b")]
-            commands = [Mock(wait=AsyncMock(return_value=code)) for code in (1, 0)]
-            with (patch.object(remote.asyncio, "create_subprocess_exec", side_effect=commands) as launch,
-                  patch.object(remote, "report_async")):
-                self.assertFalse(await drive.close())
-                self.assertEqual(launch.await_count, 2)
-            drive.server.terminate.assert_not_called()
 
 
 class ConditionalSetup(unittest.IsolatedAsyncioTestCase):
@@ -633,7 +562,7 @@ class ConditionalSetup(unittest.IsolatedAsyncioTestCase):
 
             mount = {"target": str(root / "mount"), "source": "drive:work", "read_only": True}
             with patch.object(driver, "rc", side_effect=request):
-                task = asyncio.create_task(driver.attach(mount, setup_interrupted=lambda: True))
+                task = asyncio.create_task(driver.attach(mount))
                 try:
                     await asyncio.wait_for(started.wait(), 2)
                     task.cancel()
@@ -691,23 +620,8 @@ run = "true"
                 finish_attach.set()
                 self.assertEqual(await asyncio.wait_for(setup_task, 3), 0)
         self.assertTrue(consumer_started.is_set())
-        drive.attach.assert_awaited_once_with(config["mounts"]["mounts.work"], setup_interrupted=ANY)
+        drive.attach.assert_awaited_once_with(config["mounts"]["mounts.work"])
         self.assertEqual(lifecycle.environment["OUTPUT"], "/mnt/work")
-
-    async def test_signal_at_setup_completion_does_not_cancel_its_caller(self):
-        lifecycle = remote.Lifecycle()
-        loop = asyncio.get_running_loop()
-
-        async def setup(*args):
-            completed = loop.create_future()
-            loop.call_soon(completed.set_result, 0)
-            loop.call_soon(lifecycle.interrupt, remote.SIGTERM, None)
-            return await completed
-
-        with patch.object(remote, "setup_all", side_effect=setup):
-            status = await lifecycle.prepare(None, {}, None)
-            await asyncio.sleep(0)
-        self.assertEqual(status, 143)
 
     async def test_bad_probe_does_not_run_setup(self):
         for check, diagnostic in (
@@ -892,7 +806,7 @@ target = "/mnt/work"
         config = {"setup": {}, "mounts": {}, "workdir": "/content", "env": {"TEST": "masked"}}
         with (patch("sys.argv", ["oncolab", "--attempts", "0", "--", "true"]),
               patch.dict(os.environ, {"COLAB_CLI_RETRY_BACKOFF": "0"}),
-              patch.object(cli, "plan", return_value=(config, None, None)),
+              patch.object(cli, "parse_plan", return_value=(config, None, None)),
               patch.object(cli, "allocate", return_value=("session", 0)) as allocate,
               patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
               patch.object(cli, "bootstrap_ssh", side_effect=lambda argv, data: ssh(argv, input=data)),
@@ -1068,29 +982,30 @@ target = "/mnt/work"
 
         asyncio.run(exercise())
 
-    def test_remote_exit_does_not_wait_for_local_release(self):
+    def test_nonzero_session_exit_forces_stop_and_preserves_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "sessions.json"
             store.write_text(json.dumps({"vm": {"endpoint": "own-vm"}}))
             args = SimpleNamespace(debug=False, timings=False, attempts=2, forward_agent=False)
             config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
-            for status, log, backup_error in (
-                (0, b"", OSError("cannot start release worker")),
-                (2, b"", None),
-                (125, b"", None),
-                (255, b"Received exit status from master 255", None),
-            ):
-                with (self.subTest(status=status), connected_ssh(),
-                      patch.object(cli, "allocate", return_value=("vm", 0)),
-                      patch.object(cli, "call_command_ssh", return_value=(status, log, False)),
-                      patch.object(cli, "upload", return_value=(None, True)),
-                      patch("oncolab.vm.stop_vm", return_value=0) as stop,
-                      patch("oncolab.vm.check_release_in_background", side_effect=backup_error) as backup):
-                    copies = [(Path("/fixture"), "/content/file")] if status == 2 else ()
-                    result = cli.execute(args, ["true"], config, None, None, copies, {}, False, False, store)
-                self.assertEqual(result, status)
-                stop.assert_not_called()
-                backup.assert_called_once_with("own-vm", None)
+            for status in (0, 2, 125, 255):
+                events = []
+                def cleanup(*args, **kwargs):
+                    events.append("ssh cleanup")
+                    return 0
+                def stop_vm(*_):
+                    events.append("stop VM")
+                    return 0
+                with (self.subTest(status=status), connected_ssh(cleanup=cleanup), patch.object(cli, "allocate", return_value=("vm", 0)),
+                      patch.object(cli, "call_command_ssh", return_value=(status, b"", False)) as launch,
+                      patch("oncolab.vm.stop_vm", side_effect=stop_vm) as stop):
+                    self.assertEqual(cli.execute(args, ["true"], config, None, None, (), {}, False, False, store), status)
+                    launch.assert_awaited_once()
+                    if status:
+                        stop.assert_awaited_once_with("own-vm", None)
+                        self.assertEqual(events[0], "stop VM")
+                    else:
+                        stop.assert_not_called()
 
     def test_disconnect_stops_original_vm_without_replaying_command(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1115,264 +1030,15 @@ target = "/mnt/work"
             stop.assert_called_once()
             stop.assert_awaited_once_with("original-vm", "a" * 64)
 
-    def test_signal_at_async_phase_return_prevents_command_dispatch(self):
-        import asyncio
-        import signal
-
-        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            with self.subTest(number=number), tempfile.TemporaryDirectory() as tmp:
-                store = Path(tmp) / "sessions.json"
-                store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
-                dispatched = []
-
-                async def retry(*args, **kwargs):
-                    async def connected():
-                        signal.raise_signal(number)
-                        try:
-                            await asyncio.sleep(0)
-                        except asyncio.CancelledError:
-                            pass  # A nested wait can consume cancellation on Python 3.11.
-                        return True
-
-                    await cli.run_step("Connecting", connected, False, False)
-                    kwargs["check_interrupted"]()
-                    dispatched.append(True)
-                    return 0
-
-                with (patch.object(cli, "allocate", return_value=("test", 0)),
-                      patch.object(cli, "retry_ssh", side_effect=retry),
-                      patch("oncolab.vm.stop_vm", return_value=0) as stop,
-                      patch("sys.stderr", new_callable=io.StringIO)):
-                    result = cli.execute(SimpleNamespace(debug=False), ["true"], {},
-                                         None, None, (), {}, False, False, store)
-                self.assertFalse(dispatched)
-                self.assertEqual(result, 128 + number)
-                stop.assert_awaited_once_with("own-vm", "a" * 64)
-
-    def test_signal_during_optional_backup_launch_does_not_start_two_stops(self):
-        for backup_failed in (False, True):
-            with self.subTest(backup_failed=backup_failed):
-                self.check_release_during_optional_backup_launch(backup_failed)
-
-    def check_release_during_optional_backup_launch(self, backup_failed):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = Path(tmp) / "sessions.json"
-            store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
-
-            def confirmed(*args, on_remote_exit, **kwargs):
-                on_remote_exit()
-                return 42
-
-            def interrupted_backup(*args):
-                signal.raise_signal(signal.SIGTERM)
-                if backup_failed:
-                    raise OSError("could not launch background worker")
-                return 4321
-
-            with (patch.object(cli, "allocate", return_value=("test", 0)),
-                  patch.object(cli, "retry_ssh", side_effect=confirmed),
-                  patch("oncolab.vm.check_release_in_background", side_effect=interrupted_backup),
-                  patch("oncolab.vm.stop_vm", return_value=0) as stop,
-                  patch("oncolab.vm.waitpid", return_value=(4321, 0)) as wait):
-                result = cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None, (), {},
-                                     False, False, store)
-            self.assertEqual(result, 143)
-            if backup_failed:
-                stop.assert_awaited_once_with("own-vm", "a" * 64)
-                wait.assert_not_called()
-            else:
-                stop.assert_not_awaited()
-                wait.assert_called_once_with(4321, os.WNOHANG)
-
-    def test_command_copy_reports_known_failure_before_a_stalled_receiver_finishes(self):
-        async def check(source, receiver_error=None):
-            waiting = asyncio.Event()
-            messages = []
-
-            async def wait_receiver():
-                waiting.set()
-                await asyncio.Future()
-
-            async def payload(*args, **kwargs):
-                await asyncio.wait_for(waiting.wait(), 2)
-                return 42, b"", False
-
-            async def report(message, **kwargs):
-                messages.append(message)
-
-            receiver = Mock(returncode=42, wait=AsyncMock(side_effect=wait_receiver))
-            transport = Mock(get_pipe_transport=Mock(return_value=None))
-
-            async def transfer(*args, stderr, **kwargs):
-                if receiver_error:
-                    stderr.write(b"oncolab-copy: " + json.dumps(receiver_error).encode() + b"\n")
-                    stderr.flush()
-                return transport, receiver
-
-            config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
-            finished = Mock()
-            with (connected_ssh(),
-                  patch.object(cli, "call_command_ssh", side_effect=payload),
-                  patch.object(cli, "open_process", side_effect=transfer),
-                  patch.object(cli, "write_diagnostic_async", side_effect=report)):
-                status = await cli.run_session("vm", config, None, None, ["true"], False, False, False,
-                                               Event(), copies=[(source, "/content/file")],
-                                               on_remote_exit=finished)
-            self.assertEqual(status, 42)
-            expected = receiver_error or source.name
-            self.assertEqual(len([m for m in messages if "[Copy failed]" in m and expected in m]), 1)
-            finished.assert_not_called()
-
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / "fixture-copy-missing"
-            asyncio.run(check(source))
-            source.touch()
-            asyncio.run(check(source, "--copy destination already exists: /content/file"))
-
-    def test_copy_shutdown_keeps_complete_receiver_detail(self):
-        async def check(cancel_task, broker, prior_error, channel_status=42):
-            ready, finish_spawn = asyncio.Event(), asyncio.Event()
-            channels = cli.CopyChannels()
-            error = "File name too long: /" + ("x" * 70_000)
-
-            async def open_process(*_args, stderr, **_kwargs):
-                self.assertTrue(hasattr(stderr, "write"), "copy sent another SSH marker after cancellation")
-
-                def write_error(message):
-                    stderr.write(b"oncolab-copy: " + json.dumps(message).encode() + b"\n")
-                    stderr.flush()
-
-                if prior_error:
-                    write_error(error)
-                with channels.track(lambda: write_error("Incomplete task stdin stream")):
-                    ready.set()
-                    await finish_spawn.wait()
-                return Mock(get_pipe_transport=Mock(return_value=None)), Mock(
-                    returncode=channel_status, wait=AsyncMock(return_value=channel_status),
-                    stdout=Mock(readline=AsyncMock(return_value=b"")),
-                )
-
-            with (patch.object(cli, "open_process", open_process),
-                  patch.object(cli, "write_diagnostic_async", new=AsyncMock(return_value=False))):
-                operation = (cli.upload_tasks([], "vm", "jobdir", {}, channels=channels) if broker
-                             else cli.upload([], "vm", "copy-result", channels=channels))
-                transfer = asyncio.create_task(operation)
-                await asyncio.wait_for(ready.wait(), 2)
-                channels.cancel()
-                if cancel_task:
-                    transfer.cancel()
-                finish_spawn.set()
-                if cancel_task:
-                    with self.assertRaises(asyncio.CancelledError):
-                        await asyncio.wait_for(transfer, 2)
-                else:
-                    result = await asyncio.wait_for(transfer, 2)
-                    self.assertEqual(result if broker else result[1], [] if broker else channel_status == 42)
-            self.assertEqual(channels.pending_diagnostics(), (error,) if prior_error else ())
-            self.assertEqual(channels.failed, prior_error)
-
-        for cancel_task in (False, True):
-            for broker in (False, True):
-                for prior_error in (False, True):
-                    with self.subTest(cancel_task=cancel_task, broker=broker, prior_error=prior_error):
-                        asyncio.run(check(cancel_task, broker, prior_error))
-        asyncio.run(check(False, False, False, channel_status=255))
-
-    def test_one_failed_stream_is_not_hidden_by_another_pending_stream(self):
-        from contextlib import nullcontext
-
-        async def check(reply_pending, blocked_diagnostic):
-            blocked, unblock = Event(), Event()
-            reported = asyncio.Event()
-            loop = asyncio.get_running_loop()
-            output = asyncio.StreamReader()
-            output.feed_data(b"task-0-input\ntask-1-input\n")
-            output.feed_eof()
-            messages = []
-            diagnostic_attempts = 0
-            broker = Mock(stdout=output, returncode=0, wait=AsyncMock(return_value=0))
-
-            def stream(_endpoint, _key, source, **_kwargs):
-                if source.name == "failed":
-                    if reply_pending:
-                        _kwargs["channels"].record_failure("fixture read failed")
-                        loop.call_soon_threadsafe(reported.set)
-                        unblock.wait(5)
-                    return "fixture read failed", True
-                blocked.set()
-                unblock.wait(5)
-                return None, True
-
-            async def report(message, **_kwargs):
-                nonlocal diagnostic_attempts
-                if "fixture read failed" not in message:
-                    return True
-                diagnostic_attempts += 1
-                reported.set()
-                if blocked_diagnostic and diagnostic_attempts == 1:
-                    return False
-                messages.append(message)
-                return True
-
-            async def payload(*args, **kwargs):
-                await asyncio.wait_for(reported.wait(), 2)
-                self.assertTrue(await asyncio.to_thread(blocked.wait, 2))
-                return 42, b"", False
-
-            config = {"setup": {name: {"description": name, "needs": []} for name in ("failed", "pending")},
-                      "workdir": "/content", "entrypoint": [], "mounts": {}}
-            copies = {name: [(Path("/fixture") / name, "-", 0o600)] for name in config["setup"]}
-            finished = Mock()
-            try:
-                with (connected_ssh(),
-                      patch.object(cli, "call_command_ssh", side_effect=payload),
-                      patch.object(cli, "copy_process", return_value=nullcontext(broker)),
-                      patch.object(cli, "upload_stream", side_effect=stream),
-                      patch.object(cli, "write_diagnostic_async", side_effect=report)):
-                    status = await cli.run_session("vm", config, None, None, ["true"], False, False, False,
-                                                   Event(), task_copies=copies, on_remote_exit=finished)
-            finally:
-                unblock.set()
-            self.assertEqual(status, 42)
-            finished.assert_not_called()
-            self.assertEqual(len(messages), 1)
-
-        for pending, blocked in ((False, False), (True, False), (False, True)):
-            with self.subTest(reply_pending=pending, blocked_diagnostic=blocked):
-                asyncio.run(check(pending, blocked))
-
-    def test_local_copy_timeout_does_not_mark_normal_release(self):
-        cutoff_at_cancel = []
-
-        async def pending_upload(*args, channels, **kwargs):
-            try:
-                await asyncio.Future()
-            finally:
-                cutoff_at_cancel.append(channels.cancelled.is_set())
-
-        finished = Mock()
-        config = {"setup": {"copy": {"description": "Copy", "needs": []}},
-                  "workdir": "/content", "entrypoint": [], "mounts": {}}
-        with (connected_ssh(),
-              patch.object(cli, "call_command_ssh", return_value=(0, b"", False)),
-              patch.object(cli, "upload_tasks", side_effect=pending_upload),
-              patch("sys.stderr", new_callable=io.StringIO)):
-            status = asyncio.run(cli.run_session(
-                "vm", config, None, None, ["true"], False, False, False, Event(),
-                task_copies={"copy": [(Path("/fixture"), "/content/target", 0o600)]}, on_remote_exit=finished))
-        self.assertEqual(status, 125)
-        self.assertEqual(cutoff_at_cancel, [True])
-        finished.assert_not_called()
-
     def test_local_volume_startup_remains_interruptible_before_allocation(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.toml"
             config.touch()
             argv = ["oncolab", "--config", str(config), "-v", f"{tmp}:/content/export", "--", "true"]
 
-            def start_export(*args):
+            async def start_export(*args):
                 signal.raise_signal(signal.SIGINT)
-                raise OSError("exporter readiness expired")
+                await asyncio.Future()
 
             with (patch("sys.argv", argv), patch.object(cli, "LocalVolumes") as volumes,
                   patch.object(cli, "allocate") as allocate,
@@ -1382,126 +1048,6 @@ target = "/mnt/work"
             allocate.assert_not_called()
             self.assertIn("[cancelled]", stderr.getvalue())
             self.assertNotIn("exporter readiness expired", stderr.getvalue())
-
-    def test_release_does_not_wait_for_host_cleanup(self):
-        for scope in ("archive", "failed archive", "volume", "directory"):
-            with self.subTest(scope=scope):
-                self.check_release_before_host_cleanup(scope)
-
-    def check_release_before_host_cleanup(self, scope):
-        from contextlib import asynccontextmanager
-
-        closing, released, unblock = Event(), Event(), Event()
-        failed = scope == "failed archive"
-        has_backup = scope == "archive"
-        order = []
-
-        def blocked():
-            closing.set()
-            unblock.wait(5)
-
-        @asynccontextmanager
-        async def exports(*_args):
-            try:
-                yield None
-            finally:
-                await asyncio.to_thread(blocked)
-
-        class Directory(tempfile.TemporaryDirectory):
-            def cleanup(self):
-                if scope == "directory":
-                    blocked()
-                super().cleanup()
-
-        class Pool(cli.ThreadPoolExecutor):
-            def shutdown(self, wait=True, **kwargs):
-                if wait and scope.endswith("archive"):
-                    blocked()
-                return super().shutdown(wait, **kwargs)
-
-        def allocate(_args, _terminal, _color, store, _labels):
-            store.write_text(json.dumps({"vm": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
-            return "vm", 0
-
-        def completed(*_args, on_remote_exit, **_kwargs):
-            on_remote_exit()
-            if failed:
-                raise OSError("failure after confirmed SSH")
-            return 42
-
-        def backup(*_args):
-            order.append(not closing.is_set())
-            if not has_backup:
-                raise OSError("fixture backup did not start")
-            return 4321
-
-        def finish(*_args):
-            released.set()
-            return 0
-
-        def interrupt():
-            if closing.wait(2):
-                if not failed:
-                    os.kill(os.getpid(), signal.SIGINT)
-                order.append(released.wait(2))
-            unblock.set()
-
-        sender = Thread(target=interrupt)
-        sender.start()
-        try:
-            with (patch.object(cli, "LocalVolumes", exports), patch.object(cli, "TemporaryDirectory", Directory),
-                  patch.object(cli, "ThreadPoolExecutor", Pool), patch.object(cli, "allocate", side_effect=allocate),
-                  patch.object(cli, "retry_ssh", side_effect=completed), patch("sys.stderr", new_callable=io.StringIO),
-                  patch("oncolab.vm.check_release_in_background", side_effect=backup) as start,
-                  patch("oncolab.vm.wait_for_backup", side_effect=finish) as wait,
-                  patch("oncolab.vm.stop_vm", side_effect=finish) as stop):
-                status = cli.execute(SimpleNamespace(debug=False), ["true"], {}, None, None, (), {}, False, False,
-                                     None, volumes={"fixture": True} if scope == "volume" else None)
-        finally:
-            unblock.set()
-            sender.join()
-        self.assertEqual(status, 1 if failed else 130)
-        self.assertEqual(order, [True] if failed else [True, True])
-        if failed:
-            start.assert_not_called()
-        else:
-            start.assert_called_once_with("own-vm", "a" * 64)
-        if has_backup:
-            wait.assert_awaited_once_with(4321)
-            stop.assert_not_awaited()
-        else:
-            wait.assert_not_awaited()
-            stop.assert_awaited_once_with("own-vm", "a" * 64)
-
-    def test_signal_at_vm_scope_exit_does_not_skip_release(self):
-        import signal
-
-        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            with self.subTest(number=number), tempfile.TemporaryDirectory() as tmp:
-                store = Path(tmp) / "sessions.json"
-                store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
-                delivered = False
-
-                def signal_at_exit(frame, event, _):
-                    nonlocal delivered
-                    if event == "call" and frame.f_code is cli.VMSession.__aexit__.__code__ and not delivered:
-                        delivered = True
-                        signal.raise_signal(number)
-                    return None
-
-                previous = sys.gettrace()
-                with (patch.object(cli, "allocate", return_value=("test", 0)),
-                      patch.object(cli, "retry_ssh", return_value=0),
-                      patch("oncolab.vm.stop_vm", return_value=0) as stop):
-                    sys.settrace(signal_at_exit)
-                    try:
-                        result = cli.execute(SimpleNamespace(debug=False), ["true"], {},
-                                             None, None, (), {}, False, False, store)
-                    finally:
-                        sys.settrace(previous)
-                self.assertTrue(delivered)
-                self.assertEqual(result, 128 + number)
-                stop.assert_awaited_once_with("own-vm", "a" * 64)
 
     def test_failed_handoff_output_does_not_authorize_cursor_takeover(self):
         from contextlib import nullcontext
@@ -1526,35 +1072,6 @@ target = "/mnt/work"
         self.assertEqual(events, [("connected", True), ("handoff", None)])
         arguments = shlex.split(launch.call_args.args[0][-1])
         self.assertNotIn("terminal_handoff", json.loads(arguments[-2]))
-
-    def test_cancelling_summary_reader_keeps_an_inflight_ssh_timing(self):
-        async def check():
-            writing, drained = asyncio.Event(), asyncio.Event()
-            transcript = []
-
-            async def diagnostic(data):
-                writing.set()
-                await drained.wait()
-                transcript.append(data)
-
-            async def session(*_args, finish_connect, **_kwargs):
-                reader = asyncio.create_task(finish_connect(True))
-                await writing.wait()
-                reader.cancel()
-                await asyncio.gather(reader, return_exceptions=True)
-                drained.set()
-                raise asyncio.CancelledError
-
-            args = SimpleNamespace(timings=True, attempts=1, forward_agent=False, debug=False)
-            with (patch.object(cli, "run_session", side_effect=session),
-                  patch.object(cli, "diagnostic_bytes_async", side_effect=diagnostic)):
-                with self.assertRaises(asyncio.CancelledError):
-                    await cli.retry_ssh("test", args, {"setup": {}}, None, None, ["true"],
-                                        (), {}, False, False, None, Event())
-            self.assertEqual(len(transcript), 1)
-            self.assertIn("✓ Connecting via SSH".encode(), transcript[0])
-
-        asyncio.run(check())
 
     def test_failed_ssh_timing_excludes_connection_cleanup(self):
         now = 0
@@ -1599,161 +1116,6 @@ target = "/mnt/work"
         self.assertEqual(status, 7)
         complete.assert_awaited_once_with(True, 2)
 
-    def test_interrupted_ssh_timing_ends_at_bootstrap(self):
-        async def exercise(cancel_stage):
-            now = interruptions = 0
-            after_backoff = cancel_stage == "after backoff"
-            during_backoff = cancel_stage == "during backoff"
-            rejection = b"mux_client_request_session: session request failed: Session open refused by peer"
-
-            async def bootstrap(*args, **kwargs):
-                nonlocal now
-                now = 2
-                return subprocess.CompletedProcess([], 0)
-
-            async def launch(*args, **kwargs):
-                nonlocal now
-                now = 42
-                if cancel_stage == "admission":
-                    raise asyncio.CancelledError
-                return 255, rejection, True
-
-            async def cleanup(*args, **kwargs):
-                nonlocal now
-                now = 47 if now == 42 else 57
-                if cancel_stage == "cleanup":
-                    raise asyncio.CancelledError
-                return 0
-
-            def check_interrupted():
-                nonlocal now, interruptions
-                if now == 47 and not during_backoff:
-                    interruptions += 1
-                    if interruptions == (3 if after_backoff else 2 if cancel_stage == "at retry boundary" else 1):
-                        if after_backoff:
-                            now = 48
-                        raise asyncio.CancelledError
-
-            async def cancel_wait(_delay):
-                nonlocal now
-                now = 48
-                raise asyncio.CancelledError
-
-            real_step = cli.run_step
-
-            async def step(label, command, *args, **kwargs):
-                nonlocal now
-                if during_backoff and label() == cli.WAITING:
-                    try:
-                        with patch.object(cli.asyncio, "sleep", side_effect=cancel_wait):
-                            return await command()
-                    finally:
-                        now = 57
-                return await real_step(label, command, *args, **kwargs)
-
-            args = SimpleNamespace(timings=True, attempts=2, retry_backoff=.001 if after_backoff or during_backoff else 0,
-                                   forward_agent=False, debug=False)
-            config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
-            with (connected_ssh(cleanup=cleanup), patch.object(cli, "bootstrap_ssh", side_effect=bootstrap),
-                  patch.object(cli, "monotonic", side_effect=lambda: now), patch.object(cli, "run_step", side_effect=step),
-                  patch.object(cli, "call_command_ssh", side_effect=launch),
-                  patch.object(cli, "diagnostic_bytes_async", new_callable=AsyncMock) as output):
-                with self.assertRaises(asyncio.CancelledError):
-                    await cli.retry_ssh("test", args, config, None, None, ["true"], [], {},
-                                        False, False, None, Event(), check_interrupted=check_interrupted)
-            output.assert_awaited_once()
-            expected = b"48.0s" if during_backoff else b"47.0s" if after_backoff else b"2.0s"
-            self.assertEqual(output.await_args.args[0].split()[-1], expected)
-
-        for cancel_stage in ("admission", "cleanup", "before retry", "at retry boundary", "after backoff", "during backoff"):
-            with self.subTest(cancel_stage=cancel_stage):
-                asyncio.run(exercise(cancel_stage))
-
-    def test_named_setup_copy_only_reports_failures_from_kept_ssh_attempts(self):
-        async def exercise(case):
-            interrupted = case == "interrupted-refusal"
-            cancelled_in_ssh = case == "cancelled-in-ssh"
-            signalled = case == "signalled-after-refusal"
-            refused = interrupted or case == "refused"
-            attempted = Event()
-            copies = [(Path("/cli-source"), "/content/cli-target")] if case == "cli-copy" else []
-            runner = case in {"runner", "runner-ack-reset"}
-            args = SimpleNamespace(timings=runner, attempts=2, retry_backoff=0, forward_agent=False, debug=False)
-            config = {"setup": {"copy": {"description": "Copy", "needs": []}}, "workdir": "/content",
-                      "entrypoint": [], "mounts": {}}
-            task_copies = {"copy": [(Path("/fixture"), "/content/target", 0o600)]}
-            failed = asyncio.Event()
-            peer = Mock(drain=AsyncMock(side_effect=ConnectionResetError if case == "runner-ack-reset" else None),
-                        wait_closed=AsyncMock())
-
-            async def open_summary(*args, **kwargs):
-                await failed.wait()
-                stream = asyncio.StreamReader()
-                stream.feed_data(b"null\n")
-                return stream, peer
-
-            @asynccontextmanager
-            async def broker(*args, **kwargs):
-                if not failed.is_set():
-                    failed.set()
-                    raise OSError("could not start copy broker")
-                yield Mock(wait=AsyncMock(return_value=0), stdout=Mock(readline=AsyncMock(return_value=b"")))
-
-            rejection = b"mux_client_request_session: session request failed: Session open refused by peer"
-            attempts = [(255, rejection, True), (0, b"", False)] if refused else [(1, b"", False)]
-
-            async def payload(_argv, log, *args, **kwargs):
-                if case == "admitted":
-                    log.write_bytes(b"debug3: mux_client_request_session: master session id: 3")
-                await asyncio.wait_for(failed.wait(), 2)
-                if case in {"cli-copy", "admitted"}:
-                    self.assertTrue(report.await_count)
-                if runner:
-                    await asyncio.wait_for(reported.wait(), 2)
-                    peer.write.assert_called_once_with(b"1")
-                if cancelled_in_ssh:
-                    log.write_bytes(rejection)
-                    raise asyncio.CancelledError
-                return (-15, rejection, True) if signalled else attempts.pop(0)
-
-            reported = asyncio.Event()
-
-            async def write_report(_message):
-                reported.set()
-                return True
-
-            with (connected_ssh(), patch.object(cli, "copy_process", broker),
-                  patch("sys.stdin.isatty", return_value=interrupted),
-                  patch("sys.stdout.isatty", return_value=interrupted),
-                  patch.object(cli, "show_remote_handoff", return_value=True),
-                  patch.object(cli, "erase_remote_handoff", side_effect=asyncio.CancelledError),
-                  patch.object(cli.asyncio, "open_unix_connection", side_effect=open_summary),
-                  patch.object(cli, "upload", return_value=(None, True)),
-                  patch.object(cli, "call_command_ssh", side_effect=payload) as ssh,
-                  patch.object(cli, "write_diagnostic_async", side_effect=write_report) as report):
-                run = cli.retry_ssh("test", args, config, None, None, ["true"], copies, task_copies,
-                                    interrupted, False, None, attempted)
-                if interrupted or cancelled_in_ssh:
-                    with self.assertRaises(asyncio.CancelledError):
-                        await run
-                    self.assertFalse(attempted.is_set())
-                    report.assert_not_awaited()
-                    self.assertEqual(ssh.await_count, 1)
-                    return
-                status = await run
-            self.assertEqual((status, ssh.await_count), (0, 2) if refused else (-15 if signalled else 1, 1))
-            if signalled:
-                self.assertFalse(attempted.is_set())
-            if refused or signalled:
-                report.assert_not_awaited()
-            else:
-                report.assert_awaited_once_with("[Copy failed] could not start copy broker")
-
-        for case in ("refused", "interrupted-refusal", "cancelled-in-ssh", "signalled-after-refusal",
-                     "kept", "cli-copy", "admitted", "runner", "runner-ack-reset"):
-            with self.subTest(case=case):
-                asyncio.run(exercise(case))
-
     def test_orderly_ssh_exit_keeps_its_own_terminal_settings(self):
         stdin = SimpleNamespace(isatty=lambda: True, fileno=lambda: 1)
         with (patch("sys.stdin", stdin), patch.object(cli.termios, "tcgetattr", return_value=[0] * 7),
@@ -1772,58 +1134,6 @@ target = "/mnt/work"
                 pass
         restore.assert_not_called()
 
-    def test_disconnect_releases_vm_before_waiting_for_a_stalled_local_archive(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            store = Path(tmp) / "sessions.json"
-            started, stop_called, unblock = Event(), Event(), Event()
-            stop_before_unblock = []
-
-            def allocate(*args):
-                store.write_text(json.dumps({"test": {"endpoint": "own-vm", "_release_grant": "a" * 64}}))
-                return "test", 0
-
-            def archive(*args, **kwargs):
-                started.set()
-                unblock.wait(5)
-
-            open_process = cli.open_process
-
-            async def copy_transport(*args, **stdio):
-                return await open_process("/bin/cat", **stdio)
-
-            async def lose_connection(*args, **kwargs):
-                self.assertTrue(await asyncio.to_thread(started.wait, 2))
-                return 255, b"Control master terminated unexpectedly", False
-
-            def stop_vm(*_):
-                stop_called.set()
-                return 0
-
-            def unblock_after_stop():
-                stop_before_unblock.append(stop_called.wait(2))
-                unblock.set()
-
-            probe = Thread(target=unblock_after_stop)
-            probe.start()
-            try:
-                config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
-                args = SimpleNamespace(debug=False, timings=False, attempts=2, forward_agent=False)
-                with (connected_ssh(),
-                      patch.object(cli, "allocate", side_effect=allocate),
-                      patch.object(cli, "send_archive", side_effect=archive),
-                      patch.object(cli, "open_process", copy_transport),
-                      patch.object(cli, "call_command_ssh", side_effect=lose_connection),
-                      patch("oncolab.vm.stop_vm", side_effect=stop_vm),
-                      patch("sys.stderr", new_callable=io.StringIO) as stderr):
-                    status = cli.execute(args, ["true"], config, None, None, [(Path("/fixture"), "/content/file")],
-                                         {}, False, False, store)
-                self.assertEqual(status, 255)
-                self.assertIn("[SSH connection failed]", stderr.getvalue())
-            finally:
-                unblock.set()
-                probe.join()
-            self.assertEqual(stop_before_unblock, [True])
-
     def test_entrypoint_inherits_env_and_keeps_exact_argv(self):
         with tempfile.TemporaryDirectory() as tmp:
             toml = Path(tmp) / "config.toml"
@@ -1836,7 +1146,7 @@ target = "/mnt/work"
     def test_internal_exception_is_quiet_unless_debugging(self):
         for debug in (False, True):
             argv = ["oncolab", *(["--debug"] if debug else []), "--", "true", "--debug"]
-            with (patch("sys.argv", argv), patch.object(cli, "plan", side_effect=RuntimeError("secret")),
+            with (patch("sys.argv", argv), patch.object(cli, "parse_plan", side_effect=RuntimeError("secret")),
                   patch("sys.stderr", new_callable=io.StringIO) as stderr):
                 self.assertEqual(cli.main(), 1)
                 self.assertIn("Unexpected internal error", stderr.getvalue())

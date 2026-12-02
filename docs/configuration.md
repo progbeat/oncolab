@@ -77,19 +77,9 @@ a mounted directory. Setup jobs without a dependency can run concurrently
 with mounting; the command starts after setup succeeds.
 
 Local volumes require rclone 1.76.0 or newer with NFS support. Writable
-volumes use a local rclone cache. On orderly teardown, oncolab
-syncs and unmounts the VM's filesystem, then drains the host's pending writes
-before releasing the VM. A command-side `fsync` is not a confirmation of
-host writeback. If oncolab cannot confirm the flush, it reports a failure and
-retains its local cache. The cache contains only bytes that reached the
-host, not writes that were left on the VM.
-
-The reported cache directory may contain private file data. Do not remove
-it until you have recovered or discarded those writes. When a volume contains
-oncolab's private writeback directory, rclone hides that subtree automatically.
-You cannot export the private directory itself or one of its subdirectories.
-This filter does not protect the cache if a parent directory is renamed on a
-writable volume. Mount your whole home only into an environment you trust.
+volumes use a temporary rclone cache for the session. Save or verify any
+important results at their destination while the VM is still running.
+An interrupted session can lose pending writes.
 
 ## Profiles
 
@@ -280,15 +270,12 @@ of its parents. A task can only copy, or copy before its `run` or `start`. The s
 feeds one file into that task's stdin instead of copying to its destination
 filesystem. It does not consume the main command's input. A ready service
 can keep receiving its input after the main command starts; it may need the
-main command to connect before consuming the rest. Late failures are reported
-without interrupting the command or its cleanup.
+main command to connect before consuming the rest. A local read failure aborts the session.
 
-During orderly cleanup, an optional `teardown` runs for a task that began
-execution, even if its setup stopped partway through. It runs before releasing direct or transitive
-dependencies. If teardown fails, oncolab reports the failure and still
-attempts to stop the VM. Before stopping it, oncolab still attempts writeback
-for writable local volumes when no managed writer may still be running.
-Oncolab does not force an unmount.
+After a successful command, each started task's optional `teardown` runs
+before releasing its dependencies. A failed setup, command or teardown causes
+the launcher to stop the allocated VM. An interrupted launch can end before
+hooks have run. Saving results is the responsibility of the command or user.
 Use `needs` for dependencies and `run` for commands. Older `depends` and
 `script` fields are not supported. To run a local script, stream it into the
 step with `copy = "prepare.sh:-"` and run `["bash", "-s"]`.
@@ -455,16 +442,13 @@ Changing only `HOME` does not change the UID.
 - SSH normally trusts the authenticated Colab bridge. If you have independently
   verified host keys, set `[ssh].known_hosts` to a local file that pins
   `colab-runtime`. Do not use a key copied from an unverified connection.
-- oncolab retries recoverable SSH failures when it knows the connection
-  failed before remote work started. Once the command may have started,
-  oncolab never launches it again.
-  If SSH cannot continue, oncolab requests that Colab stop the VM and
-  checks that it is no longer assigned.
-- Setup prepares a disposable VM. Do not rely on setup for durable external
-  writes: Ctrl+C during setup may stop the VM without running teardown
-  hooks, and does not roll back any external writes already made. In a terminal,
-  Ctrl+C goes to the foreground command and does not cut short orderly
-  teardown after the command exits.
+- oncolab can retry a recoverable connection failure while it knows setup
+  has not started. If setup might already have started, a nonzero exit from
+  setup, the command, or SSH ends the launch. oncolab requests a stop for
+  the allocated VM and returns the exit status. A successful session
+  requests shutdown on the VM and returns without waiting for deallocation.
+- In an interactive session the foreground command receives terminal signals
+  directly. Interrupting setup or teardown cancels it and stops the VM.
 
 ## Development
 

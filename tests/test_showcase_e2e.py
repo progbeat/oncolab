@@ -2,7 +2,7 @@
 import os
 from pathlib import Path
 
-from allocator_fixture import fake_colab
+from allocator_fixture import fake_colab, fake_runtime
 import shutil
 import socket
 import subprocess
@@ -20,6 +20,7 @@ import sys
 args = sys.argv[1:]
 if "-O" in args:
     raise SystemExit(0)
+assert args[-2] == "root@colab-runtime", f"unknown SSH destination {args[-2]!r}"
 assert len(os.fsencode(args[-1])) < 128 * 1024, "SSH command exceeds Linux shell-argument limit"
 ram = os.environ["FAKE_RAM"] + "/oncolab-"
 shell_command = args[-1].replace("/dev/shm/oncolab-", ram)
@@ -31,6 +32,9 @@ if "-M" in args:
         command = command[command.index("exec") + 1:]
     assert "127.0.0.1:18080:127.0.0.1:8765" in args
     for i, option in enumerate(args):
+        if option == "-R" and args[i+1].startswith("/"):
+            remote, local = args[i+1].split(":", 1)
+            os.symlink(local, remote.replace("/dev/shm/oncolab-", ram))
         if option == "-L" and args[i+1].startswith("/"):
             local, remote = args[i+1].split(":", 1)
             os.symlink(remote.replace("/dev/shm/oncolab-", ram), local)
@@ -59,7 +63,10 @@ class Showcase(unittest.TestCase):
     def test_large_setup_and_payload_fit_in_one_ssh_request(self):
         self.run_case(streamed=False, large=True)
 
-    def run_case(self, *, streamed, missing_uv=False, large=False):
+    def test_setup_failure_stops_vm_without_replaying_or_running_payload(self):
+        self.run_case(streamed=False, fail_setup=True)
+
+    def run_case(self, *, streamed, missing_uv=False, large=False, fail_setup=False):
         executable = shutil.which("oncolab")
         self.assertIsNotNone(executable)
         with tempfile.TemporaryDirectory(prefix="oc-e2e-", dir="/tmp") as directory:
@@ -81,6 +88,8 @@ class Showcase(unittest.TestCase):
             profile = root / "test.toml"
             prepare = ('copy = "prepare.sh:-"\nrun = ["bash", "-e", "-o", "pipefail", "-s"]' if streamed
                        else """run = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf setup > prepared'""")
+            if fail_setup:
+                prepare = """run = 'echo started >> attempts; echo failed >&2; exit 7'"""
             if large:
                 prepare = prepare[:-1] + "; # " + "s" * 60_000 + prepare[-1]
             profile.write_text(f'''workdir = "{work}"
@@ -106,14 +115,23 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
 {prepare}
 ''')
             env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FAKE_RAM": str(fake_ram),
-                   "XDG_CONFIG_HOME": str(root), "NO_COLOR": "1"}
+                   "XDG_CONFIG_HOME": str(root), "NO_COLOR": "1", **fake_runtime(root)}
             released = root / "released"
+            if fail_setup:
+                env["TEST_RELEASE_MARKER"] = str(released)
             if missing_uv:
                 env.update(TEST_UV_MISSING="1", TEST_RELEASE_MARKER=str(released), TEST_RELEASE_STATUS="21")
             result = subprocess.run([executable, "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",
                                      "sh", "-ec", 'test "$VALUE" = override; test "$SHARED" = profile; test -z "$(find "$FAKE_RAM" -name "*env.json")"; test -z "$(find "$FAKE_RAM" -name "*argv.json")"; test "${#1}" = "${2:-0}"; cat',
                                      *(["fixture", "p" * 60_000, "60000"] if large else [])],
                                     env=env, input="main stdin\n", text=True, capture_output=True, timeout=20)
+            if fail_setup:
+                self.assertEqual(result.returncode, 7, result.stderr)
+                self.assertIn("[Setup failed]", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual((work / "attempts").read_text(), "started\n")
+                self.assertTrue(released.exists())
+                return
             if missing_uv:
                 self.assertEqual(result.returncode, 127)
                 self.assertIn("[Setup could not start] uv is not available", result.stderr)

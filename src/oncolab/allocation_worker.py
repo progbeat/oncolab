@@ -9,15 +9,23 @@ import json
 import math
 import os
 import re
+import signal
 import sys
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from pathlib import Path
-from signal import SIGALRM, SIGINT, SIG_DFL, SIG_IGN, alarm, signal
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
+
+# The worker is started with -I in the Colab CLI interpreter.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from oncolab.diagnostics import outcome
+from oncolab.duration import format_duration
+
+ALLOCATION_FAILED = 10
 
 API = "https://colab.research.google.com/tun/m"
 LOGIN = "No usable Colab credentials. Run 'colab sessions' in a terminal to sign in."
@@ -294,8 +302,7 @@ class Allocation:
                 break
             sleep(max(0, min(.45, deadline - 5.5 - monotonic())))
         if not self.endpoint:
-            emit(error="Colab did not confirm a VM ID; no identified VM could be stopped.", unconfirmed=True)
-            return
+            return "Colab did not confirm a VM ID; no identified VM could be stopped."
         self.stop(self.endpoint, timeout=max(0, deadline - monotonic()))
 
     def assignments(self, *, timeout):
@@ -412,15 +419,6 @@ def save_session(store, name, result, allocation):
     pending.replace(store)
 
 
-def debug_error(exc, debug):
-    if debug:
-        from traceback import extract_tb
-        # No exception repr, request URL, response body or frame locals.
-        emit(debug=type(exc).__name__)
-        for frame in extract_tb(exc.__traceback__):
-            emit(debug=f"  {Path(frame.filename).name}:{frame.lineno} in {frame.name}")
-
-
 def retry_stop_preflight(check, deadline):
     while (remaining := deadline - monotonic()) > 0:
         try:
@@ -433,7 +431,7 @@ def retry_stop_preflight(check, deadline):
     raise Failure("Colab release preflight timed out")
 
 
-def stop_owned_vm(endpoint, grant, *, only_if_assigned=False):
+def stop_owned_vm(endpoint, grant):
     # Leave time to send the stop and confirm it within the parent's 14s
     # limit. Only these side-effect-free preflight checks can be retried here.
     started = monotonic()
@@ -447,7 +445,7 @@ def stop_owned_vm(endpoint, grant, *, only_if_assigned=False):
     # this exact VM is visible to these credentials before stopping it.
     try:
         same_account = bool(grant) and release_grant(session) == grant
-        if only_if_assigned or not same_account:
+        if not same_account:
             # Authentication may finish late. Give ownership lookup its own
             # window, while reserving time for the stop and verification.
             now = monotonic()
@@ -461,7 +459,7 @@ def stop_owned_vm(endpoint, grant, *, only_if_assigned=False):
                 lambda budget: backend.assignments(timeout=min(2, budget)),
                 now + lookup_window)
             if endpoint not in assignments:
-                return 0 if only_if_assigned and same_account else STOP_NOT_VISIBLE
+                return STOP_NOT_VISIBLE
     except (Failure, OSError):
         return STOP_LOOKUP
     try:
@@ -471,56 +469,67 @@ def stop_owned_vm(endpoint, grant, *, only_if_assigned=False):
     return 0
 
 
-def main():
-    if len(sys.argv) == 3 and sys.argv[1] in ("--stop", "--stop-if-assigned"):
-        action, endpoint = sys.argv[1:]
+def main(diagnostic=None):
+    if len(sys.argv) == 3 and sys.argv[1] == "--stop":
+        endpoint = sys.argv[2]
         grant = sys.stdin.read(65)
         if not valid_endpoint(endpoint) or (grant and not re.fullmatch(r"[0-9a-f]{64}", grant)):
             return STOP_INVALID
-        if action == "--stop-if-assigned":
-            sleep(3)  # Let the normal VM-side release take effect first.
-            # No foreground launcher is left to enforce the hard timeout.
-            signal(SIGALRM, SIG_DFL)
-            alarm(14)
-            return stop_owned_vm(endpoint, grant, only_if_assigned=True)
         return stop_owned_vm(endpoint, grant)
-    store, name, accelerator, variant, high_mem, attempts, debug, timeout, backoff = sys.argv[1:]
+    store, name, accelerator, variant, high_mem, attempts, debug, timeout, backoff = sys.argv[1:10]
+    use_color = sys.argv[10:] == ["1"]
     backend = None
-    status = 1
+    status = ALLOCATION_FAILED
+    message = uncertain = None
+    details = []
+    def debug_error(exc):
+        if debug == "1":
+            from traceback import extract_tb
+            details.append(type(exc).__name__)
+            details.extend(f"  {Path(frame.filename).name}:{frame.lineno} in {frame.name}" for frame in extract_tb(exc.__traceback__))
     try:
-        try:
-            backend = Allocation(None, accelerator, variant, high_mem == "1", float(timeout),
-                                 authenticate=connect)
-            result = backend.run(int(attempts), float(backoff))
-            save_session(store, name, result, backend)
-            status = 0
-        finally:
-            # Stop taking SIGINT before reporting an error, not after it.
-            # Otherwise a cancellation during error reporting can bypass
-            # reconciliation of a POST whose result is still uncertain.
-            signal(SIGINT, SIG_IGN)
+        backend = Allocation(None, accelerator, variant, high_mem == "1", float(timeout), authenticate=connect)
+        result = backend.run(int(attempts), float(backoff))
+        save_session(store, name, result, backend)
+        status = 0
     except KeyboardInterrupt:
         status = 130
     except Failure as exc:
-        if exc.retry_after_hint:
-            emit(error=str(exc), retry_after=exc.delay)
-        else:
-            emit(error=str(exc))
-        debug_error(exc, debug == "1")
+        message = str(exc)
+        if exc.retry_after_hint and 0 < exc.delay < math.inf:
+            message += f"; retry after {format_duration(exc.delay, round_up=True)}"
+        debug_error(exc)
     except Exception as exc:
-        emit(error="Unexpected error while creating a Colab VM. Use --debug for details.")
-        debug_error(exc, debug == "1")
+        message = "Unexpected error while creating a Colab VM. Use --debug for details."
+        debug_error(exc)
     finally:
-        if backend and status != 0 and not Path(store).is_file():
+        if backend and status and not Path(store).is_file():
+            # Until handoff only this worker knows the allocation. Its parent
+            # enforces the stop deadline even if Ctrl+C arrives during cleanup.
+            previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
             try:
-                backend.cleanup()
+                uncertain = backend.cleanup()
             except Exception as exc:
-                emit(error=f"Could not verify release of VM {backend.endpoint!r}.", unconfirmed=True)
-                debug_error(exc, debug == "1")
+                uncertain = f"Could not verify release of VM {backend.endpoint!r}."
+                debug_error(exc)
             finally:
-                Path(store).unlink(missing_ok=True)
+                signal.signal(signal.SIGINT, previous)
+        if message and uncertain:
+            label, message = "VM creation unconfirmed", f"{message.rstrip('.')}. {uncertain}"
+        elif uncertain:
+            label, message = "VM status unconfirmed", uncertain
+        else:
+            label = "VM creation failed"
+        if message:
+            print(outcome(label, message, color=use_color, terminal=use_color), file=diagnostic or sys.stderr)
+        for line in details:
+            print(line, file=diagnostic or sys.stderr)
     return status
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # The Colab libraries can write arbitrary HTTP and credential diagnostics.
+    # Only the worker's own user-facing messages belong on the CLI's stderr.
+    with os.fdopen(os.dup(2), "w") as diagnostic, open(os.devnull, "wb") as quiet:
+        os.dup2(quiet.fileno(), 2)
+        sys.exit(main(diagnostic))

@@ -13,7 +13,7 @@ import shlex
 import shutil
 import sys
 from asyncio.subprocess import DEVNULL, PIPE
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from importlib.resources import files
 from pathlib import Path
 from signal import SIGINT, SIGKILL
@@ -21,6 +21,7 @@ from tempfile import TemporaryFile
 from time import monotonic
 
 from .diagnostics import diagnostic_bytes, diagnostic_bytes_async, outcome, safe_subprocess_details
+from .allocation_worker import ALLOCATION_FAILED
 from .duration import format_duration
 from .processes import open_process
 from .progress import CHECKING_LOGIN, WAITING, run_step
@@ -104,10 +105,9 @@ async def write_diagnostics_async(messages):
 
 
 async def launch(argv, label, diagnostics, *, debug, budget):
-    debug_stream = TemporaryFile() if debug else nullcontext(None)
-    with debug_stream as error_stream:
+    with TemporaryFile() as error_stream:
         spawn = asyncio.create_task(open_process(
-            *argv, stdin=DEVNULL, stdout=PIPE, stderr=error_stream if debug else DEVNULL, start_new_session=True))
+            *argv, stdin=DEVNULL, stdout=PIPE, stderr=error_stream, start_new_session=True))
         interrupted = False
         try:
             transport, proc = await asyncio.shield(spawn)
@@ -125,7 +125,7 @@ async def launch(argv, label, diagnostics, *, debug, budget):
             await proc.wait()
 
         try:
-            return await supervise(proc, label, diagnostics, abort, debug=debug, budget=budget,
+            return await supervise(proc, label, diagnostics, abort, budget=budget,
                                    interrupted=interrupted)
         finally:
             if proc.returncode is None:
@@ -138,21 +138,23 @@ async def launch(argv, label, diagnostics, *, debug, budget):
                     await abort()
                     diagnostics.append(("VM status unconfirmed", CHECK))
             transport.close()
-            if error_stream is not None:
-                # Native launcher/import failures precede the JSON protocol.
+            if proc.returncode != 0:
+                # Show the worker diagnostic for an expected failure. Other exits may contain third-party tracebacks.
                 end = error_stream.seek(0, os.SEEK_END)
                 error_stream.seek(max(0, end - 16_384))
                 text = error_stream.read(16_384).decode(errors="replace")
-                diagnostics.extend(safe_subprocess_details(text))
+                if proc.returncode in (ALLOCATION_FAILED, 130) and text:
+                    diagnostics.extend(text.splitlines())
+                elif debug:
+                    diagnostics.extend(safe_subprocess_details(text))
 
 
-async def supervise(proc, label, diagnostics, abort, *, debug, budget, interrupted=False):
+async def supervise(proc, label, diagnostics, abort, *, budget, interrupted=False):
     loop = asyncio.get_running_loop()
-    explained = False
     data = b""
 
     async def read_events(timeout=None):
-        nonlocal data, explained
+        nonlocal data
         while block := await proc.stdout.read(4096):
             data += block
             while b"\n" in data:
@@ -168,23 +170,6 @@ async def supervise(proc, label, diagnostics, abort, *, debug, budget, interrupt
                     label.state = (message, event.get("detail", ""), deadline, event.get("prefix"))
                     if timeout is not None:
                         timeout.reschedule(loop.time() + (deadline - monotonic() if deadline else 0) + budget)
-                if message := event.get("error"):
-                    explained = True
-                    delay = event.get("retry_after")
-                    if type(delay) in (int, float) and 0 < delay < float("inf"):
-                        message += f"; retry after {format_duration(delay, round_up=True)}"
-                    if event.get("unconfirmed"):
-                        for idx, item in enumerate(diagnostics):
-                            if isinstance(item, tuple) and item[0] == "VM creation failed":
-                                diagnostics[idx] = ("VM creation unconfirmed", f"{item[1].rstrip('.')}. {message}")
-                                break
-                        else:
-                            diagnostics.append(("VM status unconfirmed", message))
-                    else:
-                        diagnostics.append(("VM creation failed", message))
-                if debug and (message := event.get("debug")):
-                    diagnostics.append(message)
-
     async def cancel_worker():
         # A cancelled request may already have allocated a VM. Let the worker
         # reconcile it, but never wait indefinitely for its pipes.
@@ -224,7 +209,9 @@ async def supervise(proc, label, diagnostics, abort, *, debug, budget, interrupt
         await abort()
         diagnostics.append(("VM status unconfirmed", CHECK))
         return 1
-    if status and not explained:
+    if status == ALLOCATION_FAILED:
+        return 1
+    if status not in (0, 130):
         diagnostics.append(("VM creation failed", f"The Colab allocator exited unexpectedly (status {status}). {CHECK}"))
     return status if status >= 0 else 1
 
@@ -235,7 +222,8 @@ async def run_allocator(args, store, name, terminal, color, labels):
     variant = "GPU" if args.gpu else "TPU" if args.tpu else "DEFAULT"
     argv = [*colab_python(), "-I", script, str(store), name, accelerator, variant,
             str(int(args.high_mem)), str(args.attempts), str(int(args.debug)),
-            str(args.request_timeout), str(args.retry_backoff)]
+            str(args.request_timeout), str(args.retry_backoff),
+            str(int(bool(color and sys.stderr and sys.stderr.isatty() and os.environ.get("TERM", "dumb") != "dumb")))]
     # One attempt can perform both a lookup and an allocation POST.
     budget = max(45, 2 * args.request_timeout + 5)
     label = AllocationLabel()
