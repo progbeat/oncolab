@@ -249,7 +249,12 @@ async def exercise(run):
     event("setup-job", "first", "First job…", ())
     event("setup-job", "next", "Next job…", ("first",))
     event("setup-active", "first", started)
+    if not TIMINGS:
+        event("setup-job", "brief", "Brief job…", ())
+        event("setup-active", "brief", started)
     await asyncio.sleep(.25)
+    if not TIMINGS:
+        event("setup-done", "brief", monotonic(), 0)
     event("setup-done", "first", monotonic(), 0)
     event("setup-active", "next", monotonic())
     await asyncio.sleep(.25)
@@ -267,12 +272,16 @@ print("COMMAND_OUTPUT")
                 self.assertIn("Setting up…", plain)
                 self.assertRegex(plain, r"  [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] First job…")
                 self.assertIn("Next job…", plain)
+                bottom = "First job…" if timings else "Brief job…"
+                self.assertRegex(raw, bottom + r"[^\n]*?\x1b\[59C")
                 if timings:
                     self.assertRegex(plain, r"✓ Setting up… +0\.\ds\r?\n  ✓ First job… +0\.\ds\r?\n"
                                             r"  ✓ Next job… +0\.\ds\r?\nCOMMAND_OUTPUT")
                 else:
                     self.assertNotIn("✓", plain)
-                    self.assertRegex(raw, r"\x1b\[J[^\r\n]*COMMAND_OUTPUT")
+                    # Two rows remain after the brief job exits. Cleanup
+                    # moves up one row from the visible bottom status.
+                    self.assertRegex(raw, r"\x1b\[A\r?\x1b\[J[^\n]*COMMAND_OUTPUT")
 
     def test_tty_setup_steps_share_elapsed_column_and_leave_no_final_row(self):
         script = """
@@ -350,7 +359,7 @@ print("READY_FOR_COMMAND")
 
     def test_preparation_preserves_native_typeahead_and_repaints_the_status(self):
         script = """
-import asyncio, sys, termios
+import asyncio, os, sys, termios
 from types import SimpleNamespace
 from unittest.mock import patch
 from oncolab import cli
@@ -363,8 +372,19 @@ async def allocator(*args):
         await asyncio.sleep(.6)
         return 0
     return await run_step("Waiting to retry…", prepare, True, False)
-with patch.object(cli, "run_allocator", allocator):
+frames = []
+write = os.write
+def record(fd, data):
+    if os.isatty(fd):
+        frames.append(data)
+    return write(fd, data)
+
+with patch.object(cli, "run_allocator", allocator), patch.object(os, "write", record):
     asyncio.run(cli.allocate(SimpleNamespace(timings=False), True, False, None, ()))
+visible = [i for i, frame in enumerate(frames) if b"Waiting to retry" in frame]
+assert len(visible) >= 2
+for frame in frames[visible[0]:visible[-1]]:
+    assert b"\\x1b[J" not in frame or b"Waiting to retry" in frame, frame
 print("COMMAND READ", repr(sys.stdin.readline()))
 """
         rendered = self.render_progress(script, 100, type_after=(b"Waiting to retry", b"old\x15typed-before-command\n"))
@@ -372,6 +392,22 @@ print("COMMAND READ", repr(sys.stdin.readline()))
         self.assertIn(b"Waiting to retry", echoed)
         self.assertIn(b"Waiting to retry", subsequent_frames)
         self.assertIn(b"COMMAND READ 'typed-before-command\\n'", subsequent_frames)
+
+    def test_setup_repaints_the_live_status_after_echo_wraps(self):
+        script = """
+import asyncio, sys
+from time import monotonic
+from oncolab.progress import progress
+async def work(run):
+    run.setup_event("setup-start", monotonic())
+    await asyncio.sleep(.5)
+progress(work, True, False, setup=True, labels=["Setting up…"])
+print("READ", sys.stdin.readline().strip())
+"""
+        rendered = self.render_progress(script, 40, type_after=(b"Setting up", b"ab\n"))
+        subsequent = rendered.split(b"ab\r\n", 1)[1]
+        self.assertIn(b"Setting up", subsequent)
+        self.assertIn(b"READ ab", subsequent)
 
     @staticmethod
     def without_ansi(value):

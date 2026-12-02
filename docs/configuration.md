@@ -31,7 +31,8 @@ Once the VM has been allocated, retryable SSH failures receive a fresh
 attempt budget on that VM. Key and host verification failures are not retried.
 
 During preparation, the terminal keeps its normal echo and line editing, as
-in `uv run`. Progress leaves input available for SSH and the command.
+in `uv run`. The cursor rests at the right edge of the progress display
+between updates. Input stays available for SSH and the command.
 
 Use `--timings` to retain completed phases on stderr. The setup summary
 keeps only the jobs on the dependency chain that determined when setup ended.

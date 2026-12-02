@@ -239,7 +239,8 @@ async def progress_async(work, live, color, *, labels=(), idle=None, takeover=No
             await send_summary(None)
         bar = None
         if live:
-            native_input = not setup and sys.stdin is not None and sys.stdin.isatty()
+            native_input = sys.stdin is not None and sys.stdin.isatty()
+            from prompt_toolkit.data_structures import Point
             from prompt_toolkit.filters import Condition
             from prompt_toolkit.layout import ConditionalContainer, Dimension, FormattedTextControl, HSplit, Window
             from prompt_toolkit.utils import get_cwidth
@@ -340,6 +341,16 @@ async def progress_async(work, live, color, *, labels=(), idle=None, takeover=No
                     parts = detail_parts(progress_bar)
                     return [("class:label", "  "), *parts] if width else []
 
+            class ProgressRows(HSplit):
+                def write_to_screen(self, screen, mouse_handlers, write_position, parent_style, erase_bg, z_index):
+                    super().write_to_screen(screen, mouse_handlers, write_position, parent_style, erase_bg, z_index)
+                    # Leave the visible terminal cursor after the status, also
+                    # when the first spinner has focus in a multi-row setup.
+                    window = bar.app.layout.current_window
+                    if rows := screen.visible_windows_to_write_positions.get(window):
+                        screen.set_cursor_position(window, Point(
+                            write_position.width - 1, rows.ypos + rows.height - 1))
+
             class PreparationBar(ProgressBar):
                 @property
                 def app(self):
@@ -363,20 +374,21 @@ async def progress_async(work, live, color, *, labels=(), idle=None, takeover=No
                                dont_extend_height=True, wrap_lines=True),
                         filter=Condition(lambda: bool(self.wrapped_detail())),
                     )
-                    application.layout.container = HSplit([details, application.layout.container])
+                    application.layout.container = ProgressRows([details, application.layout.container])
 
                 @staticmethod
                 def clear_frame(app):
+                    output.drawing = True
                     if app.renderer.last_rendered_screen is not None:
                         app.renderer.erase()
 
                 @staticmethod
                 def finish_frame(app):
                     if app.renderer.last_rendered_screen is not None:
-                        # Leave native typeahead beyond the status, as uv does.
-                        output.cursor_forward(output.get_size().columns)
+                        # Native echo starts beyond the last cell, as in uv.
                         output.write(" ")
-                        output.flush()
+                    output.drawing = False
+                    output.flush()
 
                 def wrapped_detail(self):
                     detail = detail_parts(self)
@@ -441,6 +453,14 @@ async def progress_async(work, live, color, *, labels=(), idle=None, takeover=No
                     pass
 
             class ProgressTerminal(Vt100_Output):
+                drawing = False
+
+                def flush(self):
+                    # Publish the erase and replacement together when native
+                    # terminal input requires a full repaint.
+                    if not self.drawing:
+                        super().flush()
+
                 # A best-effort frame can be dropped. Never rely on a
                 # later frame to restore a persistent terminal mode.
                 def leave_mode(self):
