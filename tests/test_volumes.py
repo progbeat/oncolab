@@ -15,7 +15,7 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import AsyncMock, Mock, patch
 
-from oncolab import cli
+from oncolab import cli, volume_hook
 from oncolab.cli import prepare_copies
 from oncolab.config import ConfigError, plan
 from oncolab.processes import stop_process
@@ -90,6 +90,53 @@ teardown = ["true"]
 
 
 class VolumeLifecycleTests(unittest.TestCase):
+    def test_independent_local_exports_can_start_together(self):
+        async def check():
+            both = asyncio.Event()
+            started = 0
+
+            async def spawn(*args, **kwargs):
+                nonlocal started
+                started += 1
+                if started == 2:
+                    both.set()
+                await asyncio.wait_for(both.wait(), 1)
+                raise OSError("export unavailable")
+
+            volumes = LocalVolumes(dict.fromkeys(("one", "two"), {"source": "/tmp", "read_only": True}), False)
+            with (patch("shutil.which", return_value="rclone"), patch.object(asyncio, "create_subprocess_exec", spawn),
+                  self.assertRaisesRegex(OSError, "export unavailable")):
+                async with volumes:
+                    self.fail("Failed export was admitted")
+        asyncio.run(check())
+
+    def test_mount_hook_respects_the_current_mount_at_the_target(self):
+        with tempfile.TemporaryDirectory(prefix="volume target \r\v") as target:
+            field = os.fsencode(target).replace(b" ", b"\\040")
+            ours = b"127.0.0.1:/ " + field + b" nfs rw,proto=tcp,port=8000,addr=127.0.0.1 0 0\n"
+            other = b"/dev/root " + field + b" ext4 rw,bind 0 0\n"
+            with patch.object(volume_hook.os, "execl") as execute, patch.object(Path, "read_bytes") as mounts:
+                mounts.return_value = b""
+                volume_hook.run("unmount", target, "8000", "ro")
+                execute.assert_not_called()
+                mounts.return_value = ours
+                volume_hook.run("unmount", target, "8000", "ro")
+                execute.assert_called_once_with("/usr/bin/umount", "umount", "--", target)
+                execute.reset_mock()
+                mounts.return_value = ours + other
+                for action in ("mount", "unmount"):
+                    with self.subTest(action=action), self.assertRaises(ValueError):
+                        volume_hook.run(action, target, "8000", "ro")
+                mounts.return_value = ours.replace(b"addr=127.0.0.1", b"addr=127.0.0.2")
+                with self.assertRaises(ValueError):
+                    volume_hook.run("unmount", target, "8000", "ro")
+                alias = Path(target) / "alias"
+                alias.symlink_to("/", target_is_directory=True)
+                mounts.return_value = ours.replace(field, field + b"/alias")
+                with self.assertRaises(ValueError):
+                    volume_hook.run("unmount", str(alias), "8000", "ro")
+                execute.assert_not_called()
+
     def test_local_export_closes_when_launcher_is_killed(self):
         rclone = shutil.which("rclone")
         if not rclone:
@@ -132,11 +179,12 @@ asyncio.run(main())
         local.ports = {"data": 9000}
         steps = {"prepare": {"needs": []}, "data": {"needs": ["prepare"]}}
         forward = AsyncMock(return_value=9001)
-        tasks = asyncio.run(local.setup(forward, steps))
+        tasks = asyncio.run(local.setup(forward, steps, "/work"))
         forward.assert_awaited_once_with(9000)
         self.assertEqual(tasks["data"]["needs"], ["prepare"])
         self.assertEqual(tasks["data"]["argv"][-3:], ["/mnt/data", "9001", "rw"])
-        self.assertEqual(tasks["data"]["teardown"], ["/usr/bin/umount", "--", "/mnt/data"])
+        self.assertEqual(tasks["data"]["teardown"], ["/usr/bin/python3", "-I", "/work/volume_hook.py",
+                                                     "unmount", "/mnt/data", "9001", "rw"])
 
     def test_reverse_port_never_uses_non_numeric_output(self):
         with patch.object(cli, "bootstrap_ssh", return_value=Mock(returncode=0, stdout=b"not a port")):
@@ -203,7 +251,7 @@ asyncio.run(main())
                 await asyncio.Future()
 
             forward = AsyncMock(side_effect=slow_forward)
-            wiring = asyncio.create_task(local.setup(forward, {"one": {}, "two": {}}))
+            wiring = asyncio.create_task(local.setup(forward, {"one": {}, "two": {}}, "/work"))
             await asyncio.wait_for(started.wait(), 1)
             wiring.cancel()
             with self.assertRaises(asyncio.CancelledError):

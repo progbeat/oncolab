@@ -79,6 +79,9 @@ read/write; request read-only explicitly for inputs. Copies cannot target
 a mounted directory. Setup jobs without a dependency can run concurrently
 with mounting; the command starts after setup succeeds.
 
+Volume setup rejects a target that is already mounted. Teardown accepts a
+volume the command has already unmounted and refuses to unmount a different filesystem.
+
 Local volumes require rclone 1.76.0 or newer with NFS support. Writable
 volumes use a temporary rclone cache for the session. Local NFS exports stop
 when the launcher exits, including if it is killed. Save or verify any

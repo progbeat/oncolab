@@ -1,16 +1,31 @@
 """Export local directories over NFS for the lifetime of a launch."""
 
 import asyncio
+import http.client
 import json
 import os
 import shutil
+import socket
 from asyncio.subprocess import DEVNULL, PIPE
-from contextlib import AsyncExitStack
-from importlib.resources import files
+from contextlib import AsyncExitStack, closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .processes import command_result, finish_spawn, stop_process
+from .processes import finish_spawn, stop_process
+
+EXPORT_FAILED = "Could not start local NFS export. Install rclone 1.76.0 or newer with NFS support on this computer."
+
+
+def serve_nfs(control, options):
+    with socket.socket(socket.AF_UNIX) as stream, closing(http.client.HTTPConnection("localhost")) as client:
+        stream.settimeout(8)
+        stream.connect(str(control))
+        client.sock = stream
+        client.request("POST", "/serve/start", json.dumps(options), {"Content-Type": "application/json"})
+        response = client.getresponse()
+        if response.status != 200:
+            raise OSError(EXPORT_FAILED)
+        return int(json.load(response)["addr"].rsplit(":", 1)[1])
 
 
 class LocalVolumes:
@@ -25,12 +40,13 @@ class LocalVolumes:
         try:
             temporary = Path(self.resources.enter_context(TemporaryDirectory(prefix="oc-vol-", dir="/tmp"))).resolve()
             environment = {k: v for k, v in os.environ.items() if not k.startswith("RCLONE_")}
-            for number, (name, volume) in enumerate(self.plans.items()):
-                socket = temporary / f"{number}.sock"
+
+            async def start(number, name, volume):
+                control = temporary / f"{number}.sock"
                 # Run the RC server for the lifetime of an empty stdin pipe.
                 # hashsum waits for EOF, so even a killed launcher ends the export.
                 args = [rclone, "hashsum", "CRC32", "--rc", "--config", os.devnull, "--rc-no-auth",
-                        "--rc-addr", f"unix://{socket}", "--cache-dir", str(temporary / str(number))]
+                        "--rc-addr", f"unix://{control}", "--cache-dir", str(temporary / str(number))]
                 if temporary.is_relative_to(source := Path(volume["source"])):
                     args.extend(["--exclude", f"/{temporary.relative_to(source)}/**"])
                 child = await finish_spawn(asyncio.create_subprocess_exec(
@@ -43,28 +59,34 @@ class LocalVolumes:
                 else:
                     options.update(vfs_cache_mode="full", vfs_write_back="0s")
                 async with asyncio.timeout(8):
-                    while not socket.is_socket() and child.returncode is None:
-                        await asyncio.sleep(.05)
-                    reply = await command_result([rclone, "rc", "--config", os.devnull, "--unix-socket", str(socket),
-                                                  "serve/start", "--json", json.dumps(options)], environment)
-                if reply.returncode:
-                    raise OSError("Could not start local NFS export. Install rclone 1.76.0 or newer with NFS support on this computer.")
-                self.ports[name] = int(json.loads(reply.stdout)["addr"].rsplit(":", 1)[1])
+                    while child.returncode is None:
+                        try:
+                            self.ports[name] = await asyncio.to_thread(serve_nfs, control, options)
+                            return
+                        except (FileNotFoundError, ConnectionRefusedError):
+                            await asyncio.sleep(.025)
+                raise OSError(EXPORT_FAILED)
+
+            try:
+                async with asyncio.TaskGroup() as exports:
+                    for number, (name, volume) in enumerate(self.plans.items()):
+                        exports.create_task(start(number, name, volume))
+            except ExceptionGroup as failures:
+                raise failures.exceptions[0] from None
             return self
         except BaseException:
             await self.resources.aclose()
             raise
 
-    async def setup(self, forward_port, steps):
-        helper = files("oncolab").joinpath("volume_hook.py").read_text()
+    async def setup(self, forward_port, steps, jobdir):
+        hook = ["/usr/bin/python3", "-I", f"{jobdir}/volume_hook.py"]
         result = dict(steps)
         for name, volume in self.plans.items():
             port = await forward_port(self.ports[name])
             target = volume["target"]
             mode = "ro" if volume["read_only"] else "rw"
-            hook = ["/usr/bin/python3", "-I", "-c", helper]
             result[name] = {**steps[name], "argv": [*hook, "mount", target, str(port), mode],
-                            "teardown": ["/usr/bin/umount", "--", target]}
+                            "teardown": [*hook, "unmount", target, str(port), mode]}
         return result
 
     async def __aexit__(self, *exc):

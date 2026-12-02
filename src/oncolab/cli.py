@@ -432,7 +432,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
     staging = {}
     if rclone_ini is not None:
         staging[drive_stage] = {"rclone.conf": rclone_ini}
-    if has_env or has_argv or transfers.sources:
+    if has_env or has_argv or transfers.sources or volumes:
         config["jobdir"] = jobdir
         staging[jobdir] = {}
         if has_env:
@@ -442,6 +442,8 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             staging[jobdir]["argv.json"] = json.dumps(argv)
         if transfers.sources:
             staging[jobdir]["copy.py"] = files("oncolab").joinpath("copy.py").read_text()
+        if volumes:
+            staging[jobdir]["volume_hook.py"] = files("oncolab").joinpath("volume_hook.py").read_text()
     # The bootstrap channel must never read the command's stdin.
     tty = "-t" if sys.stdin.isatty() and sys.stdout.isatty() else "-T"
     live_payload = terminal and tty == "-t"
@@ -533,7 +535,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             try:
                 connected = await bootstrap_ssh([*ssh, *connect_options, ssh_host, stage], staged_input)
                 if not connected.returncode and volumes:
-                    config["setup"] = await volumes.setup(lambda port: reverse_port(ssh, ssh_host, port), config["setup"])
+                    config["setup"] = await volumes.setup(lambda port: reverse_port(ssh, ssh_host, port), config["setup"], jobdir)
                 return connected
             finally:
                 connected_at = monotonic()
