@@ -149,7 +149,7 @@ class Allocation:
         from google.auth.exceptions import RefreshError, TransportError
         from requests.exceptions import (ChunkedEncodingError, ConnectTimeout, ConnectionError,
                                          ContentDecodingError, ProxyError, SSLError, Timeout)
-        from urllib3.exceptions import MaxRetryError, NewConnectionError, ProxyError as UrllibProxyError
+        from urllib3.exceptions import MaxRetryError, NewConnectionError, ProxyError as UrllibProxyError, ReadTimeoutError
 
         timeout = self.request_timeout if timeout is None else timeout
         headers = {"Accept": "application/json", "X-Colab-Client-Agent": "colab-cli"}
@@ -174,15 +174,15 @@ class Allocation:
         except (Timeout, ConnectionError, ChunkedEncodingError, ContentDecodingError) as exc:
             if isinstance(exc, ProxyError) and "407" in str(exc):
                 raise Failure("Your network proxy requires authentication; check its configuration.") from None
-            message = "Colab request timed out" if isinstance(exc, Timeout) else "Could not reach Google Colab"
             cause = exc.args[0] if exc.args else None
             if isinstance(cause, MaxRetryError):
                 cause = cause.reason
             if isinstance(cause, UrllibProxyError):
                 cause = cause.original_error
-            unsent = isinstance(cause, NewConnectionError)
-            raise Failure(message, retry=True, uncertain=method == "POST" and not unsent,
-                          detail="time out" if isinstance(exc, Timeout) else "network error") from None
+            timed_out = isinstance(exc, Timeout) or isinstance(cause, ReadTimeoutError)
+            raise Failure("Colab request timed out" if timed_out else "Could not reach Google Colab",
+                          retry=True, uncertain=method == "POST" and not isinstance(cause, NewConnectionError),
+                          detail="request timed out" if timed_out else "network error") from None
         code = response.status_code
         if not 200 <= code < 300:
             reason = {400: "invalid request or accelerator not available to this account",
@@ -240,13 +240,13 @@ class Allocation:
         token = data.get("token")
         if not isinstance(token, str) or not token:
             raise Failure("Google Colab did not return an allocation token")
-        if self.uncertain:
-            raise Failure("Waiting for Colab to confirm the previous allocation request", retry=True)
+        # A fresh token authorizes another POST for this same notebook.
+        previously_uncertain = self.uncertain
         self.uncertain = True
         try:
             data = self.request("POST", "/assign", params=self.params, token=token)
         except Failure as exc:
-            self.uncertain = exc.uncertain
+            self.uncertain = previously_uncertain or exc.uncertain
             raise
         endpoint = data.get("endpoint")
         if not isinstance(endpoint, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", endpoint):
@@ -271,6 +271,8 @@ class Allocation:
                 if not exc.retry or (attempts and (number >= attempts or exc.delay > 120)):
                     raise
                 delay = max(exc.delay, min(120, backoff * 2 ** min(number - 1, 16)))
+                if not delay:
+                    continue
                 emit(label="Waiting to retry…", prefix=prefix, detail=exc.detail, deadline=monotonic() + delay)
                 # Keep each platform sleep well within its system time range.
                 while delay > 3600:

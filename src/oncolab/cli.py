@@ -68,18 +68,6 @@ def terminal_settings(enabled, *, restore_if=None):
                     pthread_sigmask(SIG_SETMASK, previous)
 
 
-@contextmanager
-def without_echo(enabled):
-    with terminal_settings(enabled) as (fd, original):
-        if original is None:
-            yield False
-            return
-        quiet = original.copy()
-        quiet[3] &= ~(termios.ECHO | termios.ECHONL)
-        termios.tcsetattr(fd, termios.TCSANOW, quiet)
-        yield bool(original[3] & termios.ECHO)
-
-
 def colab_command(store):
     return ["colab", "--config", str(store)] if store is not None else ["colab"]
 
@@ -87,13 +75,13 @@ def colab_command(store):
 async def allocate(args, terminal, color, store, labels):
     name = "oncolab-" + secrets.token_hex(6)
     started = monotonic()
-    with without_echo(terminal) as echo_was_on:
-        try:
-            status = await run_allocator(args, store, name, terminal, color, labels)
-        except asyncio.CancelledError:
-            status = 130
+    try:
+        status = await run_allocator(args, store, name, terminal, color, labels)
+    except asyncio.CancelledError:
+        status = 130
     if status == 130:
-        await write_diagnostic_async(cancel_footer(echo_was_on, color))
+        echo = terminal and sys.stdin.isatty() and termios.tcgetattr(sys.stdin)[3] & termios.ECHO
+        await write_diagnostic_async(cancel_footer(echo, color))
         return None, 130
     if status == 0 and getattr(args, "timings", False):
         await diagnostic_bytes_async(completed_rows([(0, ALLOCATING, started, monotonic())], labels, color))
@@ -321,8 +309,7 @@ async def bootstrap_ssh(argv, data):
             pipe = transport.get_pipe_transport(0)
             if pipe is not None and pipe.get_write_buffer_size():
                 pipe.abort()
-            with suppress(ProcessLookupError):
-                transport.kill()
+            # Closing the transport kills a running SSH process and closes its pipes.
             transport.close()
             exchange.cancel()
             await asyncio.gather(exchange, return_exceptions=True)
@@ -554,8 +541,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 on_connect_end(connected_at)
 
         try:
-            with without_echo(terminal_connect):
-                connected = await run_step(connect_label, connect, terminal_connect, color, labels=labels)
+            connected = await run_step(connect_label, connect, terminal_connect, color, labels=labels)
             if connected.returncode:
                 if connected.returncode in (-SIGINT, 130):
                     raise KeyboardInterrupt
@@ -641,7 +627,7 @@ def ssh_transport_error(log):
                       if not line.startswith(b"debug") and any(marker in line for marker in errors))
 
 
-def ssh_failure_reason(text):
+def ssh_failure_reason(text, status):
     permanent = (
         ("no SSH public key found", "No SSH public key was found; create one with ssh-keygen -t ed25519."),
         ("[colab] failed to derive public key", "Colab could not read the SSH public key; check your SSH key."),
@@ -680,6 +666,8 @@ def ssh_failure_reason(text):
         return "SSH permission denied; check your SSH key.", True
     if control_master_unavailable(text.encode()):
         return "SSH lost its control connection before opening the command channel.", False
+    if bridge := re.search(r"(?m)^\[colab\] WebSocket upgrade rejected \(HTTP (\d{3})\):", text):
+        return f"Colab SSH bridge returned HTTP {bridge[1]}.", False
     transient = (
         ("Already-active SSH session", "Colab already has an active SSH connection to this VM."),
         ("SSH session limit reached", "This VM has reached the Colab SSH session limit."),
@@ -696,7 +684,8 @@ def ssh_failure_reason(text):
         ("mux_client_read_packet:", "The SSH connection closed."),
         ("Control master terminated unexpectedly", "The SSH connection closed before reporting an exit status."),
     )
-    return next((message for marker, message in transient if marker in text), None), False
+    fallback = (f"OpenSSH terminated by signal {-status}." if status < 0 else f"OpenSSH exited with status {status}.")
+    return next((message for marker, message in transient if marker in text), fallback), False
 
 
 def staging_error(text):
@@ -708,7 +697,7 @@ class SSHBootstrapError(Exception):
         self.status = status
         self.stderr = stderr
         text = (stderr or b"").decode(errors="replace")
-        self.reason, self.rejected = ssh_failure_reason(text)
+        self.reason, self.rejected = ssh_failure_reason(text, status)
         # Non-255 positive exits report a remote stage failure. A generic
         # 255 gives no such evidence; reconnect to the same allocated VM.
         self.retry = ((status == 255 or status < 0) and not self.rejected and not staging_error(text)
@@ -730,8 +719,7 @@ async def show_ssh_error(stderr, debug, *, status=255):
         if debug and stage:
             await write_diagnostic_async(f"oncolab: staging exception: {stage[1]}")
         return
-    hint, _ = ssh_failure_reason(text)
-    message = hint or "OpenSSH could not complete the session."
+    message, _ = ssh_failure_reason(text, status)
     await write_diagnostic_async(outcome("SSH connection failed", message))
     if debug:
         # Standard Python frame locations are useful without dumping source,
@@ -896,8 +884,7 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
                     return exc.status
                 delay = min(120, args.retry_backoff * 2 ** min(number - 1, 16))
                 if delay:
-                    reason = exc.reason or "OpenSSH could not complete the session."
-                    wait.state = (WAITING, reason, monotonic() + delay, prefix)
+                    wait.state = (WAITING, exc.reason, monotonic() + delay, prefix)
 
                     async def backoff():
                         try:
@@ -905,8 +892,7 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
                         finally:
                             record_connect_end(monotonic())
 
-                    with without_echo(terminal):
-                        await run_step(wait, backoff, terminal, color, labels=labels)
+                    await run_step(wait, backoff, terminal, color, labels=labels)
     finally:
         await finish_connect(False)
 

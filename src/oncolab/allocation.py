@@ -14,6 +14,7 @@ import shutil
 import sys
 from asyncio.subprocess import DEVNULL, PIPE
 from contextlib import suppress
+from functools import partial
 from importlib.resources import files
 from pathlib import Path
 from signal import SIGINT, SIGKILL
@@ -24,7 +25,7 @@ from .diagnostics import diagnostic_bytes, diagnostic_bytes_async, outcome, safe
 from .allocation_worker import ALLOCATION_FAILED
 from .duration import format_duration
 from .processes import open_process
-from .progress import CHECKING_LOGIN, WAITING, run_step
+from .progress import CHECKING_LOGIN, WAITING, progress_async
 
 CHECK = "Colab did not confirm the VM ID; no identified VM could be stopped."
 CANCEL_GRACE = 11
@@ -36,6 +37,9 @@ class AllocationError(Exception):
 
 class AllocationLabel:
     state = (CHECKING_LOGIN, "", None, None)
+
+    def __init__(self, invalidate=None):
+        self.invalidate = invalidate
 
     def __call__(self):
         return self.state[0]
@@ -168,6 +172,8 @@ async def supervise(proc, label, diagnostics, abort, *, budget, interrupted=Fals
                 if message := event.get("label"):
                     deadline = event.get("deadline")
                     label.state = (message, event.get("detail", ""), deadline, event.get("prefix"))
+                    if label.invalidate:
+                        label.invalidate()
                     if timeout is not None:
                         timeout.reschedule(loop.time() + (deadline - monotonic() if deadline else 0) + budget)
     async def cancel_worker():
@@ -226,13 +232,13 @@ async def run_allocator(args, store, name, terminal, color, labels):
             str(int(bool(color and sys.stderr and sys.stderr.isatty() and os.environ.get("TERM", "dumb") != "dumb")))]
     # One attempt can perform both a lookup and an allocation POST.
     budget = max(45, 2 * args.request_timeout + 5)
-    label = AllocationLabel()
     diagnostics = []
-    async def allocate():
-        return await launch(argv, label, diagnostics, debug=args.debug, budget=budget)
+    async def allocate(run):
+        label = AllocationLabel(run.invalidate)
+        return await run(label, partial(launch, argv, label, diagnostics, debug=args.debug, budget=budget))
 
     try:
-        status = await run_step(label, allocate, terminal, color, labels=labels)
+        status = await progress_async(allocate, terminal, color, labels=labels)
     finally:
         # Do not write diagnostics over the live prompt-toolkit renderer.
         await write_diagnostics_async(outcome(*message, color=color) if isinstance(message, tuple) else message

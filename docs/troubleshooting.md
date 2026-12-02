@@ -20,13 +20,17 @@ read a sign-in response from the command's stdin.
 - **Colab reports a session limit:** run `colab sessions` and end an idle
   session if you no longer need it. First check that it has no pending writes.
 - **Colab reports a rate limit:** wait before starting another run.
-- **The progress says `Waiting to retry…`:** read the reason and countdown.
+- **The progress says `Waiting to retry…`:** the countdown shows the time
+  left before the next attempt. The error that caused the wait appears in
+  yellow when color is enabled, for example `503 unavailable` or
+  `request timed out`.
   For transient failures, `--attempts N` sets the number of attempts
   (default: 4), `--attempts 1` disables retries, and `--attempts 0` retries
   until you press Ctrl+C. If Colab asks for a wait longer than two minutes, a
   bounded run reports the delay and exits rather than retrying early. If
-  Colab may already have accepted a creation request, oncolab checks for
-  that VM instead of asking Colab to create another one.
+  Colab may already have accepted a creation request, oncolab checks the
+  same notebook ID first. It uses the VM if Colab returns one. If Colab
+  returns a fresh allocation token, oncolab submits it for that same ID.
 
 ### SSH fails or asks for a passphrase
 

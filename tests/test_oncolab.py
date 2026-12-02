@@ -896,6 +896,17 @@ target = "/mnt/work"
             self.assertEqual(staged.stat().st_mode & 0o777, 0o600)
             self.assertEqual(target.stat().st_mode & 0o777, 0o700)
 
+    def test_ssh_failure_reports_the_observed_status_without_replaying_proxy_output(self):
+        for status, diagnostic, reason in (
+            (255, b"[colab] WebSocket upgrade rejected (HTTP 503): private token\nConnection closed by remote host",
+             "Colab SSH bridge returned HTTP 503."),
+            (255, b"unknown upstream diagnostic with a private token", "OpenSSH exited with status 255."),
+            (-15, b"", "OpenSSH terminated by signal 15."),
+        ):
+            with self.subTest(status=status):
+                failure = cli.SSHBootstrapError(status, diagnostic)
+                self.assertEqual(failure.reason, reason)
+
     def test_definitive_colab_ssh_rejections_are_permanent_and_masked(self):
         for diagnostic in (
             b"[colab] Server rejected pubkey: unsupported key type. fixture-secret",

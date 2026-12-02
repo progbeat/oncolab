@@ -344,16 +344,40 @@ print("READY_FOR_COMMAND")
                                  r"while checking the requested accelerator$")
                 self.assertRegex(rendered, rb"\x1b\[(?:0;)?33mColab")
                 self.assertNotRegex(rendered, rb"\x1b\[(?:0;)?33mCPU")
-                # The terminal gets only changed cells in later frames.
                 self.assertRegex(plain, r"9\.\ds\b")
                 self.assertRegex(plain, r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Waiting to retry…[^\r\n]*\d\.\ds")
                 self.assertRegex(rendered, rb"\x1b\[J[^\r\n]*READY_FOR_COMMAND")
+
+    def test_preparation_preserves_native_typeahead_and_repaints_the_status(self):
+        script = """
+import asyncio, sys, termios
+from types import SimpleNamespace
+from unittest.mock import patch
+from oncolab import cli
+from oncolab.progress import run_step
+
+original = termios.tcgetattr(0)
+async def allocator(*args):
+    async def prepare():
+        assert termios.tcgetattr(0) == original
+        await asyncio.sleep(.6)
+        return 0
+    return await run_step("Waiting to retry…", prepare, True, False)
+with patch.object(cli, "run_allocator", allocator):
+    asyncio.run(cli.allocate(SimpleNamespace(timings=False), True, False, None, ()))
+print("COMMAND READ", repr(sys.stdin.readline()))
+"""
+        rendered = self.render_progress(script, 100, type_after=(b"Waiting to retry", b"old\x15typed-before-command\n"))
+        echoed, subsequent_frames = rendered.split(b"typed-before-command\r\n", 1)
+        self.assertIn(b"Waiting to retry", echoed)
+        self.assertIn(b"Waiting to retry", subsequent_frames)
+        self.assertIn(b"COMMAND READ 'typed-before-command\\n'", subsequent_frames)
 
     @staticmethod
     def without_ansi(value):
         return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", value)
 
-    def render_progress(self, script, width):
+    def render_progress(self, script, width, *, type_after=None):
         pid, fd = pty.fork()
         if not pid:
             fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, width, 0, 0))
@@ -374,6 +398,9 @@ print("READY_FOR_COMMAND")
                 if not data:
                     break
                 output.extend(data)
+                if type_after and type_after[0] in output:
+                    os.write(fd, type_after[1])
+                    type_after = None
             else:
                 self.fail("timed progress did not exit")
             _, status = os.waitpid(pid, 0)

@@ -245,6 +245,7 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
             await send_summary(None)
         bar = None
         if live:
+            native_input = not setup and sys.stdin is not None and sys.stdin.isatty()
             from prompt_toolkit.filters import Condition
             from prompt_toolkit.layout import ConditionalContainer, Dimension, FormattedTextControl, HSplit, Window
             from prompt_toolkit.utils import get_cwidth
@@ -352,7 +353,12 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
                     # ProgressBar starts the renderer immediately after assigning
                     # its app; set the interval before it starts the refresh task.
                     application.refresh_interval = refresh_interval
+                    if not setup:
+                        application.min_redraw_interval = 0
                     application.erase_when_done = True
+                    if native_input:
+                        application.before_render += self.clear_frame
+                        application.after_render += self.finish_frame
                     self._preparation_app = application
                     if timed:
                         # ProgressBar's built-in title has a fixed one-row height.
@@ -364,6 +370,19 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
                             filter=Condition(lambda: bool(self.wrapped_detail())),
                         )
                         application.layout.container = HSplit([details, application.layout.container])
+
+                @staticmethod
+                def clear_frame(app):
+                    if app.renderer.last_rendered_screen is not None:
+                        app.renderer.erase()
+
+                @staticmethod
+                def finish_frame(app):
+                    if app.renderer.last_rendered_screen is not None:
+                        # Leave native typeahead beyond the status, as uv does.
+                        output.cursor_forward(output.get_size().columns)
+                        output.write(" ")
+                        output.flush()
 
                 def wrapped_detail(self):
                     detail = detail_parts(self)
@@ -432,6 +451,11 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
                 # later frame to restore a persistent terminal mode.
                 def leave_mode(self):
                     pass
+
+                def erase_down(self):
+                    if native_input:
+                        self.write_raw("\r")
+                    super().erase_down()
 
                 hide_cursor = show_cursor = leave_mode
                 enable_bracketed_paste = disable_bracketed_paste = leave_mode
@@ -505,6 +529,7 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
                 bar.invalidate()
 
         run.reserve = reserve
+        run.invalidate = bar.invalidate if bar else None
         if setup:
             run.setup_event = setup_event
         result = await work(run)

@@ -68,6 +68,13 @@ class Protocol(unittest.TestCase):
             self.assertEqual(allocator.run(4), {"endpoint": "fixture"})
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 9])
 
+    def test_immediate_allocation_retry_does_not_announce_a_wait(self):
+        backend = worker.Allocation(None, "NONE", "DEFAULT", False)
+        with (patch.object(backend, "attempt", side_effect=[worker.Failure("network error", retry=True), {}]),
+              patch.object(worker, "emit") as emit):
+            backend.run(2, backoff=0)
+        self.assertEqual([c.kwargs["label"] for c in emit.call_args_list], ["Creating Colab VM…"] * 2)
+
     def test_auth_flow_is_not_entered_when_credentials_are_missing(self):
         hidden_login = Mock(side_effect=AssertionError("unexpected interactive login"))
         auth = SimpleNamespace(_run_remote_flow=hidden_login)
@@ -143,6 +150,8 @@ class Protocol(unittest.TestCase):
                                    SSLError=CertificateError)
         class NewConnectionError(Exception):
             pass
+        class ReadTimeoutError(Exception):
+            pass
         class MaxRetryError(Exception):
             def __init__(self, reason):
                 self.reason = reason
@@ -150,7 +159,7 @@ class Protocol(unittest.TestCase):
             def __init__(self, original_error):
                 self.original_error = original_error
         urllib3 = SimpleNamespace(MaxRetryError=MaxRetryError, NewConnectionError=NewConnectionError,
-                                  ProxyError=UrllibProxyError)
+                                  ProxyError=UrllibProxyError, ReadTimeoutError=ReadTimeoutError)
         with patch.dict(sys.modules, {"google.auth.exceptions": exceptions, "requests.exceptions": requests,
                                       "urllib3.exceptions": urllib3}):
             session = Mock()
@@ -227,33 +236,35 @@ class Protocol(unittest.TestCase):
                     else:
                         sleep.assert_not_called()
 
-            # A throttled reconciliation is retryable after an ambiguous POST,
-            # but must not trigger a second POST or change the allocation ID.
-            session.request.reset_mock()
-            session.request.side_effect = [
-                ok(token="assign"), http(503), http(429, 5),
-                ok(endpoint="existing"),
-            ]
-            backend = worker.Allocation(session, "A100", "GPU", True)
-            with patch.object(worker, "sleep") as sleep, patch.object(worker, "emit"):
-                self.assertEqual(backend.run(4), {"endpoint": "existing"})
-            calls = session.request.call_args_list
-            self.assertEqual([call.args[0] for call in calls], ["GET", "POST", "GET", "GET"])
-            self.assertEqual({call.kwargs["params"]["nbh"] for call in calls}, {backend.params["nbh"]})
-            self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 5])
+            # colab new reuses an existing assignment or posts the freshly returned
+            # token for the same notebook. A failed lookup never authorizes a POST.
+            for failure, reason in ((http(503), "503 unavailable"), (TimeoutError(), "request timed out"),
+                                    (ConnectionError(ReadTimeoutError()), "request timed out")):
+                with self.subTest(reason=reason):
+                    session.request.reset_mock()
+                    session.request.side_effect = [
+                        ok(token="first"), failure, http(429, 5), ok(token="renewed"), ok(endpoint="vm"),
+                    ]
+                    backend = worker.Allocation(session, "A100", "GPU", True)
+                    with (patch.object(worker, "sleep") as sleep, patch.object(worker, "emit") as emit,
+                          patch.object(worker, "monotonic", return_value=100)):
+                        self.assertEqual(backend.run(3), {"endpoint": "vm"})
+                    waits = [c.kwargs for c in emit.call_args_list if c.kwargs["label"] == "Waiting to retry…"]
+                    self.assertEqual([(w["detail"], w["deadline"]) for w in waits],
+                                     [(reason, 101), ("HTTP 429: Colab is rate limiting requests", 105)])
+                    calls = session.request.call_args_list
+                    self.assertEqual([c.args[0] for c in calls], ["GET", "POST", "GET", "GET", "POST"])
+                    self.assertEqual(calls[-1].kwargs["headers"]["X-Goog-Colab-Token"], "renewed")
+                    self.assertEqual({c.kwargs["params"]["nbh"] for c in calls}, {backend.params["nbh"]})
+                    self.assertEqual(calls[1].kwargs["params"]["shape"], "hm")
+                    self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 5])
 
-    def test_uncertain_post_reconciles_same_id_before_retry(self):
-        backend = worker.Allocation(None, "A100", "GPU", True)
-        with (patch.object(backend, "request", side_effect=[
-            {"token": "assignment"}, worker.Failure("timeout", retry=True, uncertain=True),
-            {"endpoint": "existing"},
-        ]) as request, patch.object(worker, "emit") as emit, patch.object(worker, "sleep")):
-            self.assertEqual(backend.run(4), {"endpoint": "existing"})
-        self.assertEqual([c.args[0] for c in request.call_args_list], ["GET", "POST", "GET"])
-        self.assertEqual(len({c.kwargs["params"]["nbh"] for c in request.call_args_list}), 1)
-        self.assertEqual(backend.params["shape"], "hm")
-        waiting, = [c.kwargs for c in emit.call_args_list if c.kwargs["label"] == "Waiting to retry…"]
-        self.assertEqual(waiting["detail"], "timeout")
+            session.request.reset_mock()
+            session.request.side_effect = [ok(token="first"), http(503), ok(endpoint="existing")]
+            backend = worker.Allocation(session, "NONE", "DEFAULT", False)
+            with patch.object(worker, "sleep"), patch.object(worker, "emit"):
+                self.assertEqual(backend.run(2), {"endpoint": "existing"})
+            self.assertEqual([c.args[0] for c in session.request.call_args_list], ["GET", "POST", "GET"])
 
     def test_creating_and_waiting_show_the_same_requested_target_and_attempt(self):
         for accelerator, variant, high_mem, target in (
@@ -290,6 +301,21 @@ class Protocol(unittest.TestCase):
         label.state = ("Waiting to retry…", "HTTP 503", 90100, "T4 High-RAM · attempt 2/4")
         with patch.object(allocation, "monotonic", return_value=100):
             self.assertEqual(label.detail(), "T4 High-RAM · attempt 2/4 · 1.1d · HTTP 503")
+
+    def test_short_allocation_wait_requests_a_redraw_on_arrival(self):
+        async def run():
+            stream = asyncio.StreamReader()
+            for event in (dict(label="Waiting to retry…", detail="503 unavailable", deadline=time.monotonic() + .02),
+                          dict(label="Creating Colab VM…")):
+                stream.feed_data((json.dumps(event) + "\n").encode())
+            stream.feed_eof()
+            seen = []
+            label = allocation.AllocationLabel(lambda: seen.append(label.state[:2]))
+            proc = SimpleNamespace(stdout=stream, wait=unittest.mock.AsyncMock(return_value=0))
+            await allocation.supervise(proc, label, [], Mock(), budget=5)
+            self.assertEqual(seen, [("Waiting to retry…", "503 unavailable"), ("Creating Colab VM…", "")])
+
+        asyncio.run(run())
 
     def test_retry_after_preserves_multi_day_delay(self):
         self.assertEqual(worker.retry_after("172800"), 172800)
