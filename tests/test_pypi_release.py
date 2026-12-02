@@ -1,9 +1,10 @@
 import hashlib
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
+
+from process_fixture import run_command
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "verify_pypi_release.sh"
@@ -37,19 +38,19 @@ def manifest(files):
                    for name, data in files.items()).encode()
 
 
-def run_verifier(root, *args, ref="tested", immutable="true", state="immutable"):
+async def run_verifier(root, *args, ref="tested", immutable="true", state="immutable"):
     gh = root / "gh"
     gh.write_text(MOCK_GH)
     gh.chmod(0o700)
     env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", GITHUB_SHA="tested",
                GITHUB_REPOSITORY="progbeat/oncolab", MOCK_REF=ref, MOCK_IMMUTABLE=immutable,
                MOCK_STATE=state)
-    return subprocess.run(["bash", str(SCRIPT), "0.2.0", *args], cwd=root, env=env,
-                          capture_output=True, text=True, timeout=10)
+    return await run_command(["bash", str(SCRIPT), "0.2.0", *args], cwd=root, env=env,
+                          text=True, timeout=10)
 
 
-class PyPIRelease(unittest.TestCase):
-    def test_download_and_verify(self):
+class PyPIRelease(unittest.IsolatedAsyncioTestCase):
+    async def test_download_and_verify(self):
         for name, error, downloads in (
             ("verified", None, True),
             ("wrong ref", "does not point at the tested commit", False),
@@ -72,7 +73,7 @@ class PyPIRelease(unittest.TestCase):
                 for filename, data in files.items():
                     (fixtures / filename).write_bytes(data)
                 args = () if name == "missing digest" else (expected_digest,)
-                result = run_verifier(root, *args, ref="another" if name == "wrong ref" else "tested",
+                result = await run_verifier(root, *args, ref="another" if name == "wrong ref" else "tested",
                                       immutable="false" if name == "mutable" else "true")
                 self.assertEqual(downloads, (root / "dist").is_dir())
                 if error:
@@ -83,7 +84,7 @@ class PyPIRelease(unittest.TestCase):
                     for filename, data in files.items():
                         self.assertEqual(data, (root / "dist" / filename).read_bytes())
 
-    def test_recover_original_distributions_not_rebuilt_bytes(self):
+    async def test_recover_original_distributions_not_rebuilt_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fixtures = root / "fixtures"
@@ -94,7 +95,7 @@ class PyPIRelease(unittest.TestCase):
             for filename, data in original.items():
                 (fixtures / filename).write_bytes(data)
 
-            result = run_verifier(root, "--recover")
+            result = await run_verifier(root, "--recover")
             self.assertEqual(0, result.returncode, result.stderr)
             recovered = root / "dist"
             for filename, data in original.items():
@@ -104,12 +105,12 @@ class PyPIRelease(unittest.TestCase):
             # A separate PyPI job downloads the same published pair and must
             # accept the recovered manifest proof rather than the rebuilt one.
             recovered.rename(root / "release-job-dist")
-            self.assertEqual(0, run_verifier(root, recovered_digest).returncode)
+            self.assertEqual(0, (await run_verifier(root, recovered_digest)).returncode)
 
-    def test_recover_builds_only_when_unpublished(self):
+    async def test_recover_builds_only_when_unpublished(self):
         for state, status in (("absent", 3), ("draft", 3), ("offline", 1), ("mutable", 1)):
             with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                result = run_verifier(root, "--recover", state=state)
+                result = await run_verifier(root, "--recover", state=state)
                 self.assertEqual(status, result.returncode, result.stderr)
                 self.assertFalse((root / "dist").exists())

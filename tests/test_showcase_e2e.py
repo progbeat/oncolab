@@ -1,15 +1,17 @@
 """Run the installed CLI and remote runner together without allocating a VM."""
+import asyncio
 import os
 from pathlib import Path
 
 from allocator_fixture import fake_colab, fake_runtime
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 import time
 import unittest
+
+from process_fixture import run_command
 
 
 SSH = r'''
@@ -39,9 +41,12 @@ if "-M" in args:
             local, remote = args[i+1].split(":", 1)
             os.symlink(remote.replace("/dev/shm/oncolab-", ram), local)
     # The bootstrap's private JSON also contains the remote directory paths.
-    import subprocess
-    data = sys.stdin.buffer.read().replace(b"/dev/shm/oncolab-", os.fsencode(ram))
-    raise SystemExit(subprocess.run([sys.executable, *command[1:]], input=data).returncode)
+    import tempfile
+    with tempfile.TemporaryFile() as staged:
+        staged.write(sys.stdin.buffer.read().replace(b"/dev/shm/oncolab-", os.fsencode(ram)))
+        staged.seek(0)
+        os.dup2(staged.fileno(), 0)
+        os.execv(sys.executable, [sys.executable, *command[1:]])
 if command[:4] == ["uv", "run", "--no-project", "python3"]:
     os.environ["TEST_COMMAND_VALUE"] = "ssh-only"
     command = command[3:]
@@ -50,23 +55,23 @@ os.execv(sys.executable, [sys.executable, *command[1:]])
 '''
 
 
-class Showcase(unittest.TestCase):
-    def test_task_files_and_teardown_use_profile_env_with_cli_override(self):
-        self.run_case(streamed=False)
+class Showcase(unittest.IsolatedAsyncioTestCase):
+    async def test_task_files_and_teardown_use_profile_env_with_cli_override(self):
+        await self.run_case(streamed=False)
 
-    def test_task_input_and_teardown_use_profile_env_without_consuming_main_stdin(self):
-        self.run_case(streamed=True)
+    async def test_task_input_and_teardown_use_profile_env_without_consuming_main_stdin(self):
+        await self.run_case(streamed=True)
 
-    def test_missing_uv_still_requests_release(self):
-        self.run_case(streamed=False, missing_uv=True)
+    async def test_missing_uv_still_requests_release(self):
+        await self.run_case(streamed=False, missing_uv=True)
 
-    def test_large_setup_and_payload_fit_in_one_ssh_request(self):
-        self.run_case(streamed=False, large=True)
+    async def test_large_setup_and_payload_fit_in_one_ssh_request(self):
+        await self.run_case(streamed=False, large=True)
 
-    def test_setup_failure_stops_vm_without_replaying_or_running_payload(self):
-        self.run_case(streamed=False, fail_setup=True)
+    async def test_setup_failure_stops_vm_without_replaying_or_running_payload(self):
+        await self.run_case(streamed=False, fail_setup=True)
 
-    def run_case(self, *, streamed, missing_uv=False, large=False, fail_setup=False):
+    async def run_case(self, *, streamed, missing_uv=False, large=False, fail_setup=False):
         executable = shutil.which("oncolab")
         self.assertIsNotNone(executable)
         with tempfile.TemporaryDirectory(prefix="oc-e2e-", dir="/tmp") as directory:
@@ -121,10 +126,10 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
                 env["TEST_RELEASE_MARKER"] = str(released)
             if missing_uv:
                 env.update(TEST_UV_MISSING="1", TEST_RELEASE_MARKER=str(released), TEST_RELEASE_STATUS="21")
-            result = subprocess.run([executable, "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",
+            result = await run_command([executable, "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",
                                      "sh", "-ec", 'test "$VALUE" = override; test "$SHARED" = profile; test -z "$(find "$FAKE_RAM" -name "*env.json")"; test -z "$(find "$FAKE_RAM" -name "*argv.json")"; test "${#1}" = "${2:-0}"; cat',
                                      *(["fixture", "p" * 60_000, "60000"] if large else [])],
-                                    env=env, input="main stdin\n", text=True, capture_output=True, timeout=20)
+                                    env=env, input="main stdin\n", text=True, timeout=20)
             if fail_setup:
                 self.assertEqual(result.returncode, 7, result.stderr)
                 self.assertIn("[Setup failed]", result.stderr)
@@ -139,7 +144,7 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
                 self.assertIn("VM 'fixture-vm'", result.stderr)
                 deadline = time.monotonic() + 5
                 while not released.exists() and time.monotonic() < deadline:
-                    time.sleep(.02)
+                    await asyncio.sleep(.02)
                 self.assertTrue(released.exists())
                 return
             self.assertEqual(result.returncode, 0, result.stderr)

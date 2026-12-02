@@ -19,7 +19,9 @@ from oncolab import cli, volume_hook
 from oncolab.cli import prepare_copies
 from oncolab.config import ConfigError, plan
 from oncolab.processes import stop_process
-from oncolab.volumes import LocalVolumes
+from oncolab.volumes import LocalVolumes, rclone_rc
+
+from process_fixture import run_command
 
 
 class VolumePlanTests(unittest.TestCase):
@@ -89,7 +91,7 @@ teardown = ["true"]
                 prepare_copies(parsed, [], [(str(profile), "/mnt/data/input")])
 
 
-class VolumeLifecycleTests(unittest.TestCase):
+class VolumeLifecycleTests(unittest.IsolatedAsyncioTestCase):
     def test_independent_local_exports_can_start_together(self):
         async def check():
             both = asyncio.Event()
@@ -137,18 +139,18 @@ class VolumeLifecycleTests(unittest.TestCase):
                     volume_hook.run("unmount", str(alias), "8000", "ro")
                 execute.assert_not_called()
 
-    def rclone_with_nfs(self):
+    async def rclone_with_nfs(self):
         rclone = shutil.which("rclone")
         if not rclone:
             self.skipTest("requires rclone with NFS support")
         env = {key: value for key, value in os.environ.items() if not key.startswith("RCLONE_")}
-        types = subprocess.run([rclone, "rc", "--loopback", "serve/types"], env=env, capture_output=True)
+        types = await run_command([rclone, "rc", "--loopback", "serve/types"], env=env)
         if types.returncode or "nfs" not in json.loads(types.stdout)["types"]:
             self.skipTest("requires rclone with NFS support")
         return rclone, env
 
-    def test_consecutive_nfs_writes_coalesce_and_reach_host_on_close(self):
-        rclone, env = self.rclone_with_nfs()
+    async def test_consecutive_nfs_writes_coalesce_and_reach_host_on_close(self):
+        await self.rclone_with_nfs()
         try:
             from pyNfsClient.mount import Mount
             from pyNfsClient.nfs3 import NFSv3
@@ -174,8 +176,8 @@ class VolumeLifecycleTests(unittest.TestCase):
                     for i, block in enumerate(blocks):
                         self.assertEqual(nfs.write(file, i * len(block), len(block), block, 2)["status"], 0)
                 control, = root.glob("oc-vol-*/*.sock")
-                stats = subprocess.check_output([rclone, "rc", "--unix-socket", str(control), "core/stats"], env=env)
-                self.assertLessEqual(json.loads(stats)["bytes"], 2 * sum(map(len, blocks)))
+                stats = await asyncio.to_thread(rclone_rc, control, "core/stats")
+                self.assertLessEqual(stats["bytes"], 2 * sum(map(len, blocks)))
                 # A briefly unreachable RC socket must not discard queued NFS writes.
                 offline = control.rename(control.with_suffix(".offline"))
                 asyncio.get_running_loop().call_later(.1, offline.rename, control)
@@ -184,10 +186,10 @@ class VolumeLifecycleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir="/tmp") as root, patch(
             "oncolab.volumes.TemporaryDirectory", lambda **opts: tempfile.TemporaryDirectory(**(opts | {"dir": root})),
         ):
-            asyncio.run(check(Path(root)))
+            await check(Path(root))
 
-    def test_local_export_closes_when_launcher_is_killed(self):
-        rclone, env = self.rclone_with_nfs()
+    async def test_local_export_closes_when_launcher_is_killed(self):
+        rclone, env = await self.rclone_with_nfs()
 
         launcher = """
 import asyncio, os, signal, socket, sys, tempfile
@@ -203,19 +205,19 @@ asyncio.run(main())
 """
         with tempfile.TemporaryDirectory(dir="/tmp") as root:
             try:
-                owner = subprocess.run([sys.executable, "-c", launcher, root], capture_output=True, timeout=12)
+                owner = await run_command([sys.executable, "-c", launcher, root], timeout=12)
                 self.assertEqual(owner.returncode, -signal.SIGKILL, owner.stderr)
                 for _ in range(60):
                     with socket.socket() as client:
                         client.settimeout(.5)
                         if client.connect_ex(("127.0.0.1", int(owner.stdout))) == errno.ECONNREFUSED:
                             return
-                    time.sleep(.05)
+                    await asyncio.sleep(.05)
                 self.fail("NFS export still accepts connections after its launcher exited")
             finally:
                 for control in Path(root).glob("oc-vol-*/*.sock"):
-                    subprocess.run([rclone, "rc", "--unix-socket", str(control), "core/quit"],
-                                   env=env, capture_output=True, timeout=3)
+                    await run_command([rclone, "rc", "--unix-socket", str(control), "core/quit"],
+                                   env=env, timeout=3)
 
     def test_wiring_creates_ordinary_tasks_after_opening_reverse_ports(self):
         local = LocalVolumes({"data": {"target": "/mnt/data", "read_only": False}}, False)

@@ -16,6 +16,8 @@ import sys
 from allocator_fixture import fake_colab
 from oncolab import allocation, allocation_worker as worker, cli, vm
 
+from process_fixture import running_process
+
 
 class Protocol(unittest.TestCase):
     def test_diagnostic_writer_does_not_require_a_system_cat(self):
@@ -568,48 +570,52 @@ class Protocol(unittest.TestCase):
                     stop.assert_called_once()
 
 
-class InstalledCLI(unittest.TestCase):
+class InstalledCLI(unittest.IsolatedAsyncioTestCase):
     def run_cli(self, mode, tmp, debug=False, *, stderr=subprocess.PIPE):
         fake_colab(Path(tmp))
         env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", XDG_CONFIG_HOME=tmp, TEST_ALLOCATION=mode,
                    TEST_ALLOCATION_READY=str(Path(tmp) / "ready"))
         flags = ["--debug"] if debug else []
-        return subprocess.Popen([which("oncolab"), *flags, "--", "true"], env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=stderr, text=True)
+        return running_process([which("oncolab"), *flags, "--", "true"], env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=stderr)
 
-    def test_noninteractive_login_fails_with_instruction(self):
-        with tempfile.TemporaryDirectory() as tmp, self.run_cli("login", tmp) as proc:
-            out, err = proc.communicate(timeout=8)
-            self.assertEqual(proc.returncode, 1)
-            self.assertEqual(out, "")
-            self.assertIn("Run 'colab sessions'", err)
-            self.assertNotIn("Traceback", err)
+    async def test_noninteractive_login_fails_with_instruction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            async with self.run_cli("login", tmp) as proc:
+                out, err = await asyncio.wait_for(proc.communicate(), 8)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(out, b"")
+                self.assertIn(b"Run 'colab sessions'", err)
+                self.assertNotIn(b"Traceback", err)
 
-    def test_allocator_crash_is_actionable_without_raw_traceback(self):
+    async def test_allocator_crash_is_actionable_without_raw_traceback(self):
         for debug in (False, True):
-            with tempfile.TemporaryDirectory() as tmp, self.run_cli("crash", tmp, debug) as proc:
-                out, err = proc.communicate(timeout=8)
-                self.assertEqual(proc.returncode, 2)
-                self.assertEqual(out, "")
-                self.assertIn("The Colab allocator exited unexpectedly", err)
-                self.assertNotIn("Traceback", err)
-                self.assertNotIn("secret-token", err)
-                self.assertEqual("auth.py:12 in open_session" in err, debug)
+            with tempfile.TemporaryDirectory() as tmp:
+                async with self.run_cli("crash", tmp, debug) as proc:
+                    out, err = await asyncio.wait_for(proc.communicate(), 8)
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertEqual(out, b"")
+                    self.assertIn(b"The Colab allocator exited unexpectedly", err)
+                    self.assertNotIn(b"Traceback", err)
+                    self.assertNotIn(b"secret-token", err)
+                    self.assertEqual(b"auth.py:12 in open_session" in err, debug)
 
-    def test_unconfirmed_vm_reports_one_actionable_outcome_without_color_to_pipe(self):
-        with tempfile.TemporaryDirectory() as tmp, self.run_cli("unconfirmed", tmp) as proc:
-            out, err = proc.communicate(timeout=8)
-            self.assertEqual(proc.returncode, 1)
-            self.assertEqual(out, "")
-            self.assertEqual(err, "[VM creation unconfirmed] HTTP 503: Colab service unavailable. "
-                                  "Could not confirm allocation; check 'colab sessions'.\n")
+    async def test_unconfirmed_vm_reports_one_actionable_outcome_without_color_to_pipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            async with self.run_cli("unconfirmed", tmp) as proc:
+                out, err = await asyncio.wait_for(proc.communicate(), 8)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(out, b"")
+                self.assertEqual(err, b"[VM creation unconfirmed] HTTP 503: Colab service unavailable. "
+                                      b"Could not confirm allocation; check 'colab sessions'.\n")
 
-    def test_server_holdoff_uses_compact_duration_in_final_error(self):
-        with tempfile.TemporaryDirectory() as tmp, self.run_cli("holdoff", tmp) as proc:
-            out, err = proc.communicate(timeout=8)
-            self.assertEqual(proc.returncode, 1)
-            self.assertEqual(out, "")
-            self.assertEqual(err, "[VM creation failed] HTTP 429: Colab is rate limiting requests; retry after 1.1d\n")
+    async def test_server_holdoff_uses_compact_duration_in_final_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            async with self.run_cli("holdoff", tmp) as proc:
+                out, err = await asyncio.wait_for(proc.communicate(), 8)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(out, b"")
+                self.assertEqual(err, b"[VM creation failed] HTTP 429: Colab is rate limiting requests; retry after 1.1d\n")
 
     def test_cancel_during_allocator_spawn_still_signals_worker(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -684,42 +690,37 @@ time.sleep(4)
             with patch.object(allocation, "CANCEL_GRACE", .15):
                 asyncio.run(exercise())
 
-    def test_catchable_signals_during_backoff_exit_promptly(self):
+    async def test_catchable_signals_during_backoff_exit_promptly(self):
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            with self.subTest(number=number), tempfile.TemporaryDirectory() as tmp, self.run_cli("cancel", tmp) as proc:
-                try:
+            with self.subTest(number=number), tempfile.TemporaryDirectory() as tmp:
+                async with self.run_cli("cancel", tmp) as proc:
                     ready = Path(tmp) / "ready"
                     deadline = time.monotonic() + 8
                     while not ready.exists() and time.monotonic() < deadline:
-                        time.sleep(.02)
+                        await asyncio.sleep(.02)
                     self.assertTrue(ready.is_file())
                     proc.send_signal(number)
-                    out, err = proc.communicate(timeout=5)
+                    out, err = await asyncio.wait_for(proc.communicate(), 5)
                     self.assertEqual(proc.returncode, 128 + number)
-                    self.assertEqual(out, "")
-                    self.assertEqual(err, "[cancelled]\n")
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
+                    self.assertEqual(out, b"")
+                    self.assertEqual(err, b"[cancelled]\n")
 
 
-    def test_closed_diagnostic_pipe_does_not_strand_allocator(self):
-        with tempfile.TemporaryDirectory() as tmp, self.run_cli("cancel", tmp) as proc:
-            proc.stderr.close()
-            ready = Path(tmp) / "ready"
-            try:
+    async def test_closed_diagnostic_pipe_does_not_strand_allocator(self):
+        reader, writer = os.pipe()
+        os.close(reader)
+        with tempfile.TemporaryDirectory() as tmp, os.fdopen(writer, "wb") as broken:
+            async with self.run_cli("cancel", tmp, stderr=broken) as proc:
+                ready = Path(tmp) / "ready"
                 deadline = time.monotonic() + 8
                 while not ready.exists() and time.monotonic() < deadline:
-                    time.sleep(.02)
+                    await asyncio.sleep(.02)
                 self.assertTrue(ready.is_file())
                 proc.send_signal(signal.SIGINT)
-                self.assertEqual(proc.wait(timeout=5), 130)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
+                self.assertEqual(await asyncio.wait_for(proc.wait(), 5), 130)
 
 
-    def test_full_diagnostic_pipe_does_not_hold_failed_allocator(self):
+    async def test_full_diagnostic_pipe_does_not_hold_failed_allocator(self):
         reader, writer = os.pipe()
         try:
             os.set_blocking(writer, False)
@@ -727,12 +728,9 @@ time.sleep(4)
                 while True:
                     os.write(writer, b"x" * 4096)
             os.set_blocking(writer, True)
-            with tempfile.TemporaryDirectory() as tmp, self.run_cli("login", tmp, stderr=writer) as proc:
-                try:
-                    self.assertEqual(proc.wait(timeout=5), 1)
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
+            with tempfile.TemporaryDirectory() as tmp:
+                async with self.run_cli("login", tmp, stderr=writer) as proc:
+                    self.assertEqual(await asyncio.wait_for(proc.wait(), 5), 1)
         finally:
             os.close(reader)
             os.close(writer)

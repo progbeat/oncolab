@@ -75,16 +75,19 @@ def colab_command(store):
 async def allocate(args, terminal, color, store, labels):
     name = "oncolab-" + secrets.token_hex(6)
     started = monotonic()
+    status = 1
     try:
         status = await run_allocator(args, store, name, terminal, color, labels)
     except asyncio.CancelledError:
         status = 130
+    finally:
+        if status != 130 and getattr(args, "timings", False):
+            rows = [(0, ALLOCATING, started, monotonic(), status)]
+            await diagnostic_bytes_async(completed_rows(rows, labels, color))
     if status == 130:
         echo = terminal and sys.stdin.isatty() and termios.tcgetattr(sys.stdin)[3] & termios.ECHO
         await write_diagnostic_async(cancel_footer(echo, color))
         return None, 130
-    if status == 0 and getattr(args, "timings", False):
-        await diagnostic_bytes_async(completed_rows([(0, ALLOCATING, started, monotonic())], labels, color))
     return (name, 0) if status == 0 else (None, status)
 
 
@@ -329,6 +332,7 @@ def log_tail(path):
 
 
 async def read_setup_summary(path, labels, color, finish_connect=None):
+    received_rows = False
     while True:
         try:
             stream, peer = await asyncio.open_unix_connection(path, limit=16 * 1024 * 1024)
@@ -336,9 +340,10 @@ async def read_setup_summary(path, labels, color, finish_connect=None):
                 while True:
                     rows = json.loads(await stream.readuntil(b"\n"))
                     if rows is not None and (not isinstance(rows, list) or any(
-                        not isinstance(row, list) or len(row) != 4 or type(row[0]) is not int or row[0] not in (0, 2)
+                        not isinstance(row, list) or len(row) != 5 or type(row[0]) is not int or row[0] not in (0, 2)
                         or not isinstance(row[1], str)
-                        or any(type(n) not in (int, float) or not math.isfinite(n) for n in row[2:])
+                        or type(row[4]) is not int
+                        or any(type(n) not in (int, float) or not math.isfinite(n) for n in row[2:4])
                         or row[2] > row[3] for row in rows
                     )):
                         return
@@ -346,11 +351,10 @@ async def read_setup_summary(path, labels, color, finish_connect=None):
                         await finish_connect(True)
                         finish_connect = None
                     if rows is not None:
+                        received_rows = True
                         await diagnostic_bytes_async(completed_rows(rows, labels, color))
                     peer.write(b"1")
                     await peer.drain()
-                    if rows is not None:
-                        return
             finally:
                 with suppress(OSError):
                     peer.close()
@@ -358,6 +362,8 @@ async def read_setup_summary(path, labels, color, finish_connect=None):
         except asyncio.LimitOverrunError:
             return
         except (OSError, asyncio.IncompleteReadError, OverflowError, ValueError):
+            if received_rows:
+                return
             await asyncio.sleep(.12)
 
 
@@ -856,8 +862,8 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
         if timing_output is None:
             end = connect_end if connected_at is None else connected_at
             rows = completed_rows(
-                [(0, CONNECTING, started, monotonic() if end is None else end)],
-                labels, color, failed=not ok)
+                [(0, CONNECTING, started, monotonic() if end is None else end, int(not ok))],
+                labels, color)
             timing_output = asyncio.create_task(diagnostic_bytes_async(rows))
         # The setup-summary reader and the launcher's finally both call
         # this. Cancelling either waiter must not erase the one final row.

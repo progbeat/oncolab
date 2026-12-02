@@ -139,13 +139,12 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
                 await transfers.close()
 
     def test_main_reports_service_exit_after_readiness_instead_of_success(self):
-        plan = {"setup": {}, "mounts": {}}
+        plan = {"setup": {}, "mounts": {}, "entrypoint": []}
         args = ["remote.py", "/unused", "0", json.dumps(plan), "true"]
         with (
             patch.dict(os.environ, {}),
             patch.object(remote.sys, "argv", args),
             patch.object(remote, "enter_workdir"),
-            patch.object(remote, "progress_async", return_value=0),
             patch.object(remote.Lifecycle, "check_services", side_effect=RuntimeError("service exited")),
             patch("sys.stderr", new_callable=io.StringIO) as stderr,
             patch.object(remote, "run_payload") as payload,
@@ -155,6 +154,58 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
             payload.assert_not_called()
             release.assert_not_called()
             self.assertIn("service exited", stderr.getvalue())
+
+    async def test_service_exit_during_timing_delivery_reaches_stderr_before_payload(self):
+        from types import SimpleNamespace
+
+        service = SimpleNamespace(returncode=None)
+        summaries = []
+
+        async def send(rows):
+            if rows is not None:
+                summaries.append([(row[1], row[-1]) for row in rows])
+                service.returncode = 7
+
+        def summary(_):
+            yield send
+
+        async def start(lifecycle, name, step, stdin):
+            lifecycle.services[name] = service
+
+        plan = {"setup": {"service": {"description": "Service", "needs": [], "start": ["unused"]}},
+                "mounts": {}, "entrypoint": [], "timings": True, "summary_path": "fixture"}
+        with (patch.dict(os.environ), patch.object(remote, "enter_workdir"),
+              patch.object(remote.sys, "argv", ["remote", "/unused", "0", json.dumps(plan), "true"]),
+              patch("oncolab.progress.setup_summary_socket", summary), patch.object(remote.Lifecycle, "start", start),
+              patch.object(remote, "stop_group"), patch("sys.stderr", new_callable=io.StringIO) as stderr,
+              patch.object(remote, "start_payload") as payload):
+            self.assertEqual(await remote.run_remote(), 1)
+        self.assertIn("Service exited before the main command", stderr.getvalue())
+        self.assertEqual(summaries, [[("Setting up…", 0), ("Service", 0)], [("Service", 7)]])
+        payload.assert_not_called()
+
+    async def test_failed_hook_retains_service_that_exited_after_readiness(self):
+        from types import SimpleNamespace
+
+        lifecycle = remote.Lifecycle()
+        graph = {"service": {"description": "Service", "needs": [], "start": ["unused"]},
+                 "hook": {"description": "Hook", "needs": ["service"], "argv": ["unused"]}}
+
+        async def step(name, *_):
+            if name == "setup:service":
+                lifecycle.services[name] = SimpleNamespace(returncode=None)
+                return
+            lifecycle.services["setup:service"].returncode = 19
+            return SimpleNamespace(returncode=7, stdout=b"", stderr=b"hook error")
+
+        with (patch.object(lifecycle, "run_step", step),
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            result = await remote.progress_async(
+                lambda run: lifecycle.prepare(run, {"setup": graph}, None), False, False, setup=True, timings=True)
+        self.assertEqual(result, 7)
+        self.assertIn("[Setup failed] Hook (exit 7).", stderr.getvalue())
+        self.assertIn("✗ Service", stderr.getvalue())
+        self.assertIn("✗ Hook", stderr.getvalue())
 
     async def test_early_service_exit_cannot_pass_ready_or_start_dependent_task(self):
         lifecycle = remote.Lifecycle()

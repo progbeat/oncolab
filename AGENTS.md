@@ -6,6 +6,10 @@ Read [README.md](README.md) and [docs/configuration.md](docs/configuration.md)
 before changing behavior. Keep unrelated behavior unchanged. Document the
 user-facing contract in the repository, not just in issues or chat.
 
+Run external commands through nonblocking launch APIs in application code,
+scripts and tests. PTY tests may launch children with `pty.fork()` and read
+their exit status after the terminal session ends.
+
 ## Verification and review
 
 - Verify findings against the code and evidence before acting on them. Before

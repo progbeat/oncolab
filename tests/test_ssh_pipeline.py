@@ -15,6 +15,8 @@ from pathlib import Path
 
 from oncolab.remote import run_teardown
 
+from process_fixture import run_command, running_process, wait_pty_exit
+
 
 @contextmanager
 def forked_pty(args, *, inherit=None):
@@ -31,7 +33,7 @@ def forked_pty(args, *, inherit=None):
             # WNOHANG also prevents signalling a PID the test already reaped.
             if not os.waitpid(pid, os.WNOHANG)[0]:
                 os.kill(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
+                asyncio.run(wait_pty_exit(pid))
 
 
 def read_pty(fd, marker, timeout=3):
@@ -73,8 +75,8 @@ NO_VM_RUNNER = (
 )
 
 
-class RemoteSSH(unittest.TestCase):
-    def test_failed_command_releases_output_inherited_by_background_children(self):
+class RemoteSSH(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_command_releases_output_inherited_by_background_children(self):
         script = "sleep 15 & echo failed >&2; exit 7"
         for path in ("setup", "payload"):
             with self.subTest(path=path):
@@ -89,11 +91,11 @@ if sys.argv[1] == "setup":
     sys.exit(result.returncode)
 sys.exit(asyncio.run(run_payload(argv, os.environ)))
 """
-                result = subprocess.run([sys.executable, "-c", code, path, script],
-                                        capture_output=True, timeout=2)
+                result = await run_command([sys.executable, "-c", code, path, script],
+                                        timeout=2)
                 self.assertEqual((result.returncode, result.stderr), (7, b"failed\n"))
 
-    def test_release_worker_starts_python_outside_the_command_workdir(self):
+    async def test_release_worker_starts_python_outside_the_command_workdir(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             work = root / "work"
@@ -114,14 +116,14 @@ os.environ["PYTHONPATH"] = os.pathsep.join((".", os.environ["TEST_MODULES"]))
 asyncio.run(remote.queue_vm_release(grace=0))
 """
             env = dict(os.environ, TEST_WORKDIR=str(work), TEST_MODULES=str(modules), TBE_RUNTIME_ADDR="fixture")
-            subprocess.run([sys.executable, "-c", worker], check=True, timeout=8, env=env)
+            await run_command([sys.executable, "-c", worker], check=True, timeout=8, env=env)
             wait_file(root / "released")
             self.assertFalse((root / "started-in-workdir").exists())
             (modules / "google" / "colab" / "runtime.py").write_text("raise ImportError('missing runtime')")
-            failed = subprocess.run([sys.executable, "-c", worker], capture_output=True, timeout=8, env=env)
+            failed = await run_command([sys.executable, "-c", worker], timeout=8, env=env)
             self.assertNotEqual(failed.returncode, 0)
 
-    def test_external_payload_stop_does_not_run_teardown(self):
+    async def test_external_payload_stop_does_not_run_teardown(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             plan = teardown_plan(directory, "from pathlib import Path; Path('teardown').touch()")
@@ -129,31 +131,29 @@ asyncio.run(remote.queue_vm_release(grace=0))
                       "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
                       "Path('pid').write_text(str(os.getpid())); time.sleep(20)")
             runner = "from oncolab import remote; remote.queue_vm_release = lambda: None; raise SystemExit(remote.main())"
-            with subprocess.Popen([sys.executable, "-c", runner, "/unused", "0", json.dumps(plan),
+            async with running_process([sys.executable, "-c", runner, "/unused", "0", json.dumps(plan),
                                    sys.executable, "-c", script], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
                 try:
-                    wait_file(root / "pid")
+                    await asyncio.to_thread(wait_file, root / "pid")
                     proc.send_signal(signal.SIGTERM)
-                    self.assertEqual(proc.wait(timeout=3), 143)
+                    self.assertEqual(await asyncio.wait_for(proc.wait(), 3), 143)
                     self.assertFalse((root / "teardown").exists())
-                    self.assertNotIn(b"Traceback", proc.stderr.read())
+                    self.assertNotIn(b"Traceback", await proc.stderr.read())
                 finally:
-                    if proc.poll() is None:
-                        proc.kill()
                     if (root / "pid").exists():
                         with suppress(ProcessLookupError):
                             os.kill(int((root / "pid").read_text()), signal.SIGKILL)
 
-    def test_headless_payload_can_signal_its_group_without_cancelling_runner(self):
+    async def test_headless_payload_can_signal_its_group_without_cancelling_runner(self):
         with tempfile.TemporaryDirectory() as directory:
             plan = teardown_plan(directory, "from pathlib import Path; Path('teardown').touch()")
             command = ("import os, signal, sys; "
                        "signal.signal(signal.SIGINT, lambda *_: sys.exit(42)); "
                        "os.killpg(os.getpgrp(), signal.SIGINT)")
-            result = subprocess.run(
+            result = await run_command(
                 [sys.executable, "-c", NO_VM_RUNNER, "/unused", "0", json.dumps(plan),
                  sys.executable, "-c", command],
-                stdin=subprocess.DEVNULL, capture_output=True, start_new_session=True, timeout=6,
+                stdin=subprocess.DEVNULL, start_new_session=True, timeout=6,
             )
             self.assertEqual(result.returncode, 42, result.stderr)
             self.assertFalse(Path(directory, "teardown").exists())
@@ -188,7 +188,7 @@ asyncio.create_subprocess_exec = delayed_spawn
             argv = ["-c", runner, "/unused", "0", json.dumps(plan), "sh", "-ec", command]
             with forked_pty(argv) as (pid, fd):
                 os.write(fd, b"fixture\n")
-                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 42)
+                self.assertEqual(asyncio.run(wait_pty_exit(pid)), 42)
 
     def test_tty_bootstrap_preserves_the_payload_environment(self):
         runner = """
@@ -202,7 +202,7 @@ exit(asyncio.run(run_payload(["/usr/bin/env"], environment)))
             self.assertEqual(set(output.decode().splitlines()), {
                 "PATH=/usr/bin:/bin", "LANG=C", "PYTHONHOME=/unused",
             })
-            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+            self.assertEqual(asyncio.run(wait_pty_exit(pid)), 0)
 
     def test_tty_exec_error_does_not_wait_for_blocked_stderr(self):
         runner = """
@@ -229,7 +229,7 @@ print(f"payload-start-status={status}", flush=True)
                     ) as (pid, fd):
                         marker = f"payload-start-status={status}".encode()
                         self.assertIn(marker, read_pty(fd, marker))
-                        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+                        self.assertEqual(asyncio.run(wait_pty_exit(pid)), 0)
         finally:
             os.close(reader)
 
@@ -244,7 +244,7 @@ print(f"payload-start-status={status}", flush=True)
             with forked_pty(argv) as (pid, fd):
                 wait_file(root / "ready")
                 os.write(fd, b"\x1c")
-                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 42)
+                self.assertEqual(asyncio.run(wait_pty_exit(pid)), 42)
 
     def test_teardown_does_not_inherit_the_payload_controlling_terminal(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -261,7 +261,7 @@ else:
             with forked_pty(argv) as (pid, fd):
                 marker = b"teardown has no controlling terminal"
                 self.assertIn(marker, read_pty(fd, marker, timeout=3))
-                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+                self.assertEqual(asyncio.run(wait_pty_exit(pid)), 0)
 
     def test_native_payload_returns_the_foreground_group_before_teardown(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -300,7 +300,7 @@ raise SystemExit(remote.main())
             argv = ["-c", runner, "/unused", "0", json.dumps(plan), sys.executable, "-c", job_control]
             with forked_pty(argv) as (pid, fd):
                 self.assertIn(b"teardown visible", read_pty(fd, b"teardown visible", timeout=6))
-                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 0)
+                self.assertEqual(asyncio.run(wait_pty_exit(pid)), 0)
 
     def test_native_setup_ctrl_c_does_not_wait_for_teardown(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -316,17 +316,18 @@ raise SystemExit(remote.main())
             with forked_pty(argv) as (pid, fd):
                 wait_file(root / "setup-started")
                 os.write(fd, b"\x03")
-                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 130)
+                self.assertEqual(asyncio.run(wait_pty_exit(pid)), 130)
                 self.assertFalse((root / "payload-ran").exists())
 
     def test_ctrl_c_during_teardown_stops_the_session(self):
         with tempfile.TemporaryDirectory() as directory:
             hook = """
-import signal
-import subprocess
-import time
+import asyncio, signal, time
 from pathlib import Path
-assert subprocess.call(["bash", "-c", 'trap "exit 42" INT; kill -INT $$; exit 0']) == 42
+async def signal_status():
+    child = await asyncio.create_subprocess_exec("bash", "-c", 'trap "exit 42" INT; kill -INT $$; exit 0')
+    return await child.wait()
+assert asyncio.run(signal_status()) == 42
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 Path("started").touch()
 while not Path("continue").exists():
@@ -337,9 +338,9 @@ print("teardown finished", flush=True)
             with forked_pty(argv) as (pid, fd):
                 wait_file(Path(directory, "started"))
                 os.write(fd, b"\x03")
-                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 130)
+                self.assertEqual(asyncio.run(wait_pty_exit(pid)), 130)
 
-    def test_serial_teardown_log_does_not_depend_on_spool_writes(self):
+    async def test_serial_teardown_log_does_not_depend_on_spool_writes(self):
         with tempfile.TemporaryDirectory() as directory:
             hook = (
                 "import os, resource; from pathlib import Path; "
@@ -347,8 +348,8 @@ print("teardown finished", flush=True)
                 "os.write(2, b'x' * 131072 + b'teardown log'); Path('finished').touch()"
             )
             plan = teardown_plan(directory, hook)
-            runner = subprocess.run([sys.executable, "-c", NO_VM_RUNNER, "/unused",
-                                     "0", json.dumps(plan), "true"], capture_output=True, timeout=8)
+            runner = await run_command([sys.executable, "-c", NO_VM_RUNNER, "/unused",
+                                     "0", json.dumps(plan), "true"], timeout=8)
             self.assertEqual(runner.returncode, 0, runner.stderr)
             self.assertTrue(Path(directory, "finished").exists())
             self.assertEqual(runner.stderr, b"x" * 131072 + b"teardown log")
@@ -365,19 +366,16 @@ print("teardown finished", flush=True)
         with open(os.devnull, "rb") as unwritable:
             self.assertTrue(asyncio.run(run_teardown(hook, os.environ, spool=unwritable)))
 
-    def test_serial_teardown_finishes_when_optional_stderr_is_not_read(self):
+    async def test_serial_teardown_finishes_when_optional_stderr_is_not_read(self):
         with tempfile.TemporaryDirectory() as directory:
             hook = (
                 "import os; from pathlib import Path; "
                 "os.write(2, b'x' * (8 * 1024 * 1024)); Path('finished').touch()"
             )
             plan = teardown_plan(directory, hook)
-            runner = subprocess.Popen([sys.executable, "-c", NO_VM_RUNNER, "/unused",
-                                       "0", json.dumps(plan), "true"], stderr=subprocess.PIPE)
-            try:
-                wait_file(Path(directory, "finished"))
-                self.assertEqual(runner.wait(timeout=8), 0)
-            finally:
-                if runner.poll() is None:
-                    runner.kill()
-                runner.communicate(timeout=8)
+            reader, writer = os.pipe()
+            with os.fdopen(reader, "rb"), os.fdopen(writer, "wb") as sink:
+                async with running_process([sys.executable, "-c", NO_VM_RUNNER, "/unused",
+                                            "0", json.dumps(plan), "true"], stderr=sink) as runner:
+                    await asyncio.to_thread(wait_file, Path(directory, "finished"))
+                    self.assertEqual(await asyncio.wait_for(runner.wait(), 8), 0)

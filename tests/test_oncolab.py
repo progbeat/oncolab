@@ -19,6 +19,8 @@ from oncolab import cli, remote
 from oncolab.remote import queue_vm_release
 from oncolab.config import ConfigError, plan
 
+from process_fixture import run_command
+
 
 class Configuration(unittest.TestCase):
     def parse(self, text, **options):
@@ -696,7 +698,7 @@ def connected_ssh(*, cleanup=None):
         yield
 
 
-class CLI(unittest.TestCase):
+class CLI(unittest.IsolatedAsyncioTestCase):
     def test_managed_install_failure_hides_raw_traceback(self):
         from oncolab.progress import progress
 
@@ -886,8 +888,8 @@ target = "/mnt/work"
             target = root / "private"
             abandoned = root / "abandoned"
             abandoned.write_bytes(raw)
-            subprocess.run([sys.executable, "-c", cli.STAGE],
-                           input=json.dumps([[str(abandoned)], {str(target): files}]).encode(), check=True)
+            asyncio.run(run_command([sys.executable, "-c", cli.STAGE],
+                           input=json.dumps([[str(abandoned)], {str(target): files}]).encode(), check=True))
             self.assertFalse(abandoned.exists())
             staged = target / "rclone.conf"
             self.assertEqual(staged.read_bytes(), raw)
@@ -1140,13 +1142,13 @@ target = "/mnt/work"
                 pass
         restore.assert_not_called()
 
-    def test_entrypoint_inherits_env_and_keeps_exact_argv(self):
+    async def test_entrypoint_inherits_env_and_keeps_exact_argv(self):
         with tempfile.TemporaryDirectory() as tmp:
             toml = Path(tmp) / "config.toml"
             toml.write_text("""entrypoint = ["sh", "-c", 'export VALUE="hello world"; exec "$@"', "oncolab"]\n""")
             config, _, _ = plan(toml)
         payload = ["sh", "-c", 'printf "%s\\n%s\\n" "$VALUE" "$1"', "payload", 'a b $c']
-        result = subprocess.run([*config["entrypoint"], *payload], capture_output=True)
+        result = await run_command([*config["entrypoint"], *payload])
         self.assertEqual((result.returncode, result.stdout), (0, b"hello world\na b $c\n"))
 
     def test_internal_exception_is_quiet_unless_debugging(self):

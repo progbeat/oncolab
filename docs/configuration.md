@@ -34,8 +34,11 @@ During preparation, the terminal keeps its normal echo and line editing, as
 in `uv run`. The cursor rests at the right edge of the progress display
 between updates. Input stays available for SSH and the command.
 
-Use `--timings` to retain completed phases on stderr. The setup summary
-keeps only the jobs on the dependency chain that determined when setup ended.
+Use `--timings` to retain completed phases on stderr. Successful setup shows
+the dependency chain that determined its duration. A failed setup retains
+each failed step and its critical prerequisites. Failed rows show ✗ and the elapsed time.
+If a service exits after its readiness line was printed but before the command starts,
+a subsequent ✗ records the exit.
 Command output is unchanged. Setup commands show captured output on failure,
 service and readiness output stays quiet, and teardown output goes to stderr.
 Setup and teardown diagnostics may be truncated if stderr cannot keep up.

@@ -46,6 +46,7 @@ class SetupTimeline:
         self.jobs = {}
         self.starts = {}
         self.ends = {}
+        self.ready_at = {}
 
     def event(self, kind, *fields):
         if kind == "setup-start":
@@ -59,14 +60,18 @@ class SetupTimeline:
         elif kind == "setup-done":
             key, ended, status = fields
             self.ends[key] = (ended, status)
+            if status == 0:
+                self.ready_at[key] = ended
+        elif kind == "service-exit":
+            key, ended, status = fields
+            if key in self.ready_at:
+                self.ends[key] = (ended, status)
         elif kind == "setup-finish":
             self.finished, self.status = fields
         else:
             raise ValueError("Invalid setup progress event")
 
     def candidates(self):
-        if any(status for _, status in self.ends.values()):
-            return set()  # No completed job can belong to a successful setup.
         def blockers(keys):
             # An unfinished prerequisite necessarily becomes ready no earlier
             # than the observed completed ones. At a resolved join, the last
@@ -74,9 +79,10 @@ class SetupTimeline:
             outstanding = [key for key in keys if key not in self.ends]
             if outstanding or not keys:
                 return outstanding
-            return [max(keys, key=lambda key: self.ends[key][0])]
+            return [max(keys, key=lambda key: self.ready_at.get(key, self.ends[key][0]))]
 
-        todo = blockers(self.jobs)
+        failures = [key for key, (_, status) in self.ends.items() if status]
+        todo = failures or blockers(self.jobs)
         visited = set()
         while todo:
             key = todo.pop()
@@ -84,28 +90,28 @@ class SetupTimeline:
                 continue
             visited.add(key)
             todo.extend(blockers(self.jobs[key][1]))
-        return {key for key in visited if key in self.ends}
+        return {key for key in visited if key in self.ends and self.ends[key][1] is not None}
 
     def rows(self, timings):
         if self.started is None:
             return []
-        if self.finished is not None and (not timings or self.status != 0):
+        if self.finished is not None and not timings:
             return []
-        rows = [(0, "Setting up…", self.started, self.finished)]
+        rows = [(0, "Setting up…", self.started, self.finished, self.status)]
         keep = self.candidates() if timings else set()
-        jobs = [key for key in self.starts if key in keep or key not in self.ends]
+        jobs = [key for key in self.starts if key in keep or self.finished is None and key not in self.ends]
         for key in jobs:
             label, _ = self.jobs[key]
             if label:
-                rows.append((2, label, self.starts[key], self.ends[key][0] if key in self.ends else None))
+                rows.append((2, label, self.starts[key], *self.ends.get(key, (None, None))))
         return rows
 
 
-def completed_steps(rows, labels, color, *, failed=False):
-    diagnostic_bytes(completed_rows(rows, labels, color, failed=failed))
+def completed_steps(rows, labels, color):
+    diagnostic_bytes(completed_rows(rows, labels, color))
 
 
-def completed_rows(rows, labels, color, *, failed=False):
+def completed_rows(rows, labels, color):
     """Write the retained transcript apart from both live UI and stdout."""
     import os
     import termios
@@ -123,7 +129,6 @@ def completed_rows(rows, labels, color, *, failed=False):
     stream = sys.stderr
     if stream is None:
         return b""
-    rows = [(indent, display_label(label), started, ended) for indent, label, started, ended in rows]
     terminal = stream.isatty()
     tty = terminal and os.environ.get("TERM", "dumb") != "dumb"
     color = color and tty
@@ -143,7 +148,8 @@ def completed_rows(rows, labels, color, *, failed=False):
                 newline = "\r\n"
     lines = bytearray()
     with suppress(OSError, ValueError):
-        for indent, label, started, ended in rows:
+        for indent, label, started, ended, status in rows:
+            label = display_label(label)
             duration = format_duration(ended - started)
             padding = width - indent - get_cwidth(label)
             if tty:
@@ -157,9 +163,9 @@ def completed_rows(rows, labels, color, *, failed=False):
                         prefix += char
                     label = prefix + "…"
                 padding = min(padding, available - get_cwidth(label))
-            mark = "✗" if failed else "✓"
+            mark = "✗" if status else "✓"
             if color:
-                mark = f"\x1b[{31 if failed else 32}m{mark}\x1b[0m"
+                mark = f"\x1b[{31 if status else 32}m{mark}\x1b[0m"
             timer = f"{duration:>6}"
             if color:
                 label = f"\x1b[2m{label}\x1b[0m"
@@ -309,7 +315,12 @@ async def progress_async(work, live, color, *, labels=(), idle=None, takeover=No
                 def format(self, progress_bar, counter, width):
                     indent = getattr(counter, "indent", 0)
                     ended = getattr(counter, "ended", None)
-                    icon = [("class:check", "✓")] if ended is not None else Dots().format(progress_bar, counter, 1)
+                    if ended is None:
+                        icon = Dots().format(progress_bar, counter, 1)
+                    elif counter.status:
+                        icon = [("class:failed", "✗")]
+                    else:
+                        icon = [("class:check", "✓")]
                     return [("", " " * indent), *icon, ("", " "),
                             *super().format(progress_bar, counter, max(0, width - 2 - indent))]
 
@@ -482,7 +493,7 @@ async def progress_async(work, live, color, *, labels=(), idle=None, takeover=No
                 formatters=[*([SetupLabel()] if setup else [Dots(), Text(" "), active_label]),
                             Text("  "), timer, Details()],
                 style=Style.from_dict({"spinning-wheel": "ansigray", "label": "dim", "timer": "ansicyan",
-                                       "retry-reason": "ansiyellow", "check": "ansigreen"} if color else {}),
+                                       "retry-reason": "ansiyellow", "check": "ansigreen", "failed": "ansired"} if color else {}),
                 input=keys, output=output,
             )
             if idle:
@@ -520,25 +531,39 @@ async def progress_async(work, live, color, *, labels=(), idle=None, takeover=No
                         reserve("  " + display_label(fields[1]))
                     return
                 counters = []
-                for indent, label, started, ended in timeline.rows(timings):
+                for indent, label, started, ended, status in timeline.rows(timings):
                     counter = ProgressBarCounter(bar, None, label, False, None)
-                    counter.started, counter.ended, counter.indent = started, ended, indent
+                    counter.started, counter.ended, counter.indent, counter.status = started, ended, indent, status
                     counters.append(counter)
                 bar.counters[:] = counters
                 bar.invalidate()
 
+        published = set()
+
+        async def finish_display():
+            nonlocal bar
+            stack.close()
+            bar = None
+            if timings and timeline is not None and timeline.status is not None:
+                # A ready service may fail before handoff. Publish new outcomes
+                # to the same stderr stream without repeating unchanged rows.
+                rows = [row for row in timeline.rows(True) if row not in published]
+                if rows:
+                    published.update(rows)
+                    if send_summary is not None:
+                        await send_summary(rows)
+                    else:
+                        await diagnostic_bytes_async(completed_rows(rows, labels, color))
+
+        run.finish_display = finish_display
         run.invalidate = bar.invalidate if bar else None
         if timeline is not None:
             run.setup_event = setup_event
-        result = await work(run)
-        stack.close()
-        if timings and timeline is not None and timeline.status == 0:
-            rows = timeline.rows(True)
-            if send_summary is not None:
-                await send_summary(rows)
-            else:
-                await diagnostic_bytes_async(completed_rows(rows, labels, color))
-        return result
+        try:
+            return await work(run)
+        finally:
+            await finish_display()
+
 
 
 def progress(*args, **kwargs):

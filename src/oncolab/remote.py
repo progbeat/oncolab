@@ -292,14 +292,19 @@ class Lifecycle:
         try:
             if setup_event:
                 setup_event("setup-start", time.monotonic())
-            result = await setup_all(run, plan, drive, self)
-            if result == 0:
-                self.check_services()
+            result = 1
+            try:
+                result = await setup_all(run, plan, drive, self)
+            finally:
+                self.check_services(setup_event, required=result == 0)
             status = result
             return status
         except SetupPreflightError as exc:
             await self.write_setup_output(remote_outcome("Setup failed", str(exc)))
             return status
+        except asyncio.CancelledError:
+            status = None
+            raise
         finally:
             if setup_event:
                 setup_event("setup-finish", time.monotonic(), status)
@@ -348,10 +353,17 @@ class Lifecycle:
                 return await launch(stream)
         return await launch()
 
-    def check_services(self):
-        for name, service in self.services.items():
-            if service.returncode is not None:
-                raise RuntimeError(f"{self.nodes[name]['description']} exited before the main command")
+    def check_services(self, setup_event=None, *, required=True):
+        exited = [(name, child.returncode) for name, child in self.services.items() if child.returncode is not None]
+        if exited:
+            if setup_event:
+                ended = time.monotonic()
+                for name, status in exited:
+                    setup_event("service-exit", name, ended, status or 1)
+            if not required:
+                return
+            name, _ = exited[0]
+            raise RuntimeError(f"{self.nodes[name]['description']} exited before the main command")
 
     async def cleanup(self, drive, *, run_hook=None):
         run_hook = run_hook or partial(run_teardown, spool=None)
@@ -475,6 +487,9 @@ async def schedule_setup(jobs, run, plan, drive, lifecycle, report):
             try:
                 result = await run(description, command)
                 status = 0 if result is None else result.returncode
+            except asyncio.CancelledError:
+                status = None
+                raise
             finally:
                 if setup_event:
                     setup_event("setup-done", name, time.monotonic(), status)
@@ -645,6 +660,15 @@ async def run_remote():
     jobdir = Path(plan["jobdir"]) if "jobdir" in plan else None
     setup_env, command_env, profile_command_env = {}, {}, {}
     lifecycle = Lifecycle()
+    async def prepare(run):
+        result = await lifecycle.prepare(run, plan, drive)
+        if not result and lifecycle.services:
+            # A service may exit while the timing reader acknowledges readiness.
+            await run.finish_display()
+            await takeover()
+            lifecycle.check_services(getattr(run, "setup_event", None))
+        return result
+
     status = 1
     try:
         try:
@@ -667,14 +691,13 @@ async def run_remote():
                 lifecycle.setup_output = []
             try:
                 status = await progress_async(
-                    lambda run: lifecycle.prepare(run, plan, drive), live, _ONCOLAB_COLOR,
+                    prepare, live, _ONCOLAB_COLOR,
                     idle=handoff or plan.get("terminal_idle"), takeover=partial(takeover, False), setup=True,
                     timings=plan.get("timings", False), summary_path=plan.get("summary_path"), **options,
                 )
             finally:
                 await lifecycle.flush_setup_output()
             if not status:
-                lifecycle.check_services()
                 await takeover()
                 status = await start_payload(lifecycle, [*plan["entrypoint"], *command],
                                              ssh_path, profile_command_env, command_env)

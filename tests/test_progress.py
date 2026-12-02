@@ -22,8 +22,10 @@ from oncolab.duration import format_duration
 from oncolab.progress import SetupTimeline, display_label, progress_async
 from oncolab.remote import Lifecycle
 
+from process_fixture import run_command, wait_pty_exit
 
-class Progress(unittest.TestCase):
+
+class Progress(unittest.IsolatedAsyncioTestCase):
     def test_durations_use_one_decimal_and_switch_units(self):
         for seconds, expected in (
             (-1, "0.0s"), (0, "0.0s"), (59.9, "59.9s"), (60, "1.0m"),
@@ -69,13 +71,13 @@ class Progress(unittest.TestCase):
             asyncio.run(lifecycle.flush_setup_output())
         self.assertIsNone(lifecycle.setup_output)
 
-    def test_closed_summary_destination_does_not_replace_command_exit(self):
+    async def test_closed_summary_destination_does_not_replace_command_exit(self):
         reader, writer = os.pipe()
         os.close(reader)
         try:
-            result = subprocess.run(
+            result = await run_command(
                 [sys.executable, "-c", "from oncolab.progress import completed_steps; "
-                 "completed_steps([(0, 'Setting up…', 0, 1)], ['Setting up…'], False); "
+                 "completed_steps([(0, 'Setting up…', 0, 1, 0)], ['Setting up…'], False); "
                  "print('command output'); raise SystemExit(37)"],
                 stdout=subprocess.PIPE, stderr=writer, timeout=5,
             )
@@ -83,10 +85,10 @@ class Progress(unittest.TestCase):
             os.close(writer)
         self.assertEqual((result.returncode, result.stdout), (37, b"command output\n"))
 
-    def test_completed_rows_return_to_column_zero_in_raw_and_cooked_terminals(self):
+    async def test_completed_rows_return_to_column_zero_in_raw_and_cooked_terminals(self):
         code = """
 from oncolab.progress import completed_steps
-completed_steps([(0, "Setting up…", 0, 2), (2, "Mounting Drive…", 1, 2)],
+completed_steps([(0, "Setting up…", 0, 2, 0), (2, "Mounting Drive…", 1, 2, 0)],
                 ["Setting up…", "  Mounting Drive…"], False)
 """
         for output_flags in (0, termios.OPOST | termios.ONLCR):
@@ -96,11 +98,11 @@ completed_steps([(0, "Setting up…", 0, 2), (2, "Mounting Drive…", 1, 2)],
                     attrs = termios.tcgetattr(writer)
                     attrs[1] = output_flags
                     termios.tcsetattr(writer, termios.TCSANOW, attrs)
-                    process = subprocess.run([sys.executable, "-c", code], stderr=writer,
+                    process = await run_command([sys.executable, "-c", code], stderr=writer,
                                              env=dict(os.environ, TERM="dumb"), timeout=5)
                     self.assertEqual(process.returncode, 0)
                     saved = bytearray()
-                    while select.select([reader], [], [], .1)[0]:
+                    while (await asyncio.to_thread(select.select, [reader], [], [], .1))[0]:
                         saved.extend(os.read(reader, 8192))
                     self.assertRegex(saved.decode(), r"^✓ Setting up… +2\.0s\r\n"
                                                      r"  ✓ Mounting Drive… +1\.0s\r\n$")
@@ -112,9 +114,9 @@ completed_steps([(0, "Setting up…", 0, 2), (2, "Mounting Drive…", 1, 2)],
         from oncolab.progress import completed_steps
 
         with patch("sys.stderr", None):
-            completed_steps([(0, "Setting up…", 0, 1)], ["Setting up…"], False)
+            completed_steps([(0, "Setting up…", 0, 1, 0)], ["Setting up…"], False)
 
-    def test_full_summary_pipe_does_not_block_command(self):
+    async def test_full_summary_pipe_does_not_block_command(self):
         reader, writer = os.pipe()
         try:
             os.set_blocking(writer, False)
@@ -122,9 +124,9 @@ completed_steps([(0, "Setting up…", 0, 2), (2, "Mounting Drive…", 1, 2)],
                 while True:
                     os.write(writer, b"x" * 512)
             os.set_blocking(writer, True)
-            result = subprocess.run(
+            result = await run_command(
                 [sys.executable, "-c", "from oncolab.progress import completed_steps; "
-                 "completed_steps([(0, 'Setting up…', 0, 1)], ['Setting up…'], False); "
+                 "completed_steps([(0, 'Setting up…', 0, 1, 0)], ['Setting up…'], False); "
                  "print('command output'); raise SystemExit(37)"],
                 stdout=subprocess.PIPE, stderr=writer, timeout=5,
             )
@@ -133,7 +135,7 @@ completed_steps([(0, "Setting up…", 0, 2), (2, "Mounting Drive…", 1, 2)],
             os.close(reader)
             os.close(writer)
 
-    def test_full_stderr_socket_does_not_block_command(self):
+    async def test_full_stderr_socket_does_not_block_command(self):
         connector, sink = socket.socketpair()
         with connector, sink:
             sink.setblocking(False)
@@ -141,15 +143,15 @@ completed_steps([(0, "Setting up…", 0, 2), (2, "Mounting Drive…", 1, 2)],
                 while True:
                     sink.send(b"x" * 512)
             sink.setblocking(True)
-            result = subprocess.run(
+            result = await run_command(
                 [sys.executable, "-c", "from oncolab.progress import completed_steps; "
-                 "completed_steps([(0, 'Setting up…', 0, 1)], ['Setting up…'], False); "
+                 "completed_steps([(0, 'Setting up…', 0, 1, 0)], ['Setting up…'], False); "
                  "print('command output'); raise SystemExit(37)"],
                 stdout=subprocess.PIPE, stderr=sink, timeout=5,
             )
         self.assertEqual((result.returncode, result.stdout), (37, b"command output\n"))
 
-    def test_stopped_stderr_terminal_does_not_block_command(self):
+    async def test_stopped_stderr_terminal_does_not_block_command(self):
         reader, writer = pty.openpty()
         try:
             os.set_blocking(writer, False)
@@ -157,9 +159,9 @@ completed_steps([(0, "Setting up…", 0, 2), (2, "Mounting Drive…", 1, 2)],
                 while True:
                     os.write(writer, b"x" * 512)
             os.set_blocking(writer, True)
-            result = subprocess.run(
+            result = await run_command(
                 [sys.executable, "-c", "from oncolab.progress import completed_steps; "
-                 "completed_steps([(0, 'Setting up…', 0, 1)], ['Setting up…'], False); "
+                 "completed_steps([(0, 'Setting up…', 0, 1, 0)], ['Setting up…'], False); "
                  "print('command output'); raise SystemExit(37)"],
                 stdout=subprocess.PIPE, stderr=writer, timeout=5, env=dict(os.environ, TERM="xterm"),
             )
@@ -171,7 +173,7 @@ completed_steps([(0, "Setting up…", 0, 2), (2, "Mounting Drive…", 1, 2)],
     def test_control_characters_in_job_labels_stay_on_one_line(self):
         self.assertEqual(display_label("line 1\nline 2\tfoo\x1b[31m"), "line 1 line 2 foo\\x1b[31m")
 
-    def test_diagnostic_writer_is_not_interrupted_by_the_terminal_group(self):
+    async def test_diagnostic_writer_is_not_interrupted_by_the_terminal_group(self):
         program = r"""
 import asyncio, os, signal
 from oncolab.diagnostics import diagnostic_bytes_async
@@ -187,9 +189,20 @@ async def interrupt_after_spawn(*args, **kwargs):
 asyncio.create_subprocess_exec = interrupt_after_spawn
 assert asyncio.run(diagnostic_bytes_async(b'diagnostic\n'))
 """
-        result = subprocess.run([sys.executable, "-c", program], capture_output=True,
+        result = await run_command([sys.executable, "-c", program],
                                 start_new_session=True, timeout=5)
         self.assertEqual((result.returncode, result.stderr), (0, b"diagnostic\n"))
+
+    def test_timings_retain_allocation_errors_before_a_status_is_returned(self):
+        from types import SimpleNamespace
+        from oncolab import cli
+
+        with patch.object(cli, "run_allocator", side_effect=cli.AllocationError("no session")), patch.object(
+            cli, "diagnostic_bytes_async"
+        ) as write:
+            with self.assertRaisesRegex(cli.AllocationError, "no session"):
+                asyncio.run(cli.allocate(SimpleNamespace(timings=True), False, False, None, ()))
+        self.assertRegex(write.await_args.args[0].decode(), r"✗ Creating Colab VM… +\d+\.\ds")
 
     def test_headless_timings_confirm_ssh_before_setup(self):
         seen = []
@@ -229,12 +242,18 @@ assert asyncio.run(diagnostic_bytes_async(b'diagnostic\n'))
         event("setup-done", "git", 8, 0)
         event("setup-done", "seal", 9, 0)
         event("setup-finish", 9, 0)
-        self.assertEqual(timeline.rows(True), [(0, "Setting up…", 0, 9), (2, "config", 0, 6), (2, "mount", 6, 7)])
+        self.assertEqual(timeline.rows(True), [(0, "Setting up…", 0, 9, 0), (2, "config", 0, 6, 0), (2, "mount", 6, 7, 0)])
         self.assertEqual(timeline.rows(False), [])
-        event("setup-finish", 9, 130)
-        self.assertEqual(timeline.rows(True), [])
-        event("setup-done", "git", 8, 7)
-        self.assertEqual(timeline.candidates(), set())
+        # A service that passed readiness can still exit before setup ends.
+        from types import SimpleNamespace
+        lifecycle = Lifecycle()
+        lifecycle.nodes = {name: {"description": name} for name in ("rclone", "mount")}
+        lifecycle.services = {"rclone": SimpleNamespace(returncode=7), "mount": SimpleNamespace(returncode=0)}
+        with patch("time.monotonic", return_value=9), self.assertRaisesRegex(RuntimeError, "rclone exited"):
+            lifecycle.check_services(event)
+        event("setup-finish", 9, 1)
+        self.assertEqual(timeline.rows(True), [(0, "Setting up…", 0, 9, 1), (2, "rclone", 0, 9, 7),
+                                              (2, "config", 0, 6, 0), (2, "mount", 6, 9, 1)])
 
     def test_tty_setup_has_a_parent_in_both_modes_and_retains_only_timings_checks(self):
         script = """
@@ -287,7 +306,6 @@ print("COMMAND_OUTPUT")
         script = """
 import asyncio
 import inspect
-import subprocess as sp
 import sys
 from time import monotonic
 from oncolab.allocation import AllocationLabel
@@ -439,13 +457,13 @@ print("READ", sys.stdin.readline().strip())
                     type_after = None
             else:
                 self.fail("timed progress did not exit")
-            _, status = os.waitpid(pid, 0)
+            status = asyncio.run(wait_pty_exit(pid))
             pid = None
-            self.assertEqual(os.waitstatus_to_exitcode(status), 0, bytes(output))
+            self.assertEqual(status, 0, bytes(output))
             self.assertNotIn(b"Traceback", output)
             return bytes(output)
         finally:
             os.close(fd)
             if pid is not None:
                 os.kill(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
+                asyncio.run(wait_pty_exit(pid))
