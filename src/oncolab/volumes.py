@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 from asyncio.subprocess import DEVNULL, PIPE
 from contextlib import AsyncExitStack, closing, suppress
 from pathlib import Path
@@ -14,6 +15,7 @@ from tempfile import TemporaryDirectory
 from .diagnostics import diagnostic_bytes_async, outcome
 from .processes import finish_spawn, stop_process
 
+PRIVATE_ROOT = Path("/tmp").resolve() / f"oc-volumes-{os.geteuid()}"
 EXPORT_FAILED = "Could not start local NFS export. Install rclone 1.76.0 or newer with NFS support on this computer."
 
 
@@ -41,7 +43,11 @@ class LocalVolumes:
         if not (rclone := shutil.which("rclone")):
             raise OSError("Local volumes require rclone on this computer. Install rclone and try again.")
         try:
-            temporary = Path(self.resources.enter_context(TemporaryDirectory(prefix="oc-vol-", dir="/tmp"))).resolve()
+            PRIVATE_ROOT.mkdir(mode=0o700, exist_ok=True)
+            info = PRIVATE_ROOT.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise OSError("Local volume state directory is not private.")
+            temporary = Path(self.resources.enter_context(TemporaryDirectory(dir=PRIVATE_ROOT)))
             environment = {k: v for k, v in os.environ.items() if not k.startswith("RCLONE_")}
 
             async def start(number, name, volume):
@@ -50,8 +56,13 @@ class LocalVolumes:
                 # hashsum waits for EOF, so even a killed launcher ends the export.
                 args = [rclone, "hashsum", "CRC32", "--rc", "--config", os.devnull, "--rc-no-auth",
                         "--rc-addr", f"unix://{control}", "--cache-dir", str(temporary / str(number))]
-                if temporary.is_relative_to(source := Path(volume["source"])):
-                    args.extend(["--exclude", f"/{temporary.relative_to(source)}/**"])
+                source = Path(volume["source"])
+                if any(entry.samefile(PRIVATE_ROOT) for entry in (source, *source.parents)):
+                    raise OSError("A local volume cannot export private volume state.")
+                for parent in PRIVATE_ROOT.parents:
+                    if source.samefile(parent):
+                        args.extend(["--exclude", f"/{PRIVATE_ROOT.relative_to(parent)}/**"])
+                        break
                 child = await finish_spawn(asyncio.create_subprocess_exec(
                     *args, stdin=PIPE, stdout=DEVNULL, stderr=DEVNULL,
                     env=environment, start_new_session=True),

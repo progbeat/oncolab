@@ -38,7 +38,8 @@ Use `--timings` to retain completed phases on stderr. Successful setup shows
 the dependency chain that determined its duration. A failed setup retains
 each failed step and its critical prerequisites. Failed rows show ✗ and the elapsed time.
 If a service exits after its readiness line was printed but before the command starts,
-a subsequent ✗ records the exit.
+a subsequent ✗ records the exit. A failed preflight predicate shows the step description
+with `(skip_if)` and the time spent checking it.
 Command output is unchanged. Setup commands show captured output on failure,
 service and readiness output stays quiet, and teardown output goes to stderr.
 Setup and teardown diagnostics may be truncated if stderr cannot keep up.
@@ -91,6 +92,7 @@ volumes use rclone's full VFS cache. Consecutive writes to an open or repeatedly
 updated file can share one copy back to the source directory. On orderly exit,
 the launcher asks rclone to start pending uploads and waits for its local write
 queue to empty before stopping the export and removing the temporary cache.
+Each export excludes the private rclone state directory shared by the user’s launches.
 Local NFS exports stop when the launcher exits, including if it is killed.
 Save or verify important results at their destination while the VM is still running.
 An interrupted session can lose pending writes.

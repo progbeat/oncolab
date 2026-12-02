@@ -178,7 +178,7 @@ async def call_with_upload(argv, transfer=None, *, on_interrupt=None):
             await asyncio.wait((finished, transfer), return_when=asyncio.FIRST_COMPLETED)
             if transfer.done():
                 await write_diagnostic_async(outcome("Copy failed", transfer.result()))
-                return process.returncode or 1
+                return 1 if process.returncode is None else process.returncode
             return finished.result()
         finally:
             finished.cancel()

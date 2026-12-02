@@ -387,7 +387,7 @@ class Lifecycle:
         return True
 
 
-async def active_setup(setup, roots, environment):
+async def active_setup(setup, roots, environment, setup_event=None, dependencies=()):
     """Resolve guards before admitting the dependencies of a skipped job."""
     active, seen = {}, set()
     pending = list(roots)
@@ -396,15 +396,24 @@ async def active_setup(setup, roots, environment):
         seen.update(wave)
 
         async def needed(name):
-            if check := setup[name].get("skip_if"):
-                try:
-                    result = await command_result(check, environment)
-                except OSError as exc:
-                    raise SetupPreflightError(f"setup.{name}.skip_if could not start: {exc.strerror}.") from exc
-                if result.returncode not in (0, 1):
-                    raise SetupPreflightError(f"setup.{name}.skip_if failed (exit {result.returncode}).")
-                return bool(result.returncode)
-            return True
+            if not (check := setup[name].get("skip_if")):
+                return True
+            started = time.monotonic()
+            try:
+                result = await command_result(check, environment)
+            except OSError as exc:
+                status, reason = 1, f"could not start: {exc.strerror}"
+            else:
+                status = result.returncode
+                if status in (0, 1):
+                    return bool(status)
+                reason = f"failed (exit {status})"
+            if setup_event:
+                key = f"skip_if:{name}"
+                setup_event("setup-job", key, setup[name]["description"] + " (skip_if)", dependencies)
+                setup_event("setup-active", key, started)
+                setup_event("setup-done", key, time.monotonic(), status)
+            raise SetupPreflightError(f"setup.{name}.skip_if {reason}.")
 
         probes = [asyncio.create_task(needed(name)) for name in wave]
         try:
@@ -521,12 +530,13 @@ async def schedule_setup(jobs, run, plan, drive, lifecycle, report):
             return result
         submit("copy", "Copying files…", copy)
 
+    workdir_ready = ("copy",) if copy_supplies_workdir else ()
     configured = plan["setup"]
     setup = configured
     if "setup_roots" in plan:
         if copy_supplies_workdir:
             await tasks["copy"]
-        setup = await active_setup(configured, plan["setup_roots"], lifecycle.environment)
+        setup = await active_setup(configured, plan["setup_roots"], lifecycle.environment, setup_event, workdir_ready)
 
     drive_tasks = []
     bash = ["bash", "-eo", "pipefail", "-c"]
@@ -545,7 +555,6 @@ async def schedule_setup(jobs, run, plan, drive, lifecycle, report):
         except RuntimeError as exc:
             raise SetupPreflightError(str(exc)) from exc
     environment = lifecycle.environment if lifecycle.environment is not None else os.environ
-    workdir_ready = ("copy",) if copy_supplies_workdir else ()
 
     installer_environment = drive_environment(environment)
 

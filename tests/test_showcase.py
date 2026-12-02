@@ -117,6 +117,16 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
                 writer.close()
                 await writer.wait_closed()
 
+    async def test_copy_error_preserves_an_already_completed_ssh_exit(self):
+        ssh = await asyncio.create_subprocess_exec("true")
+        await ssh.wait()
+        failure = asyncio.get_running_loop().create_future()
+        failure.set_result("input disappeared")
+        with (patch.object(asyncio, "create_subprocess_exec", return_value=ssh),
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            self.assertEqual(await cli.call_with_upload(["ssh"], failure), 0)
+        self.assertIn("[Copy failed] input disappeared", stderr.getvalue())
+
     async def test_receiver_closing_early_is_not_a_local_read_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "input"

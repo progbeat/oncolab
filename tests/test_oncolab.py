@@ -624,18 +624,26 @@ run = "true"
         self.assertEqual(lifecycle.environment["OUTPUT"], "/mnt/work")
 
     async def test_bad_probe_does_not_run_setup(self):
-        for check, diagnostic in (
-            ([sys.executable, "-c", "raise SystemExit(2)"], "exit 2"),
-            (["/oncolab-fixture-missing-binary"], "could not start"),
+        for check, diagnostic, copied_workdir in (
+            ([sys.executable, "-c", "raise SystemExit(2)"], "exit 2", True),
+            (["/oncolab-fixture-missing-binary"], "could not start", False),
         ):
             setup = {"tool": {"description": "tool", "needs": [], "skip_if": check}}
-            run = AsyncMock()
-            run.setup_event = None
+            config = {"setup": setup, "setup_roots": ["tool"]}
+            if copied_workdir:
+                config.update(archive=["files", [], []], copy_supplies_workdir=True)
             lifecycle = remote.Lifecycle()
-            with self.subTest(check=check), patch("sys.stderr", new_callable=io.StringIO) as stderr:
-                self.assertEqual(await lifecycle.prepare(run, {"setup": setup, "setup_roots": ["tool"]}, None), 1)
+            with (self.subTest(check=check), patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                  patch.object(remote, "receive_files", return_value=subprocess.CompletedProcess([], 0)),
+                  patch.object(remote, "enter_workdir"), patch.object(lifecycle, "run_step") as launch):
+                status = await remote.progress_async(
+                    lambda run: lifecycle.prepare(run, config, None),
+                    False, False, setup=True, timings=True)
+                self.assertEqual(status, 1)
                 self.assertRegex(stderr.getvalue(), r"\[Setup failed\] setup\.tool\.skip_if.*" + diagnostic)
-            run.assert_not_called()
+                self.assertEqual("✓ Copying files…" in stderr.getvalue(), copied_workdir)
+                self.assertRegex(stderr.getvalue(), r"✗ tool \(skip_if\) +\d+\.\ds")
+                launch.assert_not_called()
 
     async def test_failed_probe_cancels_another_running_probe(self):
         started = asyncio.Event()

@@ -19,7 +19,7 @@ from oncolab import cli, volume_hook
 from oncolab.cli import prepare_copies
 from oncolab.config import ConfigError, plan
 from oncolab.processes import stop_process
-from oncolab.volumes import LocalVolumes, rclone_rc
+from oncolab.volumes import PRIVATE_ROOT, LocalVolumes, rclone_rc
 
 from process_fixture import run_command
 
@@ -112,6 +112,16 @@ class VolumeLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     self.fail("Failed export was admitted")
         asyncio.run(check())
 
+    async def test_separate_launchers_exclude_the_same_private_volume_tree(self):
+        plans = {"fixture": {"source": str(Path("/tmp").resolve()), "read_only": True}}
+        with (patch("shutil.which", return_value="rclone"),
+              patch.object(asyncio, "create_subprocess_exec", side_effect=OSError("fixture")) as spawn):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, "fixture"):
+                    await LocalVolumes(plans, False).__aenter__()
+        exclusions = [args[args.index("--exclude") + 1] for args, _ in spawn.call_args_list]
+        self.assertEqual(exclusions, [f"/{PRIVATE_ROOT.name}/**"] * 2)
+
     def test_mount_hook_respects_the_current_mount_at_the_target(self):
         with tempfile.TemporaryDirectory(prefix="volume target \r\v") as target:
             field = os.fsencode(target).replace(b" ", b"\\040")
@@ -175,7 +185,7 @@ class VolumeLifecycleTests(unittest.IsolatedAsyncioTestCase):
                     file = nfs.lookup(handle, target.name)["resok"]["object"]["data"]
                     for i, block in enumerate(blocks):
                         self.assertEqual(nfs.write(file, i * len(block), len(block), block, 2)["status"], 0)
-                control, = root.glob("oc-vol-*/*.sock")
+                _, control = exports.exports["out"]
                 stats = await asyncio.to_thread(rclone_rc, control, "core/stats")
                 self.assertLessEqual(stats["bytes"], 2 * sum(map(len, blocks)))
                 # A briefly unreachable RC socket must not discard queued NFS writes.
@@ -184,7 +194,7 @@ class VolumeLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(target.read_bytes(), "".join(blocks).encode())
 
         with tempfile.TemporaryDirectory(dir="/tmp") as root, patch(
-            "oncolab.volumes.TemporaryDirectory", lambda **opts: tempfile.TemporaryDirectory(**(opts | {"dir": root})),
+            "oncolab.volumes.PRIVATE_ROOT", Path(root) / "state",
         ):
             await check(Path(root))
 
@@ -192,9 +202,10 @@ class VolumeLifecycleTests(unittest.IsolatedAsyncioTestCase):
         rclone, env = await self.rclone_with_nfs()
 
         launcher = """
-import asyncio, os, signal, socket, sys, tempfile
+import asyncio, os, signal, socket, sys
+from pathlib import Path
 from oncolab import volumes
-volumes.TemporaryDirectory = lambda **opts: tempfile.TemporaryDirectory(**(opts | {"dir": sys.argv[1]}))
+volumes.PRIVATE_ROOT = Path(sys.argv[1]) / "state"
 async def main():
     async with volumes.LocalVolumes({"data": {"source": sys.argv[1], "read_only": True}}, False) as exports:
         port = exports.ports["data"]
@@ -215,7 +226,7 @@ asyncio.run(main())
                     await asyncio.sleep(.05)
                 self.fail("NFS export still accepts connections after its launcher exited")
             finally:
-                for control in Path(root).glob("oc-vol-*/*.sock"):
+                for control in Path(root).glob("state/*/*.sock"):
                     await run_command([rclone, "rc", "--unix-socket", str(control), "core/quit"],
                                    env=env, timeout=3)
 
