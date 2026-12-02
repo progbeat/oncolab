@@ -414,15 +414,13 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             drive = remote.DriveMounts(tmp)
             drive.rc = AsyncMock()
-            drive.start = AsyncMock()
+            drive.start = AsyncMock(return_value=None)
             drive.config.touch()
             drive.socket.touch()
             mounts = {f"mounts.{name}": {"target": str(Path(tmp).resolve() / name), "source": "demo:"+name,
                                          "read_only": read_only} for name, read_only in (("work", False), ("ref", True))}
             async def run(label, cmd):
-                if callable(cmd):
-                    await cmd()
-                return None
+                return await cmd()
             lifecycle = remote.Lifecycle()
             lifecycle.environment = {"HOME": "/profile/home", "PATH": "/profile/bin", "MODE": "shared",
                                      "RCLONE_RC_BASEURL": "/alt", "RCLONE_LOOPBACK": "true",
@@ -544,7 +542,7 @@ class ConditionalSetup(unittest.IsolatedAsyncioTestCase):
             with self.subTest(roots=roots):
                 lifecycle = remote.Lifecycle()
                 run = AsyncMock(return_value=subprocess.CompletedProcess([], 0))
-                run.reserve = run.setup_event = None
+                run.setup_event = None
                 plan = {"setup": setup, "setup_roots": roots}
                 self.assertEqual(await remote.setup_all(run, plan, None, lifecycle), 0)
                 self.assertEqual([call.args[0] for call in run.await_args_list], expected)
@@ -709,7 +707,7 @@ class CLI(unittest.TestCase):
             with (patch.object(remote, "command_result", new=AsyncMock(return_value=subprocess.CompletedProcess(
                        [], 23, b"", fault))), patch("sys.stderr", new_callable=io.StringIO) as stderr):
                 status = progress(lambda run: remote.setup_all(run, {"setup": {}, "mounts": {"mounts.test": {"target": "/mnt/test"}}, "debug": debug}, drive),
-                                  False, False, capture=True)
+                                  False, False)
             self.assertEqual(status, 23)
             self.assertIn("Preparing FUSE", stderr.getvalue())
             self.assertNotIn("private fixture", stderr.getvalue())

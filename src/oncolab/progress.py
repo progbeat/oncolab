@@ -7,7 +7,6 @@ must not decide whether a command ran or whether a VM was released.
 import sys
 
 from .diagnostics import diagnostic_bytes, diagnostic_bytes_async
-from .processes import command_result
 from .duration import format_duration
 
 ALLOCATING = "Creating Colab VM…"
@@ -73,12 +72,10 @@ class SetupTimeline:
             # than the observed completed ones. At a resolved join, the last
             # successful prerequisite determines readiness.
             outstanding = [key for key in keys if key not in self.ends]
-            if outstanding:
+            if outstanding or not keys:
                 return outstanding
-            success = [key for key in keys if self.ends[key][1] == 0]
-            return [max(success, key=lambda key: self.ends[key][0])] if success else []
+            return [max(keys, key=lambda key: self.ends[key][0])]
 
-        keep = set()
         todo = blockers(self.jobs)
         visited = set()
         while todo:
@@ -86,10 +83,8 @@ class SetupTimeline:
             if key in visited:
                 continue
             visited.add(key)
-            if key in self.ends and self.ends[key][1] == 0:
-                keep.add(key)
             todo.extend(blockers(self.jobs[key][1]))
-        return keep
+        return {key for key in visited if key in self.ends}
 
     def rows(self, timings):
         if self.started is None:
@@ -226,17 +221,16 @@ def setup_summary_socket(path):
                 os.unlink(path)
 
 
-async def progress_async(work, live, color, *, capture=False, labels=(), timed=True, idle=None, takeover=None,
+async def progress_async(work, live, color, *, labels=(), idle=None, takeover=None,
                          setup=False, timings=False, summary_path=None):
     import asyncio
     import os
     from contextlib import ExitStack, contextmanager, suppress
-    from inspect import iscoroutinefunction
     from time import monotonic
 
     # The remote runner receives this function and the duration formatter without their modules.
     refresh_interval = 0.1
-    timeline = SetupTimeline() if setup else None
+    timeline = SetupTimeline() if setup and (live or timings) else None
     with ExitStack() as outer, ExitStack() as stack:
         send_summary = outer.enter_context(contextmanager(setup_summary_socket)(summary_path)) if summary_path else None
         # The forwarded timing stream confirms that SSH entered the runner
@@ -265,6 +259,11 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
 
             planned_width = max((get_cwidth(label) for label in labels), default=1)
 
+            def reserve(label):
+                nonlocal planned_width
+                width = get_cwidth(label if isinstance(label, str) else label())
+                planned_width = max(planned_width, width)
+
             def clipped(value, width):
                 if get_cwidth(value) <= width:
                     return value
@@ -279,9 +278,7 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
 
             class ActiveLabel(Formatter):
                 def get_width(self, progress_bar):
-                    remaining = output.get_size().columns - 3
-                    if timed:
-                        remaining -= timer.get_width(progress_bar).preferred + 2
+                    remaining = output.get_size().columns - 5 - timer.get_width(progress_bar).preferred
                     return Dimension.exact(max(1, min(planned_width, remaining)))
 
                 def format(self, progress_bar, counter, width):
@@ -360,16 +357,13 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
                         application.before_render += self.clear_frame
                         application.after_render += self.finish_frame
                     self._preparation_app = application
-                    if timed:
-                        # ProgressBar's built-in title has a fixed one-row height.
-                        # Add a separate wrapping window without touching the
-                        # column layout or the height of the progress rows.
-                        details = ConditionalContainer(
-                            Window(FormattedTextControl(self.wrapped_detail),
-                                   dont_extend_height=True, wrap_lines=True),
-                            filter=Condition(lambda: bool(self.wrapped_detail())),
-                        )
-                        application.layout.container = HSplit([details, application.layout.container])
+                    # ProgressBar's built-in title has a fixed one-row height.
+                    details = ConditionalContainer(
+                        Window(FormattedTextControl(self.wrapped_detail),
+                               dont_extend_height=True, wrap_lines=True),
+                        filter=Condition(lambda: bool(self.wrapped_detail())),
+                    )
+                    application.layout.container = HSplit([details, application.layout.container])
 
                 @staticmethod
                 def clear_frame(app):
@@ -466,14 +460,13 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
             output.enable_cpr = False
             bar = PreparationBar(
                 formatters=[*([SetupLabel()] if setup else [Dots(), Text(" "), active_label]),
-                            *([Text("  "), timer, Details()] if timed else [])],
+                            Text("  "), timer, Details()],
                 style=Style.from_dict({"spinning-wheel": "ansigray", "label": "dim", "timer": "ansicyan",
                                        "retry-reason": "ansiyellow", "check": "ansigreen"} if color else {}),
                 input=keys, output=output,
             )
             if idle:
-                # Avoid a blank first frame while the remote event loop
-                # schedules tasks, and a blank gap between task groups.
+                # Show the handoff until the first setup event arrives.
                 waiting = ProgressBarCounter(bar, None, idle, False, None)
                 waiting.started = monotonic()
                 bar.counters.append(waiting)
@@ -481,35 +474,21 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
                 await takeover()
             stack.enter_context(bar)
 
-        def reserve(label):
-            if bar is not None:
-                nonlocal planned_width
-                width = get_cwidth(label if isinstance(label, str) else label())
-                planned_width = max(planned_width, width)
-
-        async def run(label, command, *, started_at=None):
+        async def run(label, command):
+            if bar is None or setup:
+                return await command()
             reserve(label)
-            counter = None
-            if bar is not None and not setup:
-                # Publish the counter only after its monotonic timestamp is
-                # initialized; the renderer runs in its own thread.
-                counter = ProgressBarCounter(bar, None, label, not idle, None)
-                counter.started = monotonic() if started_at is None else started_at
-                if idle and bar.counters == [waiting]:
-                    bar.counters[:] = [counter]
-                else:
-                    bar.counters.append(counter)
-                bar.invalidate()
+            # Publish the counter only after its monotonic timestamp is
+            # initialized; the renderer runs in its own thread.
+            counter = ProgressBarCounter(bar, None, label, remove_when_done=True)
+            counter.started = monotonic()
+            bar.counters.append(counter)
+            bar.invalidate()
             try:
-                if iscoroutinefunction(command):
-                    return await command()
-                return await command_result(command, capture=capture or live)
+                return await command()
             finally:
-                if counter is not None:
-                    counter.done = True
-                    if idle:
-                        bar.counters[:] = [c for c in bar.counters if c is not counter] or [waiting]
-                    bar.invalidate()
+                counter.done = True
+                bar.invalidate()
 
         def setup_event(kind, *fields):
             timeline.event(kind, *fields)
@@ -528,9 +507,8 @@ async def progress_async(work, live, color, *, capture=False, labels=(), timed=T
                 bar.counters[:] = counters
                 bar.invalidate()
 
-        run.reserve = reserve
         run.invalidate = bar.invalidate if bar else None
-        if setup:
+        if timeline is not None:
             run.setup_event = setup_event
         result = await work(run)
         stack.close()
@@ -549,6 +527,5 @@ def progress(*args, **kwargs):
     return asyncio.run(progress_async(*args, **kwargs))
 
 
-async def run_step(label, command, live, color, *, labels=(), timed=True, started_at=None):
-    return await progress_async(lambda run: run(label, command, started_at=started_at),
-                                live, color, labels=labels, timed=timed)
+async def run_step(label, command, live, color, *, labels=()):
+    return await progress_async(lambda run: run(label, command), live, color, labels=labels)

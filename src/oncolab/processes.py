@@ -43,10 +43,10 @@ async def finish_spawn(awaitable, own):
     return child
 
 
-async def command_result(argv, env=None, stdin=asyncio.subprocess.DEVNULL, *, timeout=None, capture=True):
+async def command_result(argv, env=None, stdin=asyncio.subprocess.DEVNULL, *, timeout=None):
     # Own the capture transports so cancellation does not wait for EOF
     # from an escaped descendant that inherited the command's output.
-    output = asyncio.subprocess.PIPE if capture else None
+    output = asyncio.subprocess.PIPE
     proc = transport = None
 
     def own(channel):

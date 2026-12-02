@@ -273,8 +273,7 @@ class Lifecycle:
             self.inherited_environment[f"ONCOLAB_MOUNT_{var}"] = mount["target"]
         if work := mounts.get("mounts.work"):
             self.inherited_environment["COLAB_DRIVE"] = work["target"]
-        self.setup_environment = expand_profile_env(profile, self.inherited_environment)
-        self.environment = self.inherited_environment | self.setup_environment
+        self.environment = self.inherited_environment | expand_profile_env(profile, self.inherited_environment)
 
     async def write_setup_output(self, data):
         if self.setup_output is not None:
@@ -285,7 +284,7 @@ class Lifecycle:
     async def flush_setup_output(self):
         deferred, self.setup_output = self.setup_output, None
         for data in deferred or ():
-            await self.diagnostics.write_async(data if isinstance(data, bytes) else (data + "\n").encode())
+            await self.write_setup_output(data)
 
     async def prepare(self, run, plan, drive):
         setup_event = getattr(run, "setup_event", None)
@@ -332,17 +331,34 @@ class Lifecycle:
                 await asyncio.gather(*tasks, return_exceptions=True)
         raise RuntimeError(f"{step['description']} exited before readiness (exit {service.returncode})")
 
+    async def run_step(self, name, step, plan):
+        if archive := step.get("archive"):
+            result = await receive_files(plan, archive)
+            if result.returncode:
+                return result
+
+        async def launch(stdin=DEVNULL):
+            if "start" in step:
+                await self.start(name, step, stdin)
+            elif argv := step.get("argv"):
+                return await command_result(argv, self.environment, stdin)
+
+        if "input" in step:
+            async with file_stream(plan, step["input"]) as stream:
+                return await launch(stream)
+        return await launch()
+
     def check_services(self):
         for name, service in self.services.items():
             if service.returncode is not None:
-                raise RuntimeError(f"{self.nodes[name][0]['description']} exited before the main command")
+                raise RuntimeError(f"{self.nodes[name]['description']} exited before the main command")
 
     async def cleanup(self, drive, *, run_hook=None):
         run_hook = run_hook or partial(run_teardown, spool=None)
         for name in reversed(self.nodes):
             if name not in self.began:
                 continue
-            step, _ = self.nodes[name]
+            step = self.nodes[name]
             try:
                 if hook := step.get("teardown"):
                     if not await run_hook(hook, self.environment):
@@ -446,12 +462,9 @@ async def schedule_setup(jobs, run, plan, drive, lifecycle, report):
         step = step if step is not None else {}
         if "description" not in step:
             step = {**step, "description": description}
-        lifecycle.nodes[name] = (step, dependencies)
+        lifecycle.nodes[name] = step
         if setup_event:
             setup_event("setup-job", name, description, dependencies)
-        reserve = getattr(run, "reserve", None)
-        if reserve is not None:
-            reserve(description)
 
         async def execute():
             await asyncio.gather(*(tasks[dep] for dep in dependencies))
@@ -545,9 +558,7 @@ async def schedule_setup(jobs, run, plan, drive, lifecycle, report):
         for name in cli_mounts:
             mount = plan["mounts"][name]
 
-            async def attach(mount=mount):
-                await drive.attach(mount)
-            submit(name, f"Mounting {name.removeprefix('mounts.')}…", attach, "rcd",
+            submit(name, f"Mounting {name.removeprefix('mounts.')}…", partial(drive.attach, mount), "rcd",
                    step={"mount_target": mount["target"]})
             drive_tasks.append(name)
 
@@ -566,31 +577,12 @@ async def schedule_setup(jobs, run, plan, drive, lifecycle, report):
         if mount_key := step.get("mount"):
             mount = plan["mounts"][mount_key]
 
-            async def command(mount=mount):
-                await drive.attach(mount)
-
+            command = partial(drive.attach, mount)
             dependencies.append("rcd")
             drive_tasks.append(key)
             step = {**step, "mount_target": mount["target"]}
-        elif lifecycle.environment is not None or {"archive", "input", "start"} & step.keys():
-            async def command(step=step, key=key):
-                if archive := step.get("archive"):
-                    result = await receive_files(plan, archive)
-                    if result.returncode:
-                        return result
-
-                async def launch(stdin=DEVNULL):
-                    if "start" in step:
-                        await lifecycle.start(key, step, stdin)
-                    elif argv := step.get("argv"):
-                        return await command_result(argv, lifecycle.environment, stdin)
-
-                if "input" in step:
-                    async with file_stream(plan, step["input"]) as stream:
-                        return await launch(stream)
-                return await launch()
         else:
-            command = step.get("argv", lambda: None)
+            command = partial(lifecycle.run_step, key, step, plan)
         submit(key, step["description"], command, *dependencies, step=step)
 
     # Sealing the config can finish after an unrelated setup job. Model it
@@ -676,7 +668,7 @@ async def run_remote():
             try:
                 status = await progress_async(
                     lambda run: lifecycle.prepare(run, plan, drive), live, _ONCOLAB_COLOR,
-                    capture=True, idle=handoff or plan.get("terminal_idle"), takeover=partial(takeover, False), setup=True,
+                    idle=handoff or plan.get("terminal_idle"), takeover=partial(takeover, False), setup=True,
                     timings=plan.get("timings", False), summary_path=plan.get("summary_path"), **options,
                 )
             finally:

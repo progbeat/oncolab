@@ -96,8 +96,7 @@ run = ["echo", ""]
 
 
 async def run(_, command):
-    if callable(command):
-        return await command()
+    return await command()
 
 
 class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
