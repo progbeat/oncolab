@@ -80,7 +80,8 @@ a mounted directory. Setup jobs without a dependency can run concurrently
 with mounting; the command starts after setup succeeds.
 
 Local volumes require rclone 1.76.0 or newer with NFS support. Writable
-volumes use a temporary rclone cache for the session. Save or verify any
+volumes use a temporary rclone cache for the session. Local NFS exports stop
+when the launcher exits, including if it is killed. Save or verify any
 important results at their destination while the VM is still running.
 An interrupted session can lose pending writes.
 

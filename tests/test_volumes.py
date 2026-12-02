@@ -1,8 +1,15 @@
 import asyncio
+import errno
 import io
 import json
+import os
+import shutil
+import signal
+import socket
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from threading import Event
@@ -83,6 +90,43 @@ teardown = ["true"]
 
 
 class VolumeLifecycleTests(unittest.TestCase):
+    def test_local_export_closes_when_launcher_is_killed(self):
+        rclone = shutil.which("rclone")
+        if not rclone:
+            self.skipTest("requires rclone with NFS support")
+        env = {key: value for key, value in os.environ.items() if not key.startswith("RCLONE_")}
+        types = subprocess.run([rclone, "rc", "--loopback", "serve/types"], env=env, capture_output=True)
+        if types.returncode or "nfs" not in json.loads(types.stdout)["types"]:
+            self.skipTest("requires rclone with NFS support")
+
+        launcher = """
+import asyncio, os, signal, socket, sys, tempfile
+from oncolab import volumes
+volumes.TemporaryDirectory = lambda **opts: tempfile.TemporaryDirectory(**(opts | {"dir": sys.argv[1]}))
+async def main():
+    async with volumes.LocalVolumes({"data": {"source": sys.argv[1], "read_only": True}}, False) as exports:
+        port = exports.ports["data"]
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            print(port, flush=True)
+        os.kill(os.getpid(), signal.SIGKILL)
+asyncio.run(main())
+"""
+        with tempfile.TemporaryDirectory(dir="/tmp") as root:
+            try:
+                owner = subprocess.run([sys.executable, "-c", launcher, root], capture_output=True, timeout=12)
+                self.assertEqual(owner.returncode, -signal.SIGKILL, owner.stderr)
+                for _ in range(60):
+                    with socket.socket() as client:
+                        client.settimeout(.5)
+                        if client.connect_ex(("127.0.0.1", int(owner.stdout))) == errno.ECONNREFUSED:
+                            return
+                    time.sleep(.05)
+                self.fail("NFS export still accepts connections after its launcher exited")
+            finally:
+                for control in Path(root).glob("oc-vol-*/*.sock"):
+                    subprocess.run([rclone, "rc", "--unix-socket", str(control), "core/quit"],
+                                   env=env, capture_output=True, timeout=3)
+
     def test_wiring_creates_ordinary_tasks_after_opening_reverse_ports(self):
         local = LocalVolumes({"data": {"target": "/mnt/data", "read_only": False}}, False)
         local.ports = {"data": 9000}
