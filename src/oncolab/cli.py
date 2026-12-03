@@ -121,7 +121,7 @@ MUX_STATUS = ("-o", "IgnoreUnknown=LogVerbose",
               "-o", "LogVerbose=*:mux_client_request_session():*,*:muxclient():*")
 
 
-# File contents and runtime environment values travel via SSH stdin, not argv.
+# Private bootstrap files travel via SSH stdin.
 STAGE = """import base64, json, os, sys
 from pathlib import Path
 os.umask(0o077)
@@ -609,6 +609,13 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         for source, target, _ in entries:
             if target == "-":
                 step["input"] = transfers.input_file(source)
+    has_archives = "archive" in config or any("archive" in step for step in config["setup"].values())
+    drive_key = ""
+    if rclone_ini is not None:
+        data = rclone_ini.encode() if isinstance(rclone_ini, str) else rclone_ini
+        drive_key = secrets.token_hex(24)
+        transfers.sources[drive_key] = data
+        config["drive_config_size"] = len(data)
     if transfers.sources:
         config["copy_socket"] = drive_stage + "-copies.sock"
     remote = pack_runner(remote)
@@ -620,9 +627,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         config.update(has_argv=True, entrypoint=[])
         command = ()
     staging = {}
-    if rclone_ini is not None:
-        staging[drive_stage] = {"rclone.conf": rclone_ini}
-    if has_env or has_argv or transfers.sources or volumes:
+    if has_env or has_argv or has_archives or volumes:
         config["jobdir"] = jobdir
         staging[jobdir] = {}
         if has_env:
@@ -630,7 +635,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             staging[jobdir]["env.json"] = json.dumps([env, command_env, profile_command_env])
         if has_argv:
             staging[jobdir]["argv.json"] = json.dumps(argv)
-        if transfers.sources:
+        if has_archives:
             staging[jobdir]["copy.py"] = files("oncolab").joinpath("copy.py").read_text()
         if volumes:
             staging[jobdir]["volume_hook.py"] = files("oncolab").joinpath("volume_hook.py").read_text()
@@ -700,9 +705,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     pass
         if terminal_connect:
             connect_options.extend(("-o", "BatchMode=yes"))
-        pending = [f"{directory}/{file}" for directory, file in
-                   ((drive_stage, "rclone.conf"), (jobdir, "env.json"), (jobdir, "argv.json"))
-                   if file in staging.get(directory, {})]
+        pending = [f"{jobdir}/{file}" for file in ("env.json", "argv.json") if file in staging.get(jobdir, {})]
+        if drive_key:
+            pending.append(f"{drive_stage}/request")
         connected_at = None
 
         async def close_master():
@@ -718,9 +723,14 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
 
         # Check the runner prerequisite on the authenticated master. Private
         # files go over its mux channel after the local setup phase begins.
-        missing_uv = b"oncolab-stage: MissingUV"
         # The remote shell answering this probe proves that SSH connected.
-        check_uv = "command -v uv >/dev/null 2>&1 || echo " + shlex.quote(missing_uv.decode())
+        probe = "command -v uv >/dev/null 2>&1 || { echo 'oncolab-stage: MissingUV'; exit; }"
+
+        if drive_key:
+            # Keep the one-use credential for the file forward off both argv and
+            # the payload's stdin. This uses the existing connection probe.
+            probe += (f"; (umask 077 && mkdir {drive_stage} && cat > {drive_stage}/request)"
+                      " || echo 'oncolab-stage: DriveConfig'")
 
         async def bootstrap(options, command, data=b""):
             result = await bootstrap_ssh([*ssh, *options, ssh_host, command], data)
@@ -732,14 +742,14 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             nonlocal connected_at
             resources.push_async_callback(lambda: finish_cleanup(close_master()))
             try:
-                return await bootstrap(connect_options, check_uv)
+                return await bootstrap(connect_options, probe, drive_key.encode("ascii"))
             finally:
                 connected_at = monotonic()
                 on_connect_end(connected_at)
 
         async def setup_and_launch(run):
-            if missing_uv in (connected.stdout or b"").splitlines():
-                raise SSHBootstrapError(127, missing_uv)
+            if error := staging_error((connected.stdout or b"").decode(errors="replace")):
+                raise SSHBootstrapError(127 if error[1] == "MissingUV" else 1, error[0].encode())
             if staged_input:
                 staged = await bootstrap(("-T", *MUX_ONLY), shlex.join(["python3", "-c", STAGE]), staged_input)
                 if staged.returncode:

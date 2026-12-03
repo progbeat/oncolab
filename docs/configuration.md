@@ -456,8 +456,10 @@ Changing only `HOME` does not change the UID.
   Use a separately authorized read-only remote if the credential must be
   read-only. Use a trusted VM and trusted setup; avoid credentials in TOML,
   command arguments, or setup commands.
-- The entire selected config travels byte for byte over SSH stdin and is
-  staged in a private RAM-backed directory. Use a dedicated config and do
+- The VM receives the entire selected config over the SSH file forward using a
+  one-use key delivered privately at connection. The config is written in a
+  private RAM-backed directory. Receipt runs alongside independent setup jobs.
+  The Drive daemon waits for the complete file and its installers. Use a dedicated config and do
   not include credentials that should not be sent to the VM. After mounting,
   rclone's config save path is
   set to `/dev/null`, and the staging directory is removed before the

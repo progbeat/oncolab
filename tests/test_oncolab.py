@@ -287,24 +287,15 @@ class Teardown(unittest.TestCase):
             root = Path(tmp)
             stage = root / "secret-stage"
             stage.mkdir(mode=0o700)
-            pending = stage / "rclone.conf"
-            pending.write_bytes(b"unrelated private sections")
+            (stage / "request").write_text("private ticket")
             workdir = root / "regular-file"
             workdir.touch()
-            plan = {"workdir": str(workdir), "mounts": {
-                "mounts.work": {"target": "/mnt/work"}}}
+            plan = {"workdir": str(workdir), "mounts": {"mounts.work": {"target": "/mnt/work"}}}
             argv = ["remote.py", str(stage), "0", json.dumps(plan), "unused"]
-            real_enter = remote.enter_workdir
-
-            def enter(config):
-                self.assertFalse(pending.exists())
-                self.assertEqual((stage / "active.conf").read_bytes(), b"unrelated private sections")
-                real_enter(config)
-
-            with (patch("sys.argv", argv), patch.dict(os.environ),
-                  patch.object(remote, "enter_workdir", side_effect=enter),
+            with (patch("sys.argv", argv), patch.dict(os.environ), patch.object(remote, "start_payload") as payload,
                   patch("sys.stderr", new_callable=io.StringIO)):
                 self.assertEqual(remote.main(), 1)
+            payload.assert_not_called()
             self.assertFalse(stage.exists())
 
 
@@ -340,7 +331,7 @@ class Teardown(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp) / "drive"
             stage.mkdir(mode=0o700)
-            (stage / "rclone.conf").touch()
+            (stage / "request").write_text("unused ticket")
             plan = {
                 "workdir": tmp, "entrypoint": [], "setup_roots": ["cached"],
                 "mounts": {"mounts.work": {"target": "/mnt/work"}},
@@ -418,13 +409,24 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
             drive = remote.DriveMounts(tmp)
             drive.rc = AsyncMock()
             drive.start = AsyncMock(return_value=None)
-            drive.config.touch()
+            config_started = asyncio.Event()
+            independent = {label: asyncio.Event() for label in ("Preparing FUSE…", "Preparing rclone…", "Git")}
+            async def receive(_):
+                config_started.set()
+                await asyncio.gather(*(job.wait() for job in independent.values()))
+                drive.start.assert_not_awaited()
+                drive.config.touch()
+            drive.receive_config = receive
             drive.socket.touch()
             mounts = {f"mounts.{name}": {"target": str(Path(tmp).resolve() / name), "source": "demo:"+name,
                                          "read_only": read_only} for name, read_only in (("work", False), ("ref", True))}
             async def run(label, cmd):
+                if label in independent:
+                    independent[label].set()
+                    await config_started.wait()
                 return await cmd()
             lifecycle = remote.Lifecycle()
+            lifecycle.run_step = AsyncMock(return_value=None)
             lifecycle.environment = {"HOME": "/profile/home", "PATH": "/profile/bin", "MODE": "shared",
                                      "RCLONE_RC_BASEURL": "/alt", "RCLONE_LOOPBACK": "true",
                                      "RCLONE_URL": "https://example.invalid/", "RCLONE_DRIVE_SCOPE": "drive.readonly"}
@@ -433,7 +435,8 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
             with (patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
                   patch.object(remote, "command_result", new_callable=AsyncMock) as install):
                 install.return_value = subprocess.CompletedProcess([], 0)
-                status = await remote.setup_all(run, {"mounts": mounts, "setup": {}}, drive, lifecycle)
+                plan = {"mounts": mounts, "setup": {"git": {"description": "Git", "needs": [], "argv": ["git"]}}}
+                status = await asyncio.wait_for(remote.setup_all(run, plan, drive, lifecycle), 2)
             self.assertEqual(status, 0)
             self.assertCountEqual([call.args[0][-1] for call in install.await_args_list],
                                   [remote.FUSE, remote.RCLONE])
@@ -595,7 +598,7 @@ run = "true"
             attaching.set()
             await finish_attach.wait()
 
-        drive = Mock(start=AsyncMock(return_value=None), attach=AsyncMock(side_effect=attach))
+        drive = Mock(receive_config=AsyncMock(return_value=None), start=AsyncMock(return_value=None), attach=AsyncMock(side_effect=attach))
         drive.socket.exists.return_value = False
 
         async def run(description, command):
@@ -681,7 +684,7 @@ run = "true"
             fixture = plan
             drive = None
             if with_drive:
-                drive = Mock(start=AsyncMock(return_value=None), attach=AsyncMock(return_value=None))
+                drive = Mock(receive_config=AsyncMock(return_value=None), start=AsyncMock(return_value=None), attach=AsyncMock(return_value=None))
                 drive.socket.exists.return_value = False
             else:
                 fixture = {"setup": {k: v for k, v in plan["setup"].items() if k.startswith("std:")}}
@@ -712,7 +715,7 @@ class CLI(unittest.IsolatedAsyncioTestCase):
 
         fault = b'Traceback (most recent call last):\n  File "/fixture/install.py", line 9, in build\nRuntimeError: private fixture'
         for debug in (False, True):
-            drive = Mock()
+            drive = Mock(receive_config=AsyncMock(return_value=None))
             drive.socket.exists.return_value = False
             with (patch.object(remote, "command_result", new=AsyncMock(return_value=subprocess.CompletedProcess(
                        [], 23, b"", fault))), patch("sys.stderr", new_callable=io.StringIO) as stderr):
@@ -775,7 +778,7 @@ target = "/mnt/work"
                     if kwargs.get("input"):
                         staged = json.loads(kwargs["input"])
                         self.assertEqual(sorted(file for files in staged.values() for file in files),
-                                         ["env.json", "rclone.conf"])
+                                         ["env.json"])
                         operations.append([f"{directory}/{file}" for directory, files in staged.items()
                                            for file in files])
                     elif "-M" in argv:
@@ -795,7 +798,7 @@ target = "/mnt/work"
                       patch.object(cli, "ssh_cleanup", side_effect=lambda argv, **kw: run(argv, **kw).returncode), patch.object(cli, "call_with_upload", return_value=255),
                       patch("sys.stderr", new_callable=io.StringIO) as stderr):
                     result = asyncio.run(cli.run_session("failed-session", {"setup": {}, "env": {"TEST_SECRET": "fixture"}},
-                                             b"private", None,
+                                             None, None,
                                              ["true"], False, False, False, Event()))
                 self.assertEqual(result, 255)
                 self.assertEqual(operations[1:], ["recover", "close"])
@@ -860,7 +863,7 @@ target = "/mnt/work"
                     self.assertNotIn("Traceback", stderr.getvalue())
                     allocate.assert_not_called()
 
-    def test_whole_default_rclone_config_uses_only_private_bootstrap_stdin(self):
+    def test_whole_default_rclone_config_uses_one_private_request(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             profile, config_file = root / "profile.toml", root / "rclone/rclone.conf"
@@ -871,40 +874,46 @@ target = "/mnt/work"
             profile.touch()
             args = ["oncolab", "--config", str(profile), "--mount", "source=first:two:three,target=/mnt/a",
                     "--mount", "source=second:,target=/mnt/b,readonly", "--", "true"]
-            bootstrap = []
+            stage = root / "private"
+            ticket = forward = None
 
-            def run(argv, **kwargs):
-                self.assertFalse(argv[-1].startswith("rm "))
+            async def connect(argv, data):
+                nonlocal ticket, forward
+                self.assertIn("-M", argv, "Drive alone must not need a staging SSH session")
+                remote_socket, forward = argv[argv.index("-R") + 1].split(":")
+                remote_dir = remote_socket.removesuffix("-copies.sock")
                 self.assertNotIn("SECRET_FIXTURE", repr(argv))
-                self.assertNotIn(base64.b64encode(raw).decode("ascii"), repr(argv))
-                if staged := kwargs.get("input"):
-                    bootstrap.append(staged)
-                return subprocess.CompletedProcess(argv, 0)
+                self.assertNotIn(raw, data)
+                ticket = data
+                return await run_command(["/bin/sh", "-c", argv[-1].replace(remote_dir, str(stage))], input=data)
+
+            async def payload(argv, *_args, **_kwargs):
+                self.assertNotIn(ticket.decode(), repr(argv))
+                self.assertNotIn(base64.b64encode(raw).decode(), repr(argv))
+                plan = json.loads(shlex.split(argv[-1])[-2])
+                plan["copy_socket"] = forward
+                self.assertEqual(stage.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((stage / "request").stat().st_mode & 0o777, 0o600)
+                drive = remote.DriveMounts(stage)
+                await drive.receive_config(plan)
+                self.assertEqual(drive.config.read_bytes(), raw)
+                self.assertEqual(drive.config.stat().st_mode & 0o777, 0o600)
+                self.assertFalse((stage / "request").exists())
+                reader, writer = await asyncio.open_unix_connection(forward)
+                writer.write(ticket + b"\n")
+                self.assertEqual(await reader.read(), b"")
+                writer.close()
+                await writer.wait_closed()
+                return 0
 
             with (patch("sys.argv", args), patch.object(cli, "allocate", return_value=("test-session", 0)),
-                  patch.dict(os.environ, {"HOME": tmp, "XDG_CONFIG_HOME": tmp},
-                             clear=True),
+                  patch.dict(os.environ, {"HOME": tmp, "XDG_CONFIG_HOME": tmp, "PATH": os.environ["PATH"]}, clear=True),
                   patch("oncolab.config.which", return_value=None),
                   patch.object(cli, "ssh_options", return_value=(["colab"], [], None)),
-                  patch.object(cli, "bootstrap_ssh", side_effect=lambda argv, data: run(argv, input=data)),
-                  patch.object(cli, "ssh_cleanup", side_effect=lambda argv, **kw: run(argv, **kw).returncode),
-                  patch.object(cli, "call_with_upload", side_effect=lambda argv, *_args, **_kwargs: run(argv).returncode),
-                  patch("sys.stderr", new_callable=io.StringIO) as stderr):
-                self.assertEqual(cli.main(), 0)
+                  patch.object(cli, "bootstrap_ssh", side_effect=connect), patch.object(cli, "ssh_cleanup", return_value=0),
+                  patch.object(cli, "call_with_upload", side_effect=payload), patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                self.assertEqual(cli.main(), 0, stderr.getvalue())
             self.assertNotIn("SECRET_FIXTURE", stderr.getvalue())
-            [envelope] = bootstrap
-            [(directory, files)] = json.loads(envelope).items()
-            self.assertTrue(directory.startswith("/dev/shm/oncolab-"))
-            target = root / "private"
-            abandoned = root / "abandoned"
-            abandoned.write_bytes(raw)
-            asyncio.run(run_command([sys.executable, "-c", cli.STAGE],
-                           input=json.dumps([[str(abandoned)], {str(target): files}]).encode(), check=True))
-            self.assertFalse(abandoned.exists())
-            staged = target / "rclone.conf"
-            self.assertEqual(staged.read_bytes(), raw)
-            self.assertEqual(staged.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(target.stat().st_mode & 0o777, 0o700)
 
     def test_ssh_failure_reports_the_observed_status_without_replaying_proxy_output(self):
         for status, diagnostic, reason in (

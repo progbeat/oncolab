@@ -54,7 +54,7 @@ class FileTransfers:
     async def send(self, stream):
         child = None
         try:
-            # A request is one numeric source ID and a newline. The rest of
+            # A request is one source ID and a newline. The rest of
             # the socket is the producer's stdout, with native backpressure.
             key = b""
             while not key.endswith(b"\n"):
@@ -64,7 +64,15 @@ class FileTransfers:
                 key += block
                 if len(key) > 64:
                     raise ValueError("Invalid copy request")
-            argv = self.sources[key.decode("ascii").strip()]
+            key = key.decode("ascii").strip()
+            source = self.sources.get(key)
+            if source is None:
+                return
+            if isinstance(source, bytes):
+                del self.sources[key]
+                await asyncio.get_running_loop().sock_sendall(stream, source)
+                return
+            argv = source
             stream.setblocking(True)
 
             def own(proc):

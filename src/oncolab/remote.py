@@ -177,6 +177,23 @@ class DriveMounts:
         self.server = None
         self.environment = None
 
+    async def receive_config(self, plan):
+        ticket = self.directory / "request"
+        key = ticket.read_text("ascii")
+        ticket.unlink()
+        async with file_stream(plan, key) as stream:
+            stream.setblocking(False)
+            remaining = plan["drive_config_size"]
+            fd = os.open(self.config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as config:
+                while block := await asyncio.get_running_loop().sock_recv(stream, 65536):
+                    remaining -= len(block)
+                    if remaining < 0:
+                        break
+                    config.write(block)
+        if remaining:
+            raise RuntimeError("Incomplete Drive configuration transfer")
+
     async def rc(self, method, **parameters):
         command = ["rclone", "--config", "/dev/null", "rc", "--unix-socket", str(self.socket),
                    method, "--json", json.dumps(parameters)]
@@ -576,8 +593,9 @@ async def schedule_setup(jobs, run, plan, drive, lifecycle, report):
 
     if use_drive:
         drive.environment = installer_environment
-        submit("rcd", "Starting Drive mounts…", drive.start, "fuse", "rclone")
-        drive_tasks.extend(("fuse", "rclone", "rcd"))
+        submit("drive-config", "Receiving Drive config…", partial(drive.receive_config, plan))
+        submit("rcd", "Starting Drive mounts…", drive.start, "fuse", "rclone", "drive-config")
+        drive_tasks.append("rcd")
         for name in cli_mounts:
             mount = plan["mounts"][name]
 
@@ -721,7 +739,6 @@ async def run_remote():
                         path = Path(directory)
                         check_private_dir(path)
                         drive = DriveMounts(directory)
-                        (path / "rclone.conf").rename(drive.config)
                     if jobdir:
                         check_private_dir(jobdir)
                         if plan.get("has_env"):
