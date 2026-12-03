@@ -143,7 +143,7 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
                 env.update(TEST_UV_MISSING="1", TEST_RELEASE_MARKER=str(released), TEST_RELEASE_STATUS="21")
             if bad_workdir:
                 work.touch()
-            result = await run_command([executable, *(["--timings"] if bad_workdir or runner_killed or broken_interpreter else []), "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",
+            result = await run_command([executable, *(["--timings"] if bad_workdir or runner_killed or broken_interpreter or missing_uv else []), "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",
                                      "sh", "-ec", 'test "$VALUE" = override; test "$SHARED" = profile; test -z "$(find "$FAKE_RAM" -name "*env.json")"; test -z "$(find "$FAKE_RAM" -name "*argv.json")"; test "${#1}" = "${2:-0}"; cat',
                                      *(["fixture", "p" * 60_000, "60000"] if large else [])],
                                     env=env, input="main stdin\n", text=True, timeout=20)
@@ -171,6 +171,8 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
                 return
             if missing_uv:
                 self.assertEqual(result.returncode, 127)
+                self.assertIn("✓ Connecting via SSH…", result.stderr)
+                self.assertRegex(result.stderr, r"✗ Setting up… +\d+\.\ds\n  ✗ Starting remote setup… +\d+\.\ds")
                 self.assertIn("[Setup could not start] uv is not available", result.stderr)
                 self.assertIn("[VM release unconfirmed]", result.stderr)
                 self.assertIn("VM 'fixture-vm'", result.stderr)

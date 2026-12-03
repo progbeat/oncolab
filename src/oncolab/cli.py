@@ -720,8 +720,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
 
         # Check the runner prerequisite on the authenticated master. Private
         # files go over its mux channel after the local setup phase begins.
-        missing_uv = shlex.join(["printf", "%s\n", "oncolab-stage: MissingUV"])
-        check_uv = f"command -v uv >/dev/null 2>&1 || {{ {missing_uv} >&2; exit 127; }}"
+        missing_uv = b"oncolab-stage: MissingUV"
+        # The remote shell answering this probe proves that SSH connected.
+        check_uv = "command -v uv >/dev/null 2>&1 || echo " + shlex.quote(missing_uv.decode())
 
         async def bootstrap(options, command, data=b""):
             result = await bootstrap_ssh([*ssh, *options, ssh_host, command], data)
@@ -739,6 +740,8 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 on_connect_end(connected_at)
 
         async def setup_and_launch(run):
+            if missing_uv in (connected.stdout or b"").splitlines():
+                raise SSHBootstrapError(127, missing_uv)
             if staged_input:
                 staged = await bootstrap(("-T", *MUX_ONLY), shlex.join(["python3", "-c", STAGE]), staged_input)
                 if staged.returncode:
