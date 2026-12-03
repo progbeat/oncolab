@@ -204,6 +204,7 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status, 1)
         self.assertIn("Service exited before the main command", stderr.getvalue())
         self.assertIn("✓ Service", summaries[0])
+        self.assertIn("✗ Setting up…", summaries[1])
         self.assertIn("✗ Service", summaries[1])
         payload.assert_not_called()
 

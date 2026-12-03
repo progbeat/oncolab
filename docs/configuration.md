@@ -45,7 +45,7 @@ Use `--timings` to retain completed phases on stderr. Successful setup shows
 the dependency chain that determined its duration. A failed setup retains
 each failed step and its critical prerequisites. Failed rows show ✗ and the elapsed time.
 If a service exits after its readiness line was printed but before the command starts,
-a subsequent ✗ records the exit. A failed preflight predicate shows the step description
+the final ✗ rows mark both the service and `Setting up…` as failed. A failed preflight predicate shows the step description
 with `(skip_if)` and the time spent checking it.
 Command output is unchanged. Setup commands show captured output on failure,
 service and readiness output stays quiet, and teardown output goes to stderr.

@@ -661,7 +661,7 @@ async def setup_events(path):
     async def run(_description, command):
         return await command()
 
-    pending = None
+    pending = False
 
     def emit(kind, *fields):
         nonlocal pending
@@ -685,7 +685,7 @@ async def setup_events(path):
     try:
         yield run, flush
     except Exception:
-        if writer is not None and pending is None:
+        if writer is not None:
             emit("setup-finish", time.monotonic(), 1)
         await flush()
         raise
