@@ -3,6 +3,7 @@ import errno
 import fcntl
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -97,6 +98,17 @@ if mode := os.environ.get("TEST_SERIAL_RETRY"):
         raise SystemExit(255)
     print("done")
     raise SystemExit(0)
+parts = shlex.split(argv[-1])
+if parts[:2] == ["python3", "-c"]:
+    if os.environ.get("TEST_STAGE_INTERRUPT"):
+        attempts = Path(os.environ["XDG_CONFIG_HOME"]) / "stage-attempted"
+        if attempts.exists():
+            raise SystemExit(0)
+        attempts.touch()
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGINT)
+    time.sleep(.45)
+    os.execv(sys.executable, [sys.executable, *parts[1:]])
 if "-T" in argv:
     if os.environ.get("TEST_PAYLOAD_HANG"):
         Path(argv[argv.index("-E") + 1]).write_text("debug2: mux_client_request_session: master session id: 2")
@@ -123,27 +135,40 @@ if "-T" in argv:
     sys.stdout.buffer.write(sys.stdin.buffer.read())
     raise SystemExit(0)
 assert "-t" in argv and os.isatty(0)
+if os.environ.get("TEST_FULL_TTY"):
+    os.write(1, b"Z" * 8192)
+    raise SystemExit(7)
+os.environ["SSH_TTY"] = os.ttyname(0)
 root = Path(os.environ["XDG_CONFIG_HOME"])
+if os.environ.get("TEST_PRETYPED"):
+    import termios, tty
+    time.sleep(.15)  # OpenSSH negotiates the terminal before it switches to raw mode.
+    tty.setraw(0, termios.TCSANOW)
+if os.environ.get("TEST_NO_EVENTS"):
+    import termios, tty
+    tty.setraw(0, termios.TCSANOW)
+    (root / "ssh-raw-ready").touch()
+if os.environ.get("TEST_TTY_TIMINGS") or os.environ.get("TEST_SSH_AUTH_PROMPT"):
+    (root / "ssh-preparing").touch()
+    time.sleep(.65)  # Connected, but the runner has not sent its first event.
+if os.environ.get("TEST_SSH_ESCAPE"):
+    print("LOGIN_PROMPT ", end="", flush=True)
+    assert sys.stdin.readline() == "~.\n"
+    raise SystemExit(255)
 if os.environ.get("TEST_BEFORE_RUNNER_INTERRUPT"):
     (root / "ssh-started").touch()
     time.sleep(30)
 if os.environ.get("TEST_TTY_START_FAILURE"):
     print("oops", file=sys.stderr)
     raise SystemExit(7)
-if os.environ.get("TEST_TTY_RAW_OUTPUT"):
-    import termios, tty
-    original = termios.tcgetattr(0)
-    try:
-        tty.setraw(0)
-        os.write(1, b"RAW_FIRST\r\nRAW_LAST\r\n")
-    finally:
-        termios.tcsetattr(0, termios.TCSANOW, original)
-    raise SystemExit(19)
-parts = shlex.split(argv[-1])
+if os.environ.get("TEST_TTY_TIMINGS"):
+    print("SSH_STARTUP_BANNER", flush=True)
 assert parts[-1] == "arg with $ and spaces"
 source, stage, color, plan, *_ = parts[5:]
 config = json.loads(plan)
 config["workdir"] = str(root)
+if os.environ.get("TEST_NO_EVENTS") and "progress_socket" in config:
+    config["progress_socket"] = "missing.sock"
 if config.get("progress_socket"):
     config["progress_socket"] = str(root / Path(config["progress_socket"]).name)
 if os.environ.get("TEST_TTY_SETUP_FAILURE"):
@@ -167,6 +192,17 @@ namespace["time"] = SimpleNamespace(monotonic=lambda: time.monotonic() + 864000 
 # can select a different input() path than it would on a real SSH PTY.
 script = ('print("READY_FOR_TEST: ", end="", flush=True); '
           'assert input() == "passed through the tty"; print("PTY_ROUND_TRIP_OK")')
+if os.environ.get("TEST_NO_EVENTS"):
+    script = "import os; assert os.read(0, 1)==bytes([4]); " + script
+if os.environ.get("TEST_TTY_RAW_OUTPUT"):
+    script = "import os, tty; tty.setraw(0); os.write(1, b'RAW_FIRST\\nRAW_LAST\\r\\r\\n'); raise SystemExit(19)"
+else:
+    if config.get("has_env"):
+        script = ("import fcntl, struct, termios; "
+                  "assert struct.unpack('4H', fcntl.ioctl(0, termios.TIOCGWINSZ, bytes(8))) == (24,80,720,480); "
+                  "assert os.environ['SAVED_TTY']==os.ttyname(0); " + script)
+    script = ("import os; assert os.environ['TERM']=='xterm-256color' and "
+              "os.environ['SSH_TTY']==os.ttyname(0); " + script)
 sys.argv = ["-c", stage, color, json.dumps(config), sys.executable, "-c", script]
 raise SystemExit(namespace["main"]())
 ''')
@@ -229,9 +265,9 @@ raise SystemExit(namespace["main"]())
                 self.assertNotIn(b"fixture-secret", result.stderr)
 
     async def test_serial_retries_only_confirmed_control_socket_loss(self):
-        for mode, budget, count, status, marker in (
-            ("missing", 2, 2, 0, "✓"), ("stale", 2, 2, 0, "✓"),
-            ("stale", 1, 1, 255, "✗"), ("ambiguous", 2, 1, 255, "✗"),
+        for mode, budget, count, status in (
+            ("missing", 2, 2, 0), ("stale", 2, 2, 0),
+            ("stale", 1, 1, 255), ("ambiguous", 2, 1, 255),
         ):
             with self.subTest(mode=mode, budget=budget), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -242,7 +278,7 @@ raise SystemExit(namespace["main"]())
                                         stdin=subprocess.DEVNULL, timeout=15)
                 self.assertEqual(result.returncode, status, result.stderr)
                 self.assertEqual((root / "serial-attempts").read_text(), str(count))
-                self.assertEqual(result.stderr.count(f"{marker} Connecting via SSH".encode()), 1, result.stderr)
+                self.assertEqual(result.stderr.count("✓ Connecting via SSH".encode()), 1, result.stderr)
                 self.assertEqual(result.stderr.count("Connecting via SSH…".encode()), 1, result.stderr)
                 self.assertEqual(result.stdout, b"done\n" if not status else b"")
                 self.assertTrue((root / "released").is_file())
@@ -262,7 +298,8 @@ raise SystemExit(namespace["main"]())
                     os.close(master)
                 self.assertEqual(result.returncode, 255, result.stderr)
                 self.assertEqual(result.stderr.count("Connecting via SSH…".encode()), 1)
-                self.assertIn("✗ Connecting via SSH…".encode(), result.stderr)
+                self.assertIn("✓ Connecting via SSH…".encode(), result.stderr)
+                self.assertIn("✗ Starting remote setup…".encode(), result.stderr)
 
     async def test_ctrl_c_during_unlimited_ssh_backoff_releases_vm(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -289,6 +326,89 @@ raise SystemExit(namespace["main"]())
                 self.assertEqual(rows[2], "[cancelled]")
                 self.assertTrue(released.is_file())
                 self.assertEqual(len(log.read_text().splitlines()), 1)
+
+    async def test_interrupted_staging_does_not_retry_or_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oncolab, env = self.fake_commands(root)
+            env.update(TEST_STAGE_INTERRUPT="1", COLAB_CLI_RETRY_BACKOFF="0", TEST_RELEASE_MARKER=str(root / "released"))
+            result = await run_command([oncolab, "--attempts", "2", "--env", "VALUE=one", "--", "cat"],
+                                       env=env, input=b"payload ran", timeout=10)
+            self.assertEqual((result.returncode, result.stdout), (130, b""))
+            self.assertTrue((root / "stage-attempted").exists())
+            self.assertTrue((root / "released").exists())
+
+    async def test_abort_while_interactive_output_is_full(self):
+        from contextlib import ExitStack
+        from unittest.mock import AsyncMock, Mock, patch
+        from oncolab.cli import interactive_ssh, open_progress_terminal
+
+        for reason, expected in (("copy", 1), ("disconnect", 255), ("hangup", 37)):
+            with self.subTest(reason=reason), ExitStack() as resources:
+                master, slave = pty.openpty()
+                outer = resources.enter_context(os.fdopen(master, "rb", buffering=0))
+                terminal = resources.enter_context(os.fdopen(slave, "rb", buffering=0))
+                resources.enter_context(patch("sys.stdin", terminal))
+                resources.enter_context(patch("os.ttyname", return_value=os.ttyname(slave)))
+                channels = open_progress_terminal(resources)
+                with self.assertRaises(BlockingIOError):
+                    while True:
+                        os.write(channels[0], b"x" * 4096)
+                failure = None
+                display = Mock(finish_display=AsyncMock())
+                script = "import time; print('B' * 8192, flush=True); "
+                if reason == "copy":
+                    failure = asyncio.get_running_loop().create_future()
+                    display.pause_display.side_effect = lambda: failure.done() or failure.set_result("input disappeared")
+                    script += "time.sleep(30)"
+                elif reason == "hangup":
+                    display.pause_display.side_effect = outer.close
+                    script = ("import os, signal\nsignal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+                              "try:\n while True: os.write(1, b'Z' * 8192)\nexcept OSError: raise SystemExit(37)")
+                else:
+                    script += "raise SystemExit(255)"
+                with tempfile.TemporaryDirectory() as tmp:
+                    log = Path(tmp) / "ssh.log"
+                    log.write_bytes(b"Control master terminated unexpectedly" if reason == "disconnect" else b"")
+                    cmd = [sys.executable, "-c", script]
+                    code, _, _ = await asyncio.wait_for(interactive_ssh(cmd, failure, b"HANDOFF", display, channels, log, None), 3)
+                    self.assertEqual(code, expected)
+
+    async def test_vm_release_precedes_drain_of_completed_ssh_output(self):
+        for close_terminal in (False, True):
+            with self.subTest(close_terminal=close_terminal), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                oncolab, env = self.fake_commands(root)
+                released = root / "released"
+                env.update(TEST_FULL_TTY="1", TEST_RELEASE_MARKER=str(released))
+                master, slave = pty.openpty()
+                try:
+                    termios.tcflow(slave, termios.TCOOFF)
+                    async with running_process([oncolab, "--", "true"], env=env, stdin=slave, stdout=slave,
+                                               stderr=subprocess.DEVNULL) as proc:
+                        try:
+                            async with asyncio.timeout(6):
+                                while not released.exists():
+                                    await asyncio.sleep(.02)
+                        finally:
+                            if close_terminal:
+                                os.close(master)
+                                master = None
+                            else:
+                                termios.tcflow(slave, termios.TCOON)
+                        self.assertEqual(await asyncio.wait_for(proc.wait(), 6), 7)
+                        if close_terminal:
+                            continue
+                        os.set_blocking(master, False)
+                        output = bytearray()
+                        with self.assertRaises(BlockingIOError):
+                            while True:
+                                output.extend(os.read(master, 65536))
+                        self.assertIn(b"Z" * 8192, output)
+                finally:
+                    os.close(slave)
+                    if master is not None:
+                        os.close(master)
 
     async def test_full_terminal_does_not_prevent_vm_release(self):
         for stream in ("stdout", "stderr"):
@@ -463,9 +583,11 @@ raise SystemExit(namespace["main"]())
     async def test_payload_exit_255_does_not_add_a_diagnostic(self):
         with tempfile.TemporaryDirectory() as tmp:
             oncolab, env = self.fake_commands(Path(tmp))
-            result = await run_command([oncolab, "--", "exit-255"], env=env,
+            result = await run_command([oncolab, "--timings", "--", "exit-255"], env=env,
                                     stdin=subprocess.DEVNULL, timeout=12)
-            self.assertEqual((result.returncode, result.stdout, result.stderr), (255, b"user output\n", b"mux_client_request_session: this is payload stderr\n"))
+            self.assertEqual((result.returncode, result.stdout), (255, b"user output\n"))
+            self.assertTrue(result.stderr.endswith(b"mux_client_request_session: this is payload stderr\n"))
+            self.assertNotIn("✗ Setting up…".encode(), result.stderr)
 
     async def test_ssh_exit_255_with_native_error_reports_recovery(self):
         for name, explanation in (
@@ -480,7 +602,7 @@ raise SystemExit(namespace["main"]())
                 self.assertEqual(result.stderr, f"[SSH connection failed] {explanation}\n".encode())
 
     def test_delayed_ssh_handoff(self):
-        for outcome in ("success", "failure", "interrupt", "raw", "setup-failure", "timings", "failed-timings"):
+        for outcome in ("success", "failure", "interrupt", "raw", "setup-failure", "timings", "failed-timings", "no-events", "escape", "inherited-tty", "write-only-tty", "pretyped"):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 oncolab, env = self.fake_commands(root)
@@ -489,13 +611,22 @@ raise SystemExit(namespace["main"]())
                     env.pop("NO_COLOR", None)
                 if outcome == "interrupt":
                     env["TEST_BEFORE_RUNNER_INTERRUPT"] = "1"
+                if outcome == "pretyped":
+                    env["TEST_PRETYPED"] = "1"
+                if outcome == "escape":
+                    env["TEST_SSH_ESCAPE"] = "1"
                 if outcome == "raw":
                     env["TEST_TTY_RAW_OUTPUT"] = "1"
                 if outcome in ("setup-failure", "failed-timings"):
                     env["TEST_TTY_SETUP_FAILURE"] = "1"
                 if outcome == "success":
                     env.update(TEST_SSH_AUTH_PROMPT="1", HOME=str(root), PYTHONIOENCODING="ascii")
-                timings = outcome in ("timings", "failed-timings")
+                if outcome == "timings":
+                    (root / "oncolab").mkdir(exist_ok=True)
+                    (root / "oncolab/config.toml").write_text('[env]\nSAVED_TTY = "${SSH_TTY}"\n')
+                if outcome == "no-events":
+                    env["TEST_NO_EVENTS"] = "1"
+                timings = outcome in ("timings", "failed-timings", "no-events", "write-only-tty")
                 if timings:
                     env["TEST_TTY_TIMINGS"] = "1"
                     import socket
@@ -509,7 +640,11 @@ raise SystemExit(namespace["main"]())
                             raise
                 pid, fd = pty.fork()
                 if not pid:
-                    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 720, 480))
+                    if outcome in ("inherited-tty", "write-only-tty"):
+                        # Already-open terminal descriptors still work after
+                        # permission to open the slave node is withdrawn.
+                        os.chmod(os.ttyname(0), 0o200 if outcome == "write-only-tty" else 0)
                     extra = []
                     if timings:
                         stderr = os.open(root / "diagnostics", os.O_WRONLY | os.O_CREAT, 0o600)
@@ -519,11 +654,18 @@ raise SystemExit(namespace["main"]())
                     os.execve(oncolab, [oncolab, *extra, "--", "example", "arg with $ and spaces"], env)
                 output = bytearray()
                 deadline = time.monotonic() + 12
-                answered = False
+                answered = outcome == "pretyped"
+                if answered:
+                    os.write(fd, b"passed through the tty\n")
                 auth_answered = False
                 interrupted = False
+                eof_sent = False
                 try:
                     while time.monotonic() < deadline:
+                        if not eof_sent and (root / "ssh-raw-ready").exists():
+                            os.write(fd, b"\x04")
+                            eof_sent = True
+                            continue
                         if not interrupted and (root / "ssh-started").exists():
                             os.kill(pid, signal.SIGINT)
                             interrupted = True
@@ -541,31 +683,60 @@ raise SystemExit(namespace["main"]())
                         if not fragment:
                             break
                         output.extend(fragment)
-                        if not answered and b"READY_FOR_TEST" in output:
+                        if outcome == "escape" and not answered and b"LOGIN_PROMPT " in output:
+                            os.write(fd, b"~.\n")
+                            answered = True
+                        if not answered and (b"READY_FOR_TEST" in output or
+                                             (outcome == "timings" and (root / "ssh-preparing").exists() or outcome == "no-events" and eof_sent)
+                                             and b"Starting remote setup" in output):
                             os.write(fd, b"passed through the tty\n")
                             answered = True
                     else:
                         self.fail(f"PTY timed out: {output!r}")
                     status = asyncio.run(wait_pty_exit(pid))
                     pid = None
-                    self.assertNotIn(b"Waiting for remote setup to start", output)
+                    if outcome in ("success", "timings"):
+                        frames = re.findall(rb"Starting remote setup[^\r\n]*?(\d+\.\ds)", output)
+                        self.assertGreaterEqual(len(set(frames)), 2, output)
+                        self.assertIn(b"Setting up", output[:output.index(b"Starting remote setup")])
+
                     expected = {"success": 0, "failure": 7, "interrupt": 130, "raw": 19,
-                                "setup-failure": 7, "timings": 0, "failed-timings": 7}[outcome]
+                                "setup-failure": 7, "timings": 0, "failed-timings": 7, "no-events": 0, "escape": 255, "inherited-tty": 0, "write-only-tty": 0, "pretyped": 0}[outcome]
                     self.assertEqual(status, expected, output)
                     if outcome == "success":
                         self.assertTrue(auth_answered, output)
                         self.assertIn(b"PTY_ROUND_TRIP_OK", output)
+                    elif outcome == "pretyped":
+                        self.assertIn(b"PTY_ROUND_TRIP_OK", output)
+                        self.assertEqual(output.count(b"passed through the tty"), 1, output)
+                    elif outcome in ("inherited-tty", "write-only-tty"):
+                        if outcome == "write-only-tty":
+                            self.assertIn(b"Quiet job", output)
+                        self.assertIn(b"PTY_ROUND_TRIP_OK", output)
+                    elif outcome == "escape":
+                        self.assertTrue(answered)
+                    elif outcome == "no-events":
+                        self.assertIn(b"PTY_ROUND_TRIP_OK", output)
+                        self.assertNotIn("✗ Setting up…", (root / "diagnostics").read_text())
                     elif outcome == "failed-timings":
                         diagnostics = (root / "diagnostics").read_text()
-                        self.assertRegex(diagnostics, r"✗ Setting up… +\d+\.\ds\n  ✗ Failing test hook +\d+\.\ds")
+                        self.assertRegex(diagnostics, r"✗ Setting up… +\d+\.\ds\n  ✓ Starting remote setup… +\d+\.\ds\n  ✗ Failing test hook +\d+\.\ds")
                         self.assertIn("[Setup failed] Failing test hook (exit 7).", diagnostics)
                     elif outcome == "timings":
-                        import re
                         frames = re.findall(rb"Quiet job[^\r\n]*?(0\.\ds)", output)
                         self.assertGreaterEqual(len(set(frames)), 2, output)
                         self.assertIn(b"PTY_ROUND_TRIP_OK", output)
-                        self.assertNotIn("✓".encode(), output)
+                        self.assertEqual(output.count(b"passed through the tty"), 1, output)
+                        # SSH lines start below the erased live display.
+                        banner = output.index(b"SSH_STARTUP_BANNER")
+                        self.assertRegex(output[:banner], rb"\x1b\[J(?:\x1b\[[0-9;]*m)*$")
+                        self.assertLess(banner, output.index(b"READY_FOR_TEST"))
+                        self.assertNotIn("✓ Creating Colab VM…".encode(), output)
                         diagnostics = (root / "diagnostics").read_text()
+                        startup = float(re.search(r"✓ Starting remote setup… +(\d+\.\d)s", diagnostics)[1])
+                        total = float(re.search(r"✓ Setting up… +(\d+\.\d)s", diagnostics)[1])
+                        self.assertGreaterEqual(startup, 1.0)  # Includes staged data and runner startup.
+                        self.assertGreaterEqual(total, startup + .6)
                         for phase in ("Creating Colab VM…", "Connecting via SSH…", "Setting up…"):
                             self.assertIn("✓ " + phase, diagnostics)
                     elif outcome == "failure":
@@ -575,7 +746,7 @@ raise SystemExit(namespace["main"]())
                                                  rb"HOOK_LAST\r\n\[Setup failed\] Failing test hook \(exit 7\).")
                         self.assertNotIn(b"READY_FOR_TEST", output)
                     elif outcome == "raw":
-                        self.assertTrue(output.endswith(b"RAW_FIRST\r\nRAW_LAST\r\n"), output)
+                        self.assertTrue(output.endswith(b"RAW_FIRST\nRAW_LAST\r\r\n"), output)
                     else:
                         self.assertIn(b"[cancelled]", output)
                 finally:

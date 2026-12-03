@@ -193,21 +193,18 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
             listener.setblocking(False)
             plan = {"setup": {"service": {"description": "Service", "needs": [], "start": ["unused"]}},
                     "mounts": {}, "entrypoint": [], "progress_socket": path}
-            async def connected(ok):
-                self.assertTrue(ok)
-                summaries.append("connected")
             with (patch.dict(os.environ), patch.object(remote, "enter_workdir"),
                   patch.object(remote.sys, "argv", ["remote", "/unused", "0", json.dumps(plan), "true"]),
                   patch("oncolab.progress.diagnostic_bytes_async", write), patch.object(remote.Lifecycle, "start", start),
                   patch.object(remote, "stop_group"), patch("sys.stderr", new_callable=io.StringIO) as stderr,
                   patch.object(remote, "start_payload", return_value=7) as payload):
                 status, _ = await asyncio.wait_for(asyncio.gather(
-                    remote.run_remote(), cli.show_setup_events(listener, [], False, False, True, connected)), 45)
+                    remote.run_remote(), cli.progress_async(lambda run: cli.show_setup_events(listener, run),
+                                                           False, False, setup=True, timings=True)), 45)
             self.assertEqual(status, 1)
         self.assertIn("Service exited before the main command", stderr.getvalue())
-        self.assertEqual(summaries[0], "connected")
-        self.assertIn("✓ Service", summaries[1])
-        self.assertIn("✗ Service", summaries[2])
+        self.assertIn("✓ Service", summaries[0])
+        self.assertIn("✗ Service", summaries[1])
         payload.assert_not_called()
 
     async def test_failed_hook_retains_service_that_exited_after_readiness(self):

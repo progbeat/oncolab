@@ -32,10 +32,14 @@ attempt budget on that VM. Key and host verification failures are not retried.
 
 During preparation, the terminal keeps its normal echo and line editing, as
 in `uv run`. The cursor rests at the right edge of the progress display
-between updates. The local launcher draws the entire progress display. The VM sends
-setup events when steps change state. Between events the spinner and elapsed time
-advance on the local clock. Final durations use the times measured on the VM.
-Input stays available for SSH and the command.
+between updates. Once SSH connects, the local launcher starts the `Setting up…`
+timer. Its first step, `Starting remote setup…`, includes transferring setup data
+and starting the runner. The first setup event from the VM completes that step.
+The parent timer continues through the remote jobs. The launcher animates every
+row on its local clock between events. Individual VM jobs retain their durations
+measured on the VM. The launcher clears
+progress before giving the command the terminal. Input stays available for SSH
+and the command.
 
 Use `--timings` to retain completed phases on stderr. Successful setup shows
 the dependency chain that determined its duration. A failed setup retains

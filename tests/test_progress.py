@@ -292,7 +292,9 @@ print("COMMAND_OUTPUT")
     def test_tty_setup_steps_share_elapsed_column_and_leave_no_final_row(self):
         script = """
 import asyncio
-from time import monotonic
+from time import monotonic, sleep
+from threading import Thread
+from unittest.mock import patch
 from oncolab.allocation import AllocationLabel
 from oncolab.progress import progress
 allocation = AllocationLabel()
@@ -300,11 +302,17 @@ allocation.state = ("Waiting…", "time out", monotonic() + 3 * 86400, "CPU · a
 labels = ["Short…", "Long planned step with 漢", "Waiting…"]
 async def wait():
     await asyncio.sleep(.55)
-progress(lambda run: run(allocation, wait), True, True, labels=labels)
+start = Thread.start
+def start_and_render(thread):
+    start(thread)
+    sleep(.15)  # The renderer can draw before the owner returns from __enter__.
+with patch.object(Thread, "start", start_and_render):
+    progress(lambda run: run(allocation, wait), True, True, labels=labels)
 progress(lambda run: run("Short…", wait), True, True, labels=labels)
 print("READY_FOR_COMMAND")
 """
         rendered = self.render_progress(script, 40)
+        self.assertNotIn(b"Traceback", rendered)
         for mode in (b"\x1b[?2004", b"\x1b[?25", b"\x1b[?7"):
             self.assertNotIn(mode, rendered)
         text = rendered.decode()

@@ -14,6 +14,7 @@ CHECKING_LOGIN = "Checking Colab sign-in…"
 WAITING = "Waiting to retry…"
 CONNECTING = "Connecting via SSH…"
 SETTING_UP = "Setting up…"
+STARTING_SETUP = "Starting remote setup…"
 COPYING = "Copying files…"
 DRIVE_PREPARATION = ("Preparing FUSE…", "Preparing rclone…", "Starting Drive mounts…")
 
@@ -24,7 +25,7 @@ def display_label(label):
 
 
 def preparation_labels(plan, has_copy=False):
-    labels = [ALLOCATING, CHECKING_LOGIN, WAITING, CONNECTING, SETTING_UP]
+    labels = [ALLOCATING, CHECKING_LOGIN, WAITING, CONNECTING, SETTING_UP, "  " + STARTING_SETUP]
     if has_copy:
         labels.append("  " + COPYING)
     setup = plan.get("setup", {})
@@ -39,7 +40,9 @@ def preparation_labels(plan, has_copy=False):
 class SetupTimeline:
     """Track readiness through the actual graph, not job duration estimates."""
 
-    def __init__(self):
+    def __init__(self, local_start=None):
+        self.local_start = local_start
+        self.remote_ready = self.local_end = None
         self.started = self.finished = None
         self.status = None
         self.jobs = {}
@@ -91,18 +94,28 @@ class SetupTimeline:
             todo.extend(blockers(self.jobs[key][1]))
         return {key for key in visited if key in self.ends and self.ends[key][1] is not None}
 
-    def rows(self, timings):
-        if self.started is None:
+    def rows(self, timings, offset=0):
+        if self.started is None and self.local_start is None:
             return []
         if self.finished is not None and (not timings or self.status is None):
             return []
-        rows = [(0, "Setting up…", self.started, self.finished, self.status)]
+        if self.local_start is None:
+            rows = [(0, SETTING_UP, self.started + offset,
+                     self.finished + offset if self.finished is not None else None, self.status)]
+        else:
+            rows = [(0, SETTING_UP, self.local_start, self.local_end, self.status)]
+            if timings or self.remote_ready is None:
+                rows.append((2, STARTING_SETUP, self.local_start,
+                             self.remote_ready if self.remote_ready is not None else self.local_end,
+                             0 if self.remote_ready is not None else self.status))
         keep = self.candidates() if timings else set()
         jobs = [key for key in self.starts if key in keep or self.finished is None and key not in self.ends]
         for key in jobs:
             label, _ = self.jobs[key]
             if label:
-                rows.append((2, label, self.starts[key], *self.ends.get(key, (None, None))))
+                ended, status = self.ends.get(key, (None, None))
+                rows.append((2, label, self.starts[key] + offset,
+                             ended + offset if ended is not None else None, status))
         return rows
 
 
@@ -167,16 +180,19 @@ def completed_rows(rows, labels, color):
     return bytes(lines)
 
 
-async def progress_async(work, live, color, *, labels=(), setup=False, timings=False):
+async def progress_async(work, live, color, *, labels=(), setup=False, timings=False, setup_started=None):
+    import asyncio
     import os
     from contextlib import ExitStack, suppress
     from time import monotonic
 
     refresh_interval = 0.1
-    timeline = SetupTimeline() if setup and (live or timings) else None
+    timeline = SetupTimeline(setup_started) if setup and (live or timings) else None
     clock_offset = float("inf")
     with ExitStack() as stack:
         bar = None
+        paused = False
+        refresh = None
         if live:
             native_input = sys.stdin is not None and sys.stdin.isatty()
             from prompt_toolkit.data_structures import Point
@@ -422,14 +438,21 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
             keys = stack.enter_context(create_pipe_input())
             output = ProgressTerminal.from_pty(ProgressOutput())
             output.enable_cpr = False
-            bar = PreparationBar(
-                formatters=[*([SetupLabel()] if setup else [Dots(), Text(" "), active_label]),
-                            Text("  "), timer, Details()],
-                style=Style.from_dict({"spinning-wheel": "ansigray", "label": "dim", "timer": "ansicyan",
-                                       "retry-reason": "ansiyellow", "check": "ansigreen", "failed": "ansired"} if color else {}),
-                input=keys, output=output,
-            )
-            stack.enter_context(bar)
+            display = stack.enter_context(ExitStack())
+
+            def start_display():
+                nonlocal bar
+                bar = PreparationBar(
+                    formatters=[*([SetupLabel()] if setup else [Dots(), Text(" "), active_label]),
+                                Text("  "), timer, Details()],
+                    style=Style.from_dict({"spinning-wheel": "ansigray", "label": "dim", "timer": "ansicyan",
+                                           "retry-reason": "ansiyellow", "check": "ansigreen", "failed": "ansired"} if color else {}),
+                    input=keys, output=output,
+                )
+                # The renderer thread can draw before __enter__ returns.
+                display.enter_context(bar)
+
+            start_display()
 
         async def run(label, command):
             if bar is None or setup:
@@ -447,35 +470,75 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
                 counter.done = True
                 bar.invalidate()
 
+        def redraw_setup():
+            if bar is None:
+                return
+            counters = []
+            for indent, label, started, ended, status in timeline.rows(timings, clock_offset):
+                counter = ProgressBarCounter(bar, None, label, False, None)
+                counter.started, counter.ended = started, ended
+                counter.indent, counter.status = indent, status
+                counters.append(counter)
+            bar.counters[:] = counters
+            bar.invalidate()
+
+        def cancel_refresh():
+            nonlocal refresh
+            if refresh is not None:
+                refresh.cancel()
+                refresh = None
+
+        def pause_display():
+            nonlocal bar, paused
+            cancel_refresh()
+            if bar is not None:
+                display.close()
+                bar, paused = None, True
+
+        def resume_display(*, newline=False):
+            nonlocal bar, paused
+            if paused:
+                if newline and refresh is None:
+                    output.write_raw("\r\n")
+                    output.flush()
+                cancel_refresh()
+                start_display()
+                paused = False
+                redraw_setup()
+
+        def resume_after_line():
+            nonlocal refresh
+            if paused:
+                cancel_refresh()
+                refresh = asyncio.get_running_loop().call_later(refresh_interval, resume_display)
+
         def setup_event(kind, *fields):
             nonlocal clock_offset
+            received = monotonic()
+            resume_display(newline=True)
+            if kind == "setup-start":
+                timeline.remote_ready = received
+            elif kind == "setup-finish":
+                timeline.local_end = received
             if bar is not None and kind != "setup-job":
                 # Each receipt bounds the offset between the two clocks. A
                 # delayed earlier event must not put a new start in the future.
                 when = fields[0] if kind in ("setup-start", "setup-finish") else fields[1]
-                clock_offset = min(clock_offset, monotonic() - when)
+                clock_offset = min(clock_offset, received - when)
             timeline.event(kind, *fields)
-            if bar is not None:
-                if kind == "setup-job":
-                    if fields[1]:
-                        reserve("  " + display_label(fields[1]))
-                    return
-                counters = []
-                for indent, label, started, ended, status in timeline.rows(timings):
-                    counter = ProgressBarCounter(bar, None, label, False, None)
-                    counter.started = started + clock_offset
-                    counter.ended = ended + clock_offset if ended is not None else None
-                    counter.indent, counter.status = indent, status
-                    counters.append(counter)
-                bar.counters[:] = counters
-                bar.invalidate()
+            if kind == "setup-job":
+                if bar is not None and fields[1]:
+                    reserve("  " + display_label(fields[1]))
+            else:
+                redraw_setup()
 
         published = set()
 
         async def finish_display():
-            nonlocal bar
+            nonlocal bar, paused
+            cancel_refresh()
             stack.close()
-            bar = None
+            bar, paused = None, False
             if timings and timeline is not None and timeline.status is not None:
                 # A ready service may fail before handoff. Publish new outcomes
                 # to the same stderr stream without repeating unchanged rows.
@@ -484,12 +547,26 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
                     published.update(rows)
                     await diagnostic_bytes_async(completed_rows(rows, labels, color))
 
+        def end_local_setup(status, *, require_remote_start=False):
+            if (timeline is not None and setup_started is not None and timeline.finished is None
+                    and (not require_remote_start or timeline.started is not None)):
+                timeline.status = status
+                timeline.finished = timeline.local_end = monotonic()
+
+        run.pause_display = pause_display
+        run.resume_after_line = resume_after_line
         run.finish_display = finish_display
+        run.end_setup = end_local_setup
         run.invalidate = bar.invalidate if bar else None
         if timeline is not None:
             run.setup_event = setup_event
+            if setup_started is not None:
+                redraw_setup()
         try:
             return await work(run)
+        except Exception as exc:
+            end_local_setup(getattr(exc, "status", 1))
+            raise
         finally:
             await finish_display()
 

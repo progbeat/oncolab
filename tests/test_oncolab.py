@@ -779,6 +779,8 @@ target = "/mnt/work"
                                          ["env.json", "rclone.conf"])
                         operations.append([f"{directory}/{file}" for directory, files in staged.items()
                                            for file in files])
+                    elif "-M" in argv:
+                        pass  # Authentication precedes private staging.
                     elif "-O" in argv:
                         operations.append("close")
                     else:
@@ -804,7 +806,7 @@ target = "/mnt/work"
         attempts = []
 
         def ssh(argv, **kwargs):
-            if "-M" in argv:
+            if kwargs.get("input"):
                 attempts.append((argv[argv.index("-S") + 1], json.loads(kwargs["input"])))
                 if len(attempts) == 1:
                     return subprocess.CompletedProcess(argv, 255, stderr=b"unrecognized SSH failure")
@@ -972,9 +974,6 @@ target = "/mnt/work"
         self.assertFalse(caught.exception.retry)
         self.assertIn("host key", caught.exception.reason)
 
-    def test_unrelated_mux_status_does_not_confirm_local_copy_abort(self):
-        self.assertFalse(cli.ssh_exit_confirmed(255, b"debug2: Received exit status from master 7\n"))
-
     def test_cancellation_during_master_close_still_sends_the_exit_request(self):
         async def exercise():
             entered, finish = asyncio.Event(), asyncio.Event()
@@ -1066,7 +1065,7 @@ target = "/mnt/work"
             self.assertIn("[cancelled]", stderr.getvalue())
             self.assertNotIn("exporter readiness expired", stderr.getvalue())
 
-    def test_failed_ssh_timing_excludes_connection_cleanup(self):
+    def test_ssh_timing_stops_at_authentication_before_later_mux_failure(self):
         now = 0
 
         async def bootstrap(*_args, **_kwargs):
@@ -1090,7 +1089,7 @@ target = "/mnt/work"
               patch.object(cli, "show_ssh_error")):
             self.assertEqual(asyncio.run(cli.retry_ssh("test", args, config, None, None, ["true"],
                                                       (), {}, False, False, None, Event())), 255)
-        self.assertRegex(diagnostic.await_args.args[0].decode(), r"✗ Connecting via SSH… +2\.0s")
+        self.assertRegex(diagnostic.await_args.args[0].decode(), r"✓ Connecting via SSH… +2\.0s")
 
     def test_headless_ssh_timing_excludes_remote_execution(self):
         now = 2

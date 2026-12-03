@@ -31,7 +31,7 @@ if "-M" in args:
     if command[:3] == ["command", "-v", "uv"]:
         if os.environ.get("TEST_UV_MISSING"):
             os.execve("/bin/sh", ["sh", "-c", shell_command], dict(os.environ, PATH="/fixture-without-uv"))
-        command = command[command.index("exec") + 1:]
+
     assert "127.0.0.1:18080:127.0.0.1:8765" in args
     for i, option in enumerate(args):
         if option == "-R" and args[i+1].startswith("/"):
@@ -40,6 +40,8 @@ if "-M" in args:
         if option == "-L" and args[i+1].startswith("/"):
             local, remote = args[i+1].split(":", 1)
             os.symlink(remote.replace("/dev/shm/oncolab-", ram), local)
+    raise SystemExit(0)
+if command[:2] == ["python3", "-c"]:
     # The bootstrap's private JSON also contains the remote directory paths.
     import tempfile
     with tempfile.TemporaryFile() as staged:
@@ -47,11 +49,8 @@ if "-M" in args:
         staged.seek(0)
         os.dup2(staged.fileno(), 0)
         os.execv(sys.executable, [sys.executable, *command[1:]])
-if command[:4] == ["uv", "run", "--no-project", "python3"]:
-    os.environ["TEST_COMMAND_VALUE"] = "ssh-only"
-    command = command[3:]
-assert command[0] == "python3"
-os.execv(sys.executable, [sys.executable, *command[1:]])
+os.environ["TEST_COMMAND_VALUE"] = "ssh-only"
+os.execv("/bin/sh", ["sh", "-c", shell_command])
 '''
 
 
@@ -71,7 +70,17 @@ class Showcase(unittest.IsolatedAsyncioTestCase):
     async def test_setup_failure_stops_vm_without_replaying_or_running_payload(self):
         await self.run_case(streamed=False, fail_setup=True)
 
-    async def run_case(self, *, streamed, missing_uv=False, large=False, fail_setup=False):
+    async def test_preparation_failure_retains_startup_timings(self):
+        await self.run_case(streamed=False, bad_workdir=True)
+
+    async def test_interpreter_start_failure_retains_headless_setup_timings(self):
+        await self.run_case(streamed=False, broken_interpreter=True)
+
+    async def test_runner_lost_during_headless_setup_retains_timings(self):
+        await self.run_case(streamed=False, runner_killed=True)
+
+    async def run_case(self, *, streamed, missing_uv=False, large=False, fail_setup=False, bad_workdir=False,
+                       runner_killed=False, broken_interpreter=False):
         executable = shutil.which("oncolab")
         self.assertIsNotNone(executable)
         with tempfile.TemporaryDirectory(prefix="oc-e2e-", dir="/tmp") as directory:
@@ -95,6 +104,8 @@ class Showcase(unittest.IsolatedAsyncioTestCase):
                        else """run = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf setup > prepared'""")
             if fail_setup:
                 prepare = """run = 'echo started >> attempts; echo failed >&2; exit 7'"""
+            if runner_killed:
+                prepare = 'run = ["python3", "-c", "import os, signal, time; time.sleep(.2); os.kill(os.getppid(), signal.SIGKILL)"]'
             if large:
                 prepare = prepare[:-1] + "; # " + "s" * 60_000 + prepare[-1]
             profile.write_text(f'''workdir = "{work}"
@@ -121,15 +132,36 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
 ''')
             env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FAKE_RAM": str(fake_ram),
                    "XDG_CONFIG_HOME": str(root), "NO_COLOR": "1", **fake_runtime(root)}
+            uv = root / "uv"
+            uv.write_text("#!/bin/sh\n" + ("echo interpreter unavailable >&2; exit 42\n" if broken_interpreter
+                            else 'shift 2; exec "$@"\n'))
+            uv.chmod(0o755)
             released = root / "released"
             if fail_setup:
                 env["TEST_RELEASE_MARKER"] = str(released)
             if missing_uv:
                 env.update(TEST_UV_MISSING="1", TEST_RELEASE_MARKER=str(released), TEST_RELEASE_STATUS="21")
-            result = await run_command([executable, "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",
+            if bad_workdir:
+                work.touch()
+            result = await run_command([executable, *(["--timings"] if bad_workdir or runner_killed or broken_interpreter else []), "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",
                                      "sh", "-ec", 'test "$VALUE" = override; test "$SHARED" = profile; test -z "$(find "$FAKE_RAM" -name "*env.json")"; test -z "$(find "$FAKE_RAM" -name "*argv.json")"; test "${#1}" = "${2:-0}"; cat',
                                      *(["fixture", "p" * 60_000, "60000"] if large else [])],
                                     env=env, input="main stdin\n", text=True, timeout=20)
+            if broken_interpreter:
+                self.assertEqual(result.returncode, 42, result.stderr)
+                self.assertIn("interpreter unavailable", result.stderr)
+                self.assertRegex(result.stderr, r"✗ Setting up… +\d+\.\ds\n  ✗ Starting remote setup… +\d+\.\ds")
+                return
+            if runner_killed:
+                self.assertEqual(result.returncode, 137, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertRegex(result.stderr, r"✗ Setting up… +\d+\.\ds\n  ✓ Starting remote setup… +\d+\.\ds")
+                return
+            if bad_workdir:
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertRegex(result.stderr, r"✗ Setting up… +\d+\.\ds\n  ✗ Starting remote setup… +\d+\.\ds")
+                self.assertIn("[Remote preparation failed]", result.stderr)
+                return
             if fail_setup:
                 self.assertEqual(result.returncode, 7, result.stderr)
                 self.assertIn("[Setup failed]", result.stderr)

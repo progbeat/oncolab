@@ -655,11 +655,13 @@ async def setup_events(path):
     if path:
         with suppress(OSError):
             reader, writer = await asyncio.open_unix_connection(path)
+        with suppress(OSError):
+            os.unlink(path)  # Claim this launch even when progress forwarding is unavailable.
 
     async def run(_description, command):
         return await command()
 
-    pending = False
+    pending = None
 
     def emit(kind, *fields):
         nonlocal pending
@@ -683,6 +685,8 @@ async def setup_events(path):
     try:
         yield run, flush
     except Exception:
+        if writer is not None and pending is None:
+            emit("setup-finish", time.monotonic(), 1)
         await flush()
         raise
     else:
@@ -711,22 +715,22 @@ async def run_remote():
     status = 1
     try:
         try:
-            if plan["mounts"]:
-                path = Path(directory)
-                check_private_dir(path)
-                drive = DriveMounts(directory)
-                (path / "rclone.conf").rename(drive.config)
-            if jobdir:
-                check_private_dir(jobdir)
-                if plan.get("has_env"):
-                    setup_env, command_env, profile_command_env = load_staged_json(jobdir, "env", "environment")
-                if plan.get("has_argv"):
-                    command = load_staged_json(jobdir, "argv", "command arguments")
-            if not plan.get("copy_supplies_workdir"):
-                enter_workdir(plan)
-            lifecycle.configure_environment(plan["mounts"], setup_env)
             try:
                 async with setup_events(plan.get("progress_socket")) as (run, flush):
+                    if plan["mounts"]:
+                        path = Path(directory)
+                        check_private_dir(path)
+                        drive = DriveMounts(directory)
+                        (path / "rclone.conf").rename(drive.config)
+                    if jobdir:
+                        check_private_dir(jobdir)
+                        if plan.get("has_env"):
+                            setup_env, command_env, profile_command_env = load_staged_json(jobdir, "env", "environment")
+                        if plan.get("has_argv"):
+                            command = load_staged_json(jobdir, "argv", "command arguments")
+                    if not plan.get("copy_supplies_workdir"):
+                        enter_workdir(plan)
+                    lifecycle.configure_environment(plan["mounts"], setup_env)
                     if getattr(run, "setup_event", None):
                         lifecycle.setup_output = []
                     status = await lifecycle.prepare(run, plan, drive)
@@ -736,6 +740,8 @@ async def run_remote():
             finally:
                 await lifecycle.flush_setup_output()
             if not status:
+                if marker := plan.get("terminal_handoff"):
+                    os.write(1, marker.encode())
                 status = await start_payload(lifecycle, [*plan["entrypoint"], *command],
                                              ssh_path, profile_command_env, command_env)
         except (OSError, RuntimeError) as exc:

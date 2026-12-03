@@ -269,11 +269,11 @@ asyncio.run(main())
                             subprocess.CompletedProcess([], 0, b"8000", b"")))
             self.assertEqual(asyncio.run(cli.retry_ssh("vm", args, config, None, None, ["true"], (), {}, False,
                                           False, None, Event(), volumes=local)), 0)
-        first, second = [json.loads(attempt.args[1]) for attempt in ssh.call_args_list if "-M" in attempt.args[0]]
+        first, second = [json.loads(attempt.args[1]) for attempt in ssh.call_args_list if attempt.args[1]]
         self.assertEqual(second[0], [directory + "/env.json" for directory in first])
         payload.assert_called_once()
         self.assertEqual(summary.getvalue().count("✓ Connecting via SSH…"), 1)
-        self.assertNotIn("✗", summary.getvalue())
+        self.assertIn("✗ Starting remote setup…", summary.getvalue())
 
     def test_interrupted_shutdown_reaps_the_local_export(self):
         async def check():
