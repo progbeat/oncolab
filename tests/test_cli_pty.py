@@ -35,10 +35,9 @@ if "-O" in argv:
 if "-M" in argv:
     root = Path(os.environ["XDG_CONFIG_HOME"])
     for i, arg in enumerate(argv[:-1]):
-        if arg == "-L":
-            local, remote = argv[i + 1].split(":", 1)
-            if local.endswith("/summary.sock"):
-                Path(local).symlink_to(root / "remote-summary")
+        if arg == "-R" and argv[i + 1].endswith("/progress.sock"):
+            remote, local = argv[i + 1].split(":", 1)
+            (root / Path(remote).name).symlink_to(local)
     if os.environ.get("TEST_SSH_HANG"):
         # Model a wedged client plus a proxy that inherited SSH's stderr.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -125,9 +124,9 @@ if "-T" in argv:
     raise SystemExit(0)
 assert "-t" in argv and os.isatty(0)
 root = Path(os.environ["XDG_CONFIG_HOME"])
-# The delay ends only when the terminal reader observes the indicator.
-while not os.environ.get("TEST_TTY_TIMINGS") and not (root / "finish-bootstrap").exists():
-    time.sleep(.02)
+if os.environ.get("TEST_BEFORE_RUNNER_INTERRUPT"):
+    (root / "ssh-started").touch()
+    time.sleep(30)
 if os.environ.get("TEST_TTY_START_FAILURE"):
     print("oops", file=sys.stderr)
     raise SystemExit(7)
@@ -145,8 +144,8 @@ assert parts[-1] == "arg with $ and spaces"
 source, stage, color, plan, *_ = parts[5:]
 config = json.loads(plan)
 config["workdir"] = str(root)
-if config.get("summary_path"):
-    config["summary_path"] = str(root / "remote-summary")
+if config.get("progress_socket"):
+    config["progress_socket"] = str(root / Path(config["progress_socket"]).name)
 if os.environ.get("TEST_TTY_SETUP_FAILURE"):
     config["setup"] = {
         "fail": {"description": "Failing test hook", "needs": [],
@@ -154,8 +153,16 @@ if os.environ.get("TEST_TTY_SETUP_FAILURE"):
                           "print('HOOK_FIRST', file=sys.stderr); print('HOOK_LAST', file=sys.stderr); "
                           "raise SystemExit(7)"]},
     }
+# The VM has no terminal rendering library. Slow setup emits no periodic events.
+sys.modules["prompt_toolkit"] = None
+if os.environ.get("TEST_TTY_TIMINGS") and not config["setup"]:
+    config["setup"] = {"quiet": {"description": "Quiet job", "needs": [], "argv": ["sleep", ".75"]}}
 namespace = {"__name__": "fixture", "__package__": None}
 exec(source, namespace)
+from types import SimpleNamespace
+# The first event was queued in transit. Subsequent job starts are current.
+lag = iter((-3,))
+namespace["time"] = SimpleNamespace(monotonic=lambda: time.monotonic() + 864000 + next(lag, 0))
 # Keep the fixture prompt on stdout. With fd 2 redirected, Python
 # can select a different input() path than it would on a real SSH PTY.
 script = ('print("READY_FOR_TEST: ", end="", flush=True); '
@@ -480,6 +487,8 @@ raise SystemExit(namespace["main"]())
                 if outcome == "failure":
                     env["TEST_TTY_START_FAILURE"] = "1"
                     env.pop("NO_COLOR", None)
+                if outcome == "interrupt":
+                    env["TEST_BEFORE_RUNNER_INTERRUPT"] = "1"
                 if outcome == "raw":
                     env["TEST_TTY_RAW_OUTPUT"] = "1"
                 if outcome in ("setup-failure", "failed-timings"):
@@ -512,11 +521,13 @@ raise SystemExit(namespace["main"]())
                 deadline = time.monotonic() + 12
                 answered = False
                 auth_answered = False
-                saw_handoff = False
+                interrupted = False
                 try:
                     while time.monotonic() < deadline:
+                        if not interrupted and (root / "ssh-started").exists():
+                            os.kill(pid, signal.SIGINT)
+                            interrupted = True
                         if not auth_answered and (root / "waiting-for-passphrase").exists():
-                            self.assertNotIn(b"Waiting for remote setup to start", output)
                             os.write(fd, b"fixture phrase\n")
                             auth_answered = True
                         if not select.select([fd], [], [], .25)[0]:
@@ -530,14 +541,6 @@ raise SystemExit(namespace["main"]())
                         if not fragment:
                             break
                         output.extend(fragment)
-                        if not saw_handoff and b"Waiting for remote setup to start" in output:
-                            saw_handoff = True
-                            if outcome == "interrupt":
-                                # Send SIGINT only to oncolab, not SSH, to
-                                # detect a blocked reader during cancellation.
-                                os.kill(pid, signal.SIGINT)
-                            else:
-                                (root / "finish-bootstrap").touch()
                         if not answered and b"READY_FOR_TEST" in output:
                             os.write(fd, b"passed through the tty\n")
                             answered = True
@@ -545,34 +548,33 @@ raise SystemExit(namespace["main"]())
                         self.fail(f"PTY timed out: {output!r}")
                     status = asyncio.run(wait_pty_exit(pid))
                     pid = None
-                    if not timings:
-                        self.assertTrue(saw_handoff, output)
+                    self.assertNotIn(b"Waiting for remote setup to start", output)
                     expected = {"success": 0, "failure": 7, "interrupt": 130, "raw": 19,
                                 "setup-failure": 7, "timings": 0, "failed-timings": 7}[outcome]
                     self.assertEqual(status, expected, output)
                     if outcome == "success":
                         self.assertTrue(auth_answered, output)
-                        self.assertIn(b"o Waiting for remote setup to start...\r\n", output)
                         self.assertIn(b"PTY_ROUND_TRIP_OK", output)
-                        self.assertRegex(output, rb"\x1b\[A\r.*?\x1b\[J[^\r\n]*READY_FOR_TEST")
                     elif outcome == "failed-timings":
                         diagnostics = (root / "diagnostics").read_text()
                         self.assertRegex(diagnostics, r"✗ Setting up… +\d+\.\ds\n  ✗ Failing test hook +\d+\.\ds")
                         self.assertIn("[Setup failed] Failing test hook (exit 7).", diagnostics)
                     elif outcome == "timings":
+                        import re
+                        frames = re.findall(rb"Quiet job[^\r\n]*?(0\.\ds)", output)
+                        self.assertGreaterEqual(len(set(frames)), 2, output)
                         self.assertIn(b"PTY_ROUND_TRIP_OK", output)
                         self.assertNotIn("✓".encode(), output)
                         diagnostics = (root / "diagnostics").read_text()
                         for phase in ("Creating Colab VM…", "Connecting via SSH…", "Setting up…"):
                             self.assertIn("✓ " + phase, diagnostics)
                     elif outcome == "failure":
-                        self.assertIn("\x1b[37m⠛\x1b[0;2m Waiting for remote setup to start…\x1b[0m\r\noops\r\n".encode(), output)
+                        self.assertTrue(output.endswith(b"oops\r\n"), output)
                     elif outcome == "setup-failure":
                         self.assertRegex(output, rb"(?s)Failing test hook.*?\x1b\[J[^\r\n]*HOOK_FIRST\r\n"
                                                  rb"HOOK_LAST\r\n\[Setup failed\] Failing test hook \(exit 7\).")
                         self.assertNotIn(b"READY_FOR_TEST", output)
                     elif outcome == "raw":
-                        self.assertIn("⠛ Waiting for remote setup to start…\r\n".encode(), output)
                         self.assertTrue(output.endswith(b"RAW_FIRST\r\nRAW_LAST\r\n"), output)
                     else:
                         self.assertIn(b"[cancelled]", output)

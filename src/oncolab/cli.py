@@ -10,16 +10,16 @@ import asyncio
 import base64
 import inspect
 import json
-import math
 import os
 import re
 import secrets
 import shlex
+import socket
 import sys
 import termios
 import zlib
 from asyncio.subprocess import PIPE
-from contextlib import AsyncExitStack, contextmanager, suppress
+from contextlib import AsyncExitStack, closing, contextmanager, suppress
 from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
@@ -36,12 +36,11 @@ from .copy import copy_plan
 from .transfers import FileTransfers
 from .diagnostics import diagnostic_bytes_async, outcome, safe_subprocess_details
 from .processes import ProcessResult, open_process, run_until_signal, stop_process
-from .duration import format_duration
 from .env import expand_profile_env, parse_env
 from .volumes import LocalVolumes
 from .progress import (
-    ALLOCATING, CONNECTING, STARTING_RUNNER, WAITING, SetupTimeline, completed_rows, display_label, preparation_labels,
-    progress_async, run_step, setup_summary_socket,
+    ALLOCATING, CONNECTING, WAITING, completed_rows, preparation_labels,
+    progress_async, run_step,
 )
 from .vm import VMSession
 
@@ -190,30 +189,6 @@ async def call_with_upload(argv, transfer=None, *, on_interrupt=None):
             await stop_process(process, grace=1)
 
 
-async def show_remote_handoff(color):
-    # Give startup diagnostics their own row even if SSH dies before
-    # Python takes over. The remote runner reuses this row on success.
-    columns = os.get_terminal_size(sys.stdout.fileno()).columns or 80
-    encoding = sys.stdout.encoding or "utf-8"
-    marker, ellipsis = "⠛", "…"
-    try:
-        (marker + ellipsis).encode(encoding)
-    except UnicodeEncodeError:
-        marker, ellipsis = "o", "..."
-    label = f"{marker} Waiting for remote setup to start{ellipsis}"
-    width = max(1, columns - 1)
-    if len(label) > width:
-        label = label[:max(0, width - len(ellipsis))] + ellipsis[:width]
-    if color:
-        # Match the spinner (ansigray) and label (dim) of live progress.
-        label = "\x1b[37m" + label[:1] + "\x1b[0;2m" + label[1:] + "\x1b[0m"
-    return await write_diagnostic_async(label, stream=sys.stdout)
-
-
-async def erase_remote_handoff():
-    await write_diagnostic_async("\x1b[A\r\x1b[K", stream=sys.stdout, end="")
-
-
 def ssh_exit_confirmed(status, log):
     # OpenSSH also uses 255 when it did not receive an exit status.
     return status is not None and status >= 0 and (
@@ -331,40 +306,29 @@ def log_tail(path):
         return b""
 
 
-async def read_setup_summary(path, labels, color, finish_connect=None):
-    received_rows = False
-    while True:
-        try:
-            stream, peer = await asyncio.open_unix_connection(path, limit=16 * 1024 * 1024)
-            try:
-                while True:
-                    rows = json.loads(await stream.readuntil(b"\n"))
-                    if rows is not None and (not isinstance(rows, list) or any(
-                        not isinstance(row, list) or len(row) != 5 or type(row[0]) is not int or row[0] not in (0, 2)
-                        or not isinstance(row[1], str)
-                        or type(row[4]) is not int
-                        or any(type(n) not in (int, float) or not math.isfinite(n) for n in row[2:4])
-                        or row[2] > row[3] for row in rows
-                    )):
-                        return
-                    if finish_connect is not None:
-                        await finish_connect(True)
-                        finish_connect = None
-                    if rows is not None:
-                        received_rows = True
-                        await diagnostic_bytes_async(completed_rows(rows, labels, color))
-                    peer.write(b"1")
-                    await peer.drain()
-            finally:
-                with suppress(OSError):
-                    peer.close()
-                    await peer.wait_closed()
-        except asyncio.LimitOverrunError:
-            return
-        except (OSError, asyncio.IncompleteReadError, OverflowError, ValueError):
-            if received_rows:
-                return
-            await asyncio.sleep(.12)
+async def show_setup_events(listener, labels, live, color, timings, finish_connect):
+    peer, _ = await asyncio.get_running_loop().sock_accept(listener)
+    stream, replies = await asyncio.open_unix_connection(sock=peer, limit=16 * 1024 * 1024)
+
+    async def consume(run):
+        while line := await stream.readline():
+            event = json.loads(line)
+            if event is None:
+                # Let the foreground command take the terminal only after the
+                # last local frame is erased and retained timings are written.
+                await run.finish_display()
+                replies.write(b"1")
+                await replies.drain()
+            else:
+                run.setup_event(*event)
+
+    try:
+        await finish_connect(True)
+        await progress_async(consume, live, color, labels=labels, setup=True, timings=timings)
+    finally:
+        replies.close()
+        with suppress(OSError):
+            await replies.wait_closed()
 
 
 def pack_runner(source):
@@ -400,9 +364,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
     proxy, identity, public = ssh_options(name, store)
     ssh_host = "root@colab-runtime"
     drive_stage = "/dev/shm/oncolab-" + secrets.token_hex(12)
-    render_source = tuple(inspect.getsource(item) for item in
-                          (format_duration, display_label, SetupTimeline, completed_rows, setup_summary_socket, progress_async))
-    remote = "\n".join((f"_ONCOLAB_DEBUG = {debug!r}", *render_source, inspect.getsource(diagnostics), inspect.getsource(processes),
+    remote = "\n".join((f"_ONCOLAB_DEBUG = {debug!r}", inspect.getsource(diagnostics), inspect.getsource(processes),
                         inspect.getsource(expand_profile_env), files("oncolab").joinpath("remote.py").read_text()))
     jobdir = drive_stage + "-job"
     labels = preparation_labels(config, bool(copies))
@@ -454,10 +416,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
     tty = "-t" if sys.stdin.isatty() and sys.stdout.isatty() else "-T"
     live_payload = terminal and tty == "-t"
     timings = timings and sys.stderr is not None
-    summary_path = drive_stage + "-summary.sock" if timings else None
-    if summary_path:
-        config["summary_path"] = summary_path
-    config.update(debug=debug, timings=timings, progress_labels=labels)
+    config["debug"] = debug
     encoded_staging = {
         directory: {name: base64.b64encode(value.encode() if isinstance(value, str) else value).decode("ascii")
                     for name, value in entries.items()}
@@ -489,10 +448,16 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             await transfers.start(local_socket)
             resources.push_async_callback(transfers.close)
             connect_options.extend(("-R", f"{config['copy_socket']}:{local_socket}"))
-        summary_reader = None
-        local_summary = f"{tmp}/summary.sock" if summary_path else None
-        if local_summary:
-            connect_options.extend(("-L", f"{local_summary}:{summary_path}"))
+        progress_task = None
+        listener = None
+        if live_payload or timings:
+            local_progress = f"{tmp}/progress.sock"
+            listener = resources.enter_context(closing(socket.socket(socket.AF_UNIX)))
+            listener.bind(local_progress)
+            listener.listen(1)
+            listener.setblocking(False)
+            config["progress_socket"] = drive_stage + "-progress.sock"
+            connect_options.extend(("-R", f"{config['progress_socket']}:{local_progress}"))
         for local, remote_port in ports:
             connect_options.extend(("-L", f"127.0.0.1:{local}:127.0.0.1:{remote_port}"))
         terminal_connect = False
@@ -567,14 +532,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 if finish_connect is not None:
                     await finish_connect(ok, connected_at)
 
-            if live_payload and not timings and finish_connect is not None:
-                await finish_connect(True)
-            handoff = live_payload and not timings and await show_remote_handoff(color)
-            if local_summary:
-                summary_reader = asyncio.create_task(read_setup_summary(
-                    local_summary, labels, color, finish_ssh))
-            if handoff or live_payload and timings:
-                config["terminal_handoff" if handoff else "terminal_idle"] = STARTING_RUNNER
+            if listener is not None:
+                progress_task = asyncio.create_task(show_setup_events(
+                    listener, labels, live_payload, color, timings, finish_ssh))
             payload = shlex.join(["uv", "run", "--no-project", "python3", "-c", remote,
                                   drive_stage, str(int(color)), json.dumps(config), *command])
             # No replay after dispatch becomes possible: a lost mux response
@@ -593,14 +553,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             if refused or control_master_unavailable(ssh_error):
                 attempted.clear()
                 if status == 255:
-                    if handoff:
-                        await erase_remote_handoff()
                     raise SSHBootstrapError(status, ssh_error)
             remote_exit = not refused and ssh_exit_confirmed(status, ssh_error)
-            if timings or not live_payload:
-                await finish_ssh(remote_exit or b"master session id:" in ssh_error)
-            if handoff and refused:
-                await erase_remote_handoff()
+            await finish_ssh(remote_exit or b"master session id:" in ssh_error)
             if status == 255 and (error := ssh_transport_error(ssh_error)):
                 await show_ssh_error(error, debug)
             if status == 0:
@@ -611,10 +566,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             # before waiting on cleanup RPCs to the very same SSH connection.
             if session_resources is not None and attempted.is_set():
                 session_resources.push_async_callback(resources.pop_all().aclose)
-            if summary_reader is not None:
-                summary_reader.cancel()
-                with suppress(asyncio.CancelledError):
-                    await summary_reader
+            if progress_task is not None:
+                progress_task.cancel()
+                await asyncio.gather(progress_task, return_exceptions=True)
 
 
 def ssh_transport_error(log):
@@ -865,7 +819,7 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
                 [(0, CONNECTING, started, monotonic() if end is None else end, int(not ok))],
                 labels, color)
             timing_output = asyncio.create_task(diagnostic_bytes_async(rows))
-        # The setup-summary reader and the launcher's finally both call
+        # The setup event reader and the launcher's finally both call
         # this. Cancelling either waiter must not erase the one final row.
         await asyncio.shield(timing_output)
 

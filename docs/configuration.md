@@ -32,7 +32,10 @@ attempt budget on that VM. Key and host verification failures are not retried.
 
 During preparation, the terminal keeps its normal echo and line editing, as
 in `uv run`. The cursor rests at the right edge of the progress display
-between updates. Input stays available for SSH and the command.
+between updates. The local launcher draws the entire progress display. The VM sends
+setup events when steps change state. Between events the spinner and elapsed time
+advance on the local clock. Final durations use the times measured on the VM.
+Input stays available for SSH and the command.
 
 Use `--timings` to retain completed phases on stderr. Successful setup shows
 the dependency chain that determined its duration. A failed setup retains

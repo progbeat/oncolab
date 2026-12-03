@@ -25,7 +25,6 @@ if __package__:
     from .diagnostics import Diagnostics, diagnostic_bytes_async, outcome, safe_subprocess_details
     from .env import expand_profile_env
     from .processes import command_result, run_until_signal, start_group, stop_group
-    from .progress import progress_async
 
 
 _ONCOLAB_COLOR = False
@@ -649,35 +648,66 @@ def load_staged_json(directory, key, label):
         claimed.unlink(missing_ok=True)
 
 
+@asynccontextmanager
+async def setup_events(path):
+    """Stream changes to the launcher. Only handoff waits for the display."""
+    reader = writer = None
+    if path:
+        with suppress(OSError):
+            reader, writer = await asyncio.open_unix_connection(path)
+
+    async def run(_description, command):
+        return await command()
+
+    pending = False
+
+    def emit(kind, *fields):
+        nonlocal pending
+        if not writer.is_closing():
+            writer.write(json.dumps((kind, *fields)).encode() + b"\n")
+            pending = True
+
+    async def flush():
+        nonlocal pending
+        if pending:
+            pending = False
+            try:
+                writer.write(b"null\n")
+                await writer.drain()
+                await reader.readexactly(1)
+            except (OSError, asyncio.IncompleteReadError):
+                writer.transport.abort()
+
+    if writer is not None:
+        run.setup_event = emit
+    try:
+        yield run, flush
+    except Exception:
+        await flush()
+        raise
+    else:
+        await flush()
+    finally:
+        if writer is not None:
+            # All normal events were acknowledged. On cancellation, discard
+            # outstanding events without waiting for a stalled connection.
+            writer.transport.abort()
+            with suppress(OSError):
+                await writer.wait_closed()
+
+
+
 async def run_remote():
     global _ONCOLAB_COLOR
     directory, color, raw_plan, *command = sys.argv[1:]
     _ONCOLAB_COLOR = color == "1"
     plan = json.loads(raw_plan)
-    live = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
-    handoff = plan.get("terminal_handoff")
-
-    async def takeover(erase=True):
-        nonlocal handoff
-        if handoff:
-            handoff = None
-            await diagnostic_bytes_async(b"\x1b[A\r" + (b"\x1b[K" if erase else b""), sys.stdout)
-
     ssh_path = os.environ["PATH"]
     os.environ["PATH"] = str(Path.home() / ".local/bin") + ":" + ssh_path
     drive = None
     jobdir = Path(plan["jobdir"]) if "jobdir" in plan else None
     setup_env, command_env, profile_command_env = {}, {}, {}
     lifecycle = Lifecycle()
-    async def prepare(run):
-        result = await lifecycle.prepare(run, plan, drive)
-        if not result and lifecycle.services:
-            # A service may exit while the timing reader acknowledges readiness.
-            await run.finish_display()
-            await takeover()
-            lifecycle.check_services(getattr(run, "setup_event", None))
-        return result
-
     status = 1
     try:
         try:
@@ -695,27 +725,23 @@ async def run_remote():
             if not plan.get("copy_supplies_workdir"):
                 enter_workdir(plan)
             lifecycle.configure_environment(plan["mounts"], setup_env)
-            options = {"labels": plan["progress_labels"]} if "progress_labels" in plan else {}
-            if live:
-                lifecycle.setup_output = []
             try:
-                status = await progress_async(
-                    prepare, live, _ONCOLAB_COLOR,
-                    idle=handoff or plan.get("terminal_idle"), takeover=partial(takeover, False), setup=True,
-                    timings=plan.get("timings", False), summary_path=plan.get("summary_path"), **options,
-                )
+                async with setup_events(plan.get("progress_socket")) as (run, flush):
+                    if getattr(run, "setup_event", None):
+                        lifecycle.setup_output = []
+                    status = await lifecycle.prepare(run, plan, drive)
+                    if not status and lifecycle.services:
+                        await flush()
+                        lifecycle.check_services(getattr(run, "setup_event", None))
             finally:
                 await lifecycle.flush_setup_output()
             if not status:
-                await takeover()
                 status = await start_payload(lifecycle, [*plan["entrypoint"], *command],
                                              ssh_path, profile_command_env, command_env)
         except (OSError, RuntimeError) as exc:
-            await takeover()
             await report_async("Remote preparation failed", str(exc))
             status = status or 1
         except Exception as exc:
-            await takeover()
             await internal_error("remote preparation", exc, plan.get("debug"))
             status = status or 1
         if status:

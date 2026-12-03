@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 from oncolab.diagnostics import outcome
 from oncolab.duration import format_duration
-from oncolab.progress import SetupTimeline, display_label, progress_async
+from oncolab.progress import SetupTimeline, display_label
 from oncolab.remote import Lifecycle
 
 from process_fixture import run_command, wait_pty_exit
@@ -204,24 +204,6 @@ assert asyncio.run(diagnostic_bytes_async(b'diagnostic\n'))
                 asyncio.run(cli.allocate(SimpleNamespace(timings=True), False, False, None, ()))
         self.assertRegex(write.await_args.args[0].decode(), r"✗ Creating Colab VM… +\d+\.\ds")
 
-    def test_headless_timings_confirm_ssh_before_setup(self):
-        seen = []
-
-        async def send(rows):
-            seen.append(rows)
-
-        def summary(_):
-            yield send
-
-        async def setup(_):
-            self.assertEqual(seen, [None])
-            return 1
-
-        with patch("oncolab.progress.setup_summary_socket", summary):
-            self.assertEqual(asyncio.run(progress_async(
-                setup, False, False, setup=True, timings=True, summary_path="fixture",
-            )), 1)
-
     def test_setup_checks_follow_readiness_and_drop_eliminated_branches(self):
         timeline = SetupTimeline()
         event = timeline.event
@@ -279,6 +261,8 @@ async def exercise(run):
     await asyncio.sleep(.25)
     event("setup-done", "next", monotonic(), 0)
     event("setup-finish", monotonic(), 0)
+    if TIMINGS:
+        await asyncio.sleep(.45)  # The handoff can arrive later than the status.
 
 progress(exercise, True, False, setup=True, timings=TIMINGS,
          labels=["Setting up…", "  First job…", "  Next job…"])
@@ -294,6 +278,9 @@ print("COMMAND_OUTPUT")
                 bottom = "First job…" if timings else "Brief job…"
                 self.assertRegex(raw, bottom + r"[^\n]*?\x1b\[59C")
                 if timings:
+                    live = re.findall(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Setting up… +(\d+\.\d)s", plain)
+                    final = re.findall(r"✓ Setting up… +(\d+\.\d)s", plain)
+                    self.assertLessEqual(max(map(float, live)), float(final[-1]) + .1)
                     self.assertRegex(plain, r"✓ Setting up… +0\.\ds\r?\n  ✓ First job… +0\.\ds\r?\n"
                                             r"  ✓ Next job… +0\.\ds\r?\nCOMMAND_OUTPUT")
                 else:
@@ -305,16 +292,9 @@ print("COMMAND_OUTPUT")
     def test_tty_setup_steps_share_elapsed_column_and_leave_no_final_row(self):
         script = """
 import asyncio
-import inspect
-import sys
 from time import monotonic
 from oncolab.allocation import AllocationLabel
-from oncolab.duration import format_duration as installed_format_duration
-from oncolab.progress import progress as installed_progress, progress_async
-# The VM gets these functions' source, not the installed modules.
-exec(inspect.getsource(installed_format_duration))
-exec(inspect.getsource(progress_async))
-exec(inspect.getsource(installed_progress))
+from oncolab.progress import progress
 allocation = AllocationLabel()
 allocation.state = ("Waiting…", "time out", monotonic() + 3 * 86400, "CPU · attempt 2/4")
 labels = ["Short…", "Long planned step with 漢", "Waiting…"]

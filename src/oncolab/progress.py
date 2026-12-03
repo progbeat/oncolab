@@ -13,7 +13,6 @@ ALLOCATING = "Creating Colab VM…"
 CHECKING_LOGIN = "Checking Colab sign-in…"
 WAITING = "Waiting to retry…"
 CONNECTING = "Connecting via SSH…"
-STARTING_RUNNER = "Preparing remote command…"
 SETTING_UP = "Setting up…"
 COPYING = "Copying files…"
 DRIVE_PREPARATION = ("Preparing FUSE…", "Preparing rclone…", "Starting Drive mounts…")
@@ -25,7 +24,7 @@ def display_label(label):
 
 
 def preparation_labels(plan, has_copy=False):
-    labels = [ALLOCATING, CHECKING_LOGIN, WAITING, CONNECTING, STARTING_RUNNER, SETTING_UP]
+    labels = [ALLOCATING, CHECKING_LOGIN, WAITING, CONNECTING, SETTING_UP]
     if has_copy:
         labels.append("  " + COPYING)
     setup = plan.get("setup", {})
@@ -95,7 +94,7 @@ class SetupTimeline:
     def rows(self, timings):
         if self.started is None:
             return []
-        if self.finished is not None and not timings:
+        if self.finished is not None and (not timings or self.status is None):
             return []
         rows = [(0, "Setting up…", self.started, self.finished, self.status)]
         keep = self.candidates() if timings else set()
@@ -117,14 +116,7 @@ def completed_rows(rows, labels, color):
     import termios
     from contextlib import suppress
 
-    try:
-        from prompt_toolkit.utils import get_cwidth
-    except ImportError:  # A noninteractive VM does not need prompt_toolkit.
-        from unicodedata import combining, east_asian_width
-
-        def get_cwidth(value):
-            return sum((2 if east_asian_width(char) in "WF" else 1)
-                       for char in value if not combining(char))
+    from prompt_toolkit.utils import get_cwidth
 
     stream = sys.stderr
     if stream is None:
@@ -175,74 +167,15 @@ def completed_rows(rows, labels, color):
     return bytes(lines)
 
 
-def setup_summary_socket(path):
-    """A separate SSH stream keeps retained rows off the command's PTY."""
-    import asyncio
-    import json
+async def progress_async(work, live, color, *, labels=(), setup=False, timings=False):
     import os
-    import socket
-    from contextlib import suppress
-
-    listener = peer = None
-    bound = False
-    try:
-        if path:
-            try:
-                listener = socket.socket(socket.AF_UNIX)
-                listener.bind(path)
-                bound = True
-                os.chmod(path, 0o600)
-                listener.listen(1)
-                listener.setblocking(False)
-            except OSError:
-                if listener is not None:
-                    listener.close()
-                listener = None
-
-        async def send(rows):
-            nonlocal peer
-            if listener is None:
-                return
-            loop = asyncio.get_running_loop()
-            try:
-                if peer is None:
-                    async with asyncio.timeout(1):
-                        peer, _ = await loop.sock_accept(listener)
-                async with asyncio.timeout(.5):
-                    await loop.sock_sendall(peer, json.dumps(rows).encode() + b"\n")
-                    await loop.sock_recv(peer, 1)
-            except OSError:
-                if peer is not None:
-                    peer.close()
-                    peer = None
-
-        yield send if path else None
-    finally:
-        if peer is not None:
-            peer.close()
-        if listener is not None:
-            listener.close()
-        if bound:
-            with suppress(OSError):
-                os.unlink(path)
-
-
-async def progress_async(work, live, color, *, labels=(), idle=None, takeover=None,
-                         setup=False, timings=False, summary_path=None):
-    import asyncio
-    import os
-    from contextlib import ExitStack, contextmanager, suppress
+    from contextlib import ExitStack, suppress
     from time import monotonic
 
-    # The remote runner receives this function and the duration formatter without their modules.
     refresh_interval = 0.1
     timeline = SetupTimeline() if setup and (live or timings) else None
-    with ExitStack() as outer, ExitStack() as stack:
-        send_summary = outer.enter_context(contextmanager(setup_summary_socket)(summary_path)) if summary_path else None
-        # The forwarded timing stream confirms that SSH entered the runner
-        # before setup, even when there is no terminal to render on.
-        if send_summary is not None:
-            await send_summary(None)
+    clock_offset = float("inf")
+    with ExitStack() as stack:
         bar = None
         if live:
             native_input = sys.stdin is not None and sys.stdin.isatty()
@@ -496,13 +429,6 @@ async def progress_async(work, live, color, *, labels=(), idle=None, takeover=No
                                        "retry-reason": "ansiyellow", "check": "ansigreen", "failed": "ansired"} if color else {}),
                 input=keys, output=output,
             )
-            if idle:
-                # Show the handoff until the first setup event arrives.
-                waiting = ProgressBarCounter(bar, None, idle, False, None)
-                waiting.started = monotonic()
-                bar.counters.append(waiting)
-            if takeover:
-                await takeover()
             stack.enter_context(bar)
 
         async def run(label, command):
@@ -522,10 +448,14 @@ async def progress_async(work, live, color, *, labels=(), idle=None, takeover=No
                 bar.invalidate()
 
         def setup_event(kind, *fields):
+            nonlocal clock_offset
+            if bar is not None and kind != "setup-job":
+                # Each receipt bounds the offset between the two clocks. A
+                # delayed earlier event must not put a new start in the future.
+                when = fields[0] if kind in ("setup-start", "setup-finish") else fields[1]
+                clock_offset = min(clock_offset, monotonic() - when)
             timeline.event(kind, *fields)
             if bar is not None:
-                if kind == "setup-finish":
-                    return  # The renderer is about to erase its last live frame.
                 if kind == "setup-job":
                     if fields[1]:
                         reserve("  " + display_label(fields[1]))
@@ -533,7 +463,9 @@ async def progress_async(work, live, color, *, labels=(), idle=None, takeover=No
                 counters = []
                 for indent, label, started, ended, status in timeline.rows(timings):
                     counter = ProgressBarCounter(bar, None, label, False, None)
-                    counter.started, counter.ended, counter.indent, counter.status = started, ended, indent, status
+                    counter.started = started + clock_offset
+                    counter.ended = ended + clock_offset if ended is not None else None
+                    counter.indent, counter.status = indent, status
                     counters.append(counter)
                 bar.counters[:] = counters
                 bar.invalidate()
@@ -550,10 +482,7 @@ async def progress_async(work, live, color, *, labels=(), idle=None, takeover=No
                 rows = [row for row in timeline.rows(True) if row not in published]
                 if rows:
                     published.update(rows)
-                    if send_summary is not None:
-                        await send_summary(rows)
-                    else:
-                        await diagnostic_bytes_async(completed_rows(rows, labels, color))
+                    await diagnostic_bytes_async(completed_rows(rows, labels, color))
 
         run.finish_display = finish_display
         run.invalidate = bar.invalidate if bar else None
@@ -563,7 +492,6 @@ async def progress_async(work, live, color, *, labels=(), idle=None, takeover=No
             return await work(run)
         finally:
             await finish_display()
-
 
 
 def progress(*args, **kwargs):

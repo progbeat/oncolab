@@ -15,6 +15,7 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import AsyncMock, Mock, patch
 
+from oncolab.progress import progress_async
 from oncolab import cli, remote
 from oncolab.remote import queue_vm_release
 from oncolab.config import ConfigError, plan
@@ -316,7 +317,7 @@ class Teardown(unittest.TestCase):
                 await remote.DriveMounts(tmp).attach(mount)
             with (patch("sys.argv", ["remote.py", tmp, "0", json.dumps(plan), "true"]),
                   patch.dict(os.environ), patch.object(remote, "enter_workdir"),
-                  patch.object(remote, "progress_async", prepare), patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                  patch.object(remote.Lifecycle, "prepare", prepare), patch("sys.stderr", new_callable=io.StringIO) as stderr):
                 self.assertEqual(remote.main(), 1)
             self.assertIn(f"Mount target must be an empty directory without symlinks: {tmp}", stderr.getvalue())
 
@@ -328,7 +329,7 @@ class Teardown(unittest.TestCase):
             argv = ["remote.py", str(Path(tmp) / "drive"), "0", json.dumps(plan), "unused"]
             with (patch("sys.argv", argv), patch.dict(os.environ),
                   patch.object(remote, "enter_workdir") as enter,
-                  patch.object(remote, "progress_async") as progress,
+                  patch.object(remote.Lifecycle, "prepare") as progress,
                   patch("sys.stderr", new_callable=io.StringIO) as stderr):
                 self.assertEqual(remote.main(), 1)
                 self.assertIn("Staged environment is missing", stderr.getvalue())
@@ -636,7 +637,7 @@ run = "true"
             with (self.subTest(check=check), patch("sys.stderr", new_callable=io.StringIO) as stderr,
                   patch.object(remote, "receive_files", return_value=subprocess.CompletedProcess([], 0)),
                   patch.object(remote, "enter_workdir"), patch.object(lifecycle, "run_step") as launch):
-                status = await remote.progress_async(
+                status = await progress_async(
                     lambda run: lifecycle.prepare(run, config, None),
                     False, False, setup=True, timings=True)
                 self.assertEqual(status, 1)
@@ -1064,30 +1065,6 @@ target = "/mnt/work"
             allocate.assert_not_called()
             self.assertIn("[cancelled]", stderr.getvalue())
             self.assertNotIn("exporter readiness expired", stderr.getvalue())
-
-    def test_failed_handoff_output_does_not_authorize_cursor_takeover(self):
-        from contextlib import nullcontext
-
-        events = []
-
-        async def mark_connected(ok):
-            events.append(("connected", ok))
-
-        async def handoff_output(_color):
-            events.append(("handoff", None))
-            return False
-
-        config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
-        with (connected_ssh(),
-              patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True),
-              patch.object(cli, "show_remote_handoff", side_effect=handoff_output),
-              patch.object(cli, "terminal_settings", return_value=nullcontext((None, None))),
-              patch.object(cli, "call_command_ssh", return_value=(0, b"", False)) as launch):
-            self.assertEqual(asyncio.run(cli.run_session("test", config, None, None, ["true"], False, True, False, Event(),
-                                                         finish_connect=mark_connected)), 0)
-        self.assertEqual(events, [("connected", True), ("handoff", None)])
-        arguments = shlex.split(launch.call_args.args[0][-1])
-        self.assertNotIn("terminal_handoff", json.loads(arguments[-2]))
 
     def test_failed_ssh_timing_excludes_connection_cleanup(self):
         now = 0

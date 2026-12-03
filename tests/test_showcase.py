@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from signal import SIGKILL
 from unittest.mock import patch
 
 from oncolab import cli, remote
+from oncolab.progress import progress_async
 from oncolab.transfers import FileTransfers
 from oncolab.config import ConfigError, plan
 
@@ -171,27 +173,41 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
         service = SimpleNamespace(returncode=None)
         summaries = []
 
-        async def send(rows):
-            if rows is not None:
-                summaries.append([(row[1], row[-1]) for row in rows])
+        async def write(data):
+            summaries.append(data.decode())
+            if "✓ Service" in summaries[-1]:
+                # Simulate a long network delay before the handoff acknowledgement.
+                loop = asyncio.get_running_loop()
+                clock = loop.time
+                with patch.object(loop, "time", lambda: clock() + 30):
+                    await asyncio.sleep(.02)
                 service.returncode = 7
-
-        def summary(_):
-            yield send
 
         async def start(lifecycle, name, step, stdin):
             lifecycle.services[name] = service
 
-        plan = {"setup": {"service": {"description": "Service", "needs": [], "start": ["unused"]}},
-                "mounts": {}, "entrypoint": [], "timings": True, "summary_path": "fixture"}
-        with (patch.dict(os.environ), patch.object(remote, "enter_workdir"),
-              patch.object(remote.sys, "argv", ["remote", "/unused", "0", json.dumps(plan), "true"]),
-              patch("oncolab.progress.setup_summary_socket", summary), patch.object(remote.Lifecycle, "start", start),
-              patch.object(remote, "stop_group"), patch("sys.stderr", new_callable=io.StringIO) as stderr,
-              patch.object(remote, "start_payload") as payload):
-            self.assertEqual(await remote.run_remote(), 1)
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as listener:
+            path = str(Path(tmp) / "events")
+            listener.bind(path)
+            listener.listen(1)
+            listener.setblocking(False)
+            plan = {"setup": {"service": {"description": "Service", "needs": [], "start": ["unused"]}},
+                    "mounts": {}, "entrypoint": [], "progress_socket": path}
+            async def connected(ok):
+                self.assertTrue(ok)
+                summaries.append("connected")
+            with (patch.dict(os.environ), patch.object(remote, "enter_workdir"),
+                  patch.object(remote.sys, "argv", ["remote", "/unused", "0", json.dumps(plan), "true"]),
+                  patch("oncolab.progress.diagnostic_bytes_async", write), patch.object(remote.Lifecycle, "start", start),
+                  patch.object(remote, "stop_group"), patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                  patch.object(remote, "start_payload", return_value=7) as payload):
+                status, _ = await asyncio.wait_for(asyncio.gather(
+                    remote.run_remote(), cli.show_setup_events(listener, [], False, False, True, connected)), 45)
+            self.assertEqual(status, 1)
         self.assertIn("Service exited before the main command", stderr.getvalue())
-        self.assertEqual(summaries, [[("Setting up…", 0), ("Service", 0)], [("Service", 7)]])
+        self.assertEqual(summaries[0], "connected")
+        self.assertIn("✓ Service", summaries[1])
+        self.assertIn("✗ Service", summaries[2])
         payload.assert_not_called()
 
     async def test_failed_hook_retains_service_that_exited_after_readiness(self):
@@ -210,7 +226,7 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
 
         with (patch.object(lifecycle, "run_step", step),
               patch("sys.stderr", new_callable=io.StringIO) as stderr):
-            result = await remote.progress_async(
+            result = await progress_async(
                 lambda run: lifecycle.prepare(run, {"setup": graph}, None), False, False, setup=True, timings=True)
         self.assertEqual(result, 7)
         self.assertIn("[Setup failed] Hook (exit 7).", stderr.getvalue())
