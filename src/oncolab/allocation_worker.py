@@ -1,8 +1,7 @@
 """Own Colab API operations in the installed Colab CLI's Python.
 
-Authentication, allocation identity, HTTP retries, and confirmation of
-release belong here. The caller decides when to release a handed-off VM;
-this worker implements how, without inspecting SSH or running commands.
+Authentication, allocation identity, HTTP retries, and release requests belong here.
+The caller decides when to release a handed-off VM.
 """
 
 import json
@@ -13,7 +12,6 @@ import signal
 import sys
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep
 from urllib.parse import urlsplit
@@ -34,13 +32,11 @@ LOGIN = "No usable Colab credentials. Run 'colab sessions' in a terminal to sign
 # The worker runs as a standalone script in the Colab CLI environment.
 # Use fixed exit codes, not its stderr, to transport release diagnostics.
 # Leave 1 and 2 for interpreter and unhandled failures.
-STOP_INVALID, STOP_AUTH, STOP_LOOKUP, STOP_NOT_VISIBLE, STOP_UNCONFIRMED = range(20, 25)
+STOP_INVALID, STOP_AUTH, STOP_UNCONFIRMED = 20, 21, 24
 STOP_DETAILS = {
     STOP_INVALID: "Invalid release request",
     STOP_AUTH: "Could not load Colab credentials",
-    STOP_LOOKUP: "Could not look up the VM under the current Colab account",
-    STOP_NOT_VISIBLE: "Stop not attempted: VM is not visible under the current Colab account",
-    STOP_UNCONFIRMED: "The release request or verification did not confirm that the VM stopped",
+    STOP_UNCONFIRMED: "Colab did not acknowledge the release request",
 }
 
 
@@ -54,6 +50,10 @@ class Failure(Exception):
         self.detail = detail or message
         self.retry_after_hint = retry_after_hint
         self.refresh_before_stop = refresh_before_stop
+
+
+class EndpointGone(Failure):
+    """The release endpoint reported that the VM is already absent."""
 
 
 def emit(**event):
@@ -185,6 +185,9 @@ class Allocation:
                           detail="request timed out" if timed_out else "network error") from None
         code = response.status_code
         if not 200 <= code < 300:
+            release_request = path.startswith("/unassign/")
+            if release_request and code in (404, 410):
+                raise EndpointGone(f"HTTP {code}")
             reason = {400: "invalid request or accelerator not available to this account",
                       401: LOGIN, 403: "Access denied; check the signed-in account",
                       412: "Allocation refused (session, usage or capacity limit)",
@@ -206,13 +209,12 @@ class Allocation:
             # wait for hours, and never start another request before it ends.
             # An explicit throttling response refuses this stop; it is not
             # an ambiguous write failure. Retry only inside the release deadline.
-            release_request = path == "/assignments" or path.startswith("/unassign/")
             reconciling = method == "GET" and path == "/assign" and self.uncertain
             can_retry = code in retry_details or (code == 429 and (release_request or reconciling))
             raise Failure(f"HTTP {code}: {reason}", retry=can_retry,
                           delay=delay, retry_after_hint=show_holdoff and bool(delay),
                           uncertain=method == "POST" and code >= 500, detail=retry_details.get(code),
-                          refresh_before_stop=code == 401 and method == "POST" and path.startswith("/unassign/"))
+                          refresh_before_stop=code == 401 and method == "POST" and release_request)
         raw = response.text.removeprefix(")]}'\n")
         try:
             data = json.loads(raw) if raw.strip() else {}
@@ -283,11 +285,11 @@ class Allocation:
     def cleanup(self):
         if not self.endpoint and not self.uncertain:
             return
-        emit(label="Checking Colab VM…", detail="checking whether allocation completed")
         if self.endpoint:
             return self.stop(self.endpoint)
+        emit(label="Checking Colab VM…", detail="checking whether allocation completed")
         # Reconcile only part of the deadline, reserving the rest for
-        # stopping an exact VM and checking release.
+        # stopping an exact VM.
         deadline = monotonic() + 10
         while (remaining := deadline - 5.5 - monotonic()) > 0:
             holdoff = self.reconcile_after - monotonic()
@@ -306,13 +308,6 @@ class Allocation:
         if not self.endpoint:
             return "Colab did not confirm a VM ID; no identified VM could be stopped."
         self.stop(self.endpoint, timeout=max(0, deadline - monotonic()))
-
-    def assignments(self, *, timeout):
-        rows = self.request("GET", "/assignments", timeout=timeout).get("assignments")
-        if not isinstance(rows, list) or any(not isinstance(row, dict) or
-                not valid_endpoint(row.get("endpoint")) for row in rows):
-            raise Failure("Google Colab returned an invalid assignment list")
-        return {row["endpoint"] for row in rows}
 
     def refresh_credentials(self, timeout):
         from google.auth.exceptions import RefreshError, TransportError
@@ -338,64 +333,39 @@ class Allocation:
         return True
 
     def stop(self, endpoint, *, timeout=10):
-        """Request release, then confirm this exact endpoint is absent."""
+        """Release this endpoint using the same token exchange as colab stop."""
         deadline = monotonic() + timeout
         path = "/unassign/" + endpoint
-        holdoff = 0
-        # Retry only when the stop was not sent or explicitly rejected.
-        # After an ambiguous POST, only verify the result.
         for attempt in range(2):
             if (remaining := deadline - monotonic()) <= 0:
                 break
             try:
-                token = self.request("GET", path, timeout=min(3, remaining * .4)).get("token")
-                if isinstance(token, str) and token and (remaining := deadline - monotonic()) > 0:
-                    self.request("POST", path, token=token, timeout=min(3, remaining * .65))
-            except Failure as exc:
-                if (attempt or exc.uncertain or not (exc.retry or exc.refresh_before_stop)
-                        or exc.delay + 2 >= deadline - monotonic()):
-                    holdoff = exc.delay
+                token = self.request("GET", path, timeout=min(3, remaining)).get("token")
+                if not isinstance(token, str) or not token:
+                    raise Failure("Colab did not return a release token")
+                if (remaining := deadline - monotonic()) <= 0:
                     break
-                if exc.refresh_before_stop:
-                    if exc.delay:
-                        sleep(exc.delay)
-                    remaining = deadline - monotonic()
-                    if remaining <= 0 or not self.refresh_credentials(min(3, remaining * .4)):
-                        break
-                else:
-                    sleep(max(.25, exc.delay))
-            else:
-                break
-        while (remaining := deadline - monotonic()) > 0:
-            if holdoff >= remaining:
-                break
-            if holdoff:
-                sleep(holdoff)
-                holdoff = 0
-                continue
-            delay = .35
-            try:
-                assignments = self.assignments(timeout=min(2, remaining))
+                self.request("POST", path, token=token, timeout=min(3, remaining))
+                return
+            except EndpointGone:
+                return
             except Failure as exc:
-                if not exc.retry:
+                if attempt or exc.uncertain or not (exc.retry or exc.refresh_before_stop):
                     raise
-                delay = max(delay, exc.delay)
-            else:
-                if endpoint not in assignments:
-                    return
-            if delay >= deadline - monotonic():
-                break
-            sleep(delay)
-        raise Failure("Could not confirm VM release")
+                delay = exc.delay if exc.refresh_before_stop else max(.25, exc.delay)
+                if delay >= deadline - monotonic():
+                    raise
+                if delay:
+                    sleep(delay)
+                if exc.refresh_before_stop:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0 or not self.refresh_credentials(min(3, remaining)):
+                        raise
+        raise Failure("Colab release request timed out")
 
 
 def valid_endpoint(value):
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value)
-
-
-def release_grant(session):
-    token = getattr(getattr(session, "credentials", None), "refresh_token", None)
-    return sha256(token.encode()).hexdigest() if isinstance(token, str) and token else None
 
 
 def save_session(store, name, result, allocation):
@@ -412,7 +382,6 @@ def save_session(store, name, result, allocation):
         raise Failure("Google Colab returned invalid SSH connection details")
     state = dict(name=name, endpoint=allocation.endpoint, token=token, url=url,
                  token_expires_at=(datetime.now(timezone.utc) + timedelta(seconds=duration)).isoformat(),
-                 _release_grant=release_grant(allocation.session),
                  variant=allocation.params["variant"], accelerator=allocation.params["accelerator"],
                  machine_shape="HIGH_RAM" if allocation.params.get("shape") == "hm" else "STANDARD")
     pending = Path(store).with_suffix(".tmp")
@@ -421,49 +390,23 @@ def save_session(store, name, result, allocation):
     pending.replace(store)
 
 
-def retry_stop_preflight(check, deadline):
-    while (remaining := deadline - monotonic()) > 0:
+def stop_owned_vm(endpoint):
+    release_deadline = monotonic() + 13
+    auth_deadline = release_deadline - 10
+    while True:
         try:
-            return check(remaining)
+            session, writer = connect()
+            break
         except Failure as exc:
             delay = max(.25, exc.delay)
-            if not exc.retry or delay >= deadline - monotonic():
-                raise
+            if not exc.retry or delay >= auth_deadline - monotonic():
+                return STOP_AUTH
             sleep(delay)
-    raise Failure("Colab release preflight timed out")
-
-
-def stop_owned_vm(endpoint, grant):
-    # Leave time to send the stop and confirm it within the parent's 14s
-    # limit. Only these side-effect-free preflight checks can be retried here.
-    started = monotonic()
-    release_deadline = started + 13
-    try:
-        session, writer = retry_stop_preflight(lambda _: connect(), started + 3)
-    except (Failure, OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return STOP_AUTH
+            if monotonic() >= auth_deadline:
+                return STOP_AUTH
+        except (OSError, ValueError):
+            return STOP_AUTH
     backend = Allocation(session, "NONE", "DEFAULT", False, write_session=writer)
-    # With a changed or missing grant, require positive evidence that
-    # this exact VM is visible to these credentials before stopping it.
-    try:
-        same_account = bool(grant) and release_grant(session) == grant
-        if not same_account:
-            # Authentication may finish late. Give ownership lookup its own
-            # window, while reserving time for the stop and verification.
-            now = monotonic()
-            remaining = release_deadline - now
-            if remaining <= 0:
-                return STOP_LOOKUP
-            # Keep the normal stop reserve when possible; if auth ran
-            # long, still give lookup a bounded share of what remains.
-            lookup_window = min(3, max(remaining - 5.5, remaining / 4))
-            assignments = retry_stop_preflight(
-                lambda budget: backend.assignments(timeout=min(2, budget)),
-                now + lookup_window)
-            if endpoint not in assignments:
-                return STOP_NOT_VISIBLE
-    except (Failure, OSError):
-        return STOP_LOOKUP
     try:
         backend.stop(endpoint, timeout=min(10, max(0, release_deadline - monotonic())))
     except (Failure, OSError):
@@ -474,10 +417,9 @@ def stop_owned_vm(endpoint, grant):
 def main(diagnostic=None):
     if len(sys.argv) == 3 and sys.argv[1] == "--stop":
         endpoint = sys.argv[2]
-        grant = sys.stdin.read(65)
-        if not valid_endpoint(endpoint) or (grant and not re.fullmatch(r"[0-9a-f]{64}", grant)):
+        if not valid_endpoint(endpoint):
             return STOP_INVALID
-        return stop_owned_vm(endpoint, grant)
+        return stop_owned_vm(endpoint)
     store, name, accelerator, variant, high_mem, attempts, debug, timeout, backoff = sys.argv[1:10]
     use_color = sys.argv[10:] == ["1"]
     backend = None
@@ -512,7 +454,7 @@ def main(diagnostic=None):
             try:
                 uncertain = backend.cleanup()
             except Exception as exc:
-                uncertain = f"Could not verify release of VM {backend.endpoint!r}."
+                uncertain = f"Colab did not acknowledge the release request for VM {backend.endpoint!r}."
                 debug_error(exc)
             finally:
                 signal.signal(signal.SIGINT, previous)

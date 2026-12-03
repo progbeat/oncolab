@@ -137,8 +137,7 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
                             else 'shift 2; exec "$@"\n'))
             uv.chmod(0o755)
             released = root / "released"
-            if fail_setup:
-                env["TEST_RELEASE_MARKER"] = str(released)
+            env["TEST_RELEASE_MARKER"] = str(released)
             if missing_uv:
                 env.update(TEST_UV_MISSING="1", TEST_RELEASE_MARKER=str(released), TEST_RELEASE_STATUS="21")
             if bad_workdir:
@@ -155,7 +154,8 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
             if runner_killed:
                 self.assertEqual(result.returncode, 137, result.stderr)
                 self.assertEqual(result.stdout, "")
-                self.assertRegex(result.stderr, r"✗ Setting up… +\d+\.\ds\n  ✓ Starting remote setup… +\d+\.\ds")
+                self.assertRegex(result.stderr, r"✗ Setting up… +\d+\.\ds")
+                self.assertNotIn("Starting remote setup…", result.stderr)
                 return
             if bad_workdir:
                 self.assertEqual(result.returncode, 1, result.stderr)
@@ -167,7 +167,7 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
                 self.assertIn("[Setup failed]", result.stderr)
                 self.assertEqual(result.stdout, "")
                 self.assertEqual((work / "attempts").read_text(), "started\n")
-                self.assertTrue(released.exists())
+                self.assertFalse(released.exists())
                 return
             if missing_uv:
                 self.assertEqual(result.returncode, 127)
@@ -182,6 +182,7 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
                 self.assertTrue(released.exists())
                 return
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(released.exists())
             self.assertEqual(result.stdout, "main stdin\n")
             self.assertEqual((work / "data").read_text(), "copied")
             self.assertEqual((work / "data").stat().st_mode & 0o777, 0o640)

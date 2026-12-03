@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import signal
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -19,12 +20,6 @@ def teardown_plan(directory, hook):
         "job": {"description": "fixture", "needs": [], "argv": ["true"],
                 "teardown": [sys.executable, "-c", hook]},
     }}
-
-
-NO_VM_RUNNER = (
-    "from unittest.mock import AsyncMock; from oncolab import remote; remote.queue_vm_release = AsyncMock(); "
-    "raise SystemExit(remote.main())"
-)
 
 
 class RemoteSSH(unittest.IsolatedAsyncioTestCase):
@@ -60,20 +55,20 @@ sys.exit(asyncio.run(run_payload(argv, os.environ)))
                 f"from pathlib import Path; Path({str(root / 'started-in-workdir')!r}).touch()")
             (modules / "google" / "colab" / "runtime.py").write_text(
                 f"from pathlib import Path\ndef unassign(): Path({str(root / 'released')!r}).touch()")
-            worker = """
-import asyncio, os
-from oncolab import remote
-os.chdir(os.environ["TEST_WORKDIR"])
-os.environ["PYTHONPATH"] = os.pathsep.join((".", os.environ["TEST_MODULES"]))
-asyncio.run(remote.queue_vm_release(grace=0))
-"""
-            env = dict(os.environ, TEST_WORKDIR=str(work), TEST_MODULES=str(modules), TBE_RUNTIME_ADDR="fixture")
-            await run_command([sys.executable, "-c", worker], check=True, timeout=8, env=env)
+            from oncolab.cli import with_remote_shutdown
+
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join((".", str(modules))), TBE_RUNTIME_ADDR="fixture")
+            # The release helper waits for the SSH parent. Use a short-lived shell here.
+            command = with_remote_shutdown("exit 7", "fixture-vm")
+            result = await run_command(["sh", "-c", "sh -c " + shlex.quote(command) + "; exit $?"], cwd=work, env=env)
+            self.assertEqual(result.returncode, 7)
             await wait_file(root / "released")
             self.assertFalse((root / "started-in-workdir").exists())
             (modules / "google" / "colab" / "runtime.py").write_text("raise ImportError('missing runtime')")
-            failed = await run_command([sys.executable, "-c", worker], timeout=8, env=env)
-            self.assertNotEqual(failed.returncode, 0)
+            failed = await run_command(["sh", "-c", command], cwd=work, env=env)
+            self.assertEqual(failed.returncode, 7)
+            self.assertIn(b"[VM release unconfirmed]", failed.stderr)
+            self.assertIn(b"fixture-vm", failed.stderr)
 
     async def test_external_payload_stop_does_not_run_teardown(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -82,7 +77,7 @@ asyncio.run(remote.queue_vm_release(grace=0))
             script = ("import os, signal, time; from pathlib import Path; "
                       "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
                       "Path('pid').write_text(str(os.getpid())); time.sleep(20)")
-            runner = "from oncolab import remote; remote.queue_vm_release = lambda: None; raise SystemExit(remote.main())"
+            runner = "from oncolab import remote; raise SystemExit(remote.main())"
             async with running_process([sys.executable, "-c", runner, "/unused", "0", json.dumps(plan),
                                    sys.executable, "-c", script], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
                 try:
@@ -103,12 +98,12 @@ asyncio.run(remote.queue_vm_release(grace=0))
                        "signal.signal(signal.SIGINT, lambda *_: sys.exit(42)); "
                        "os.killpg(os.getpgrp(), signal.SIGINT)")
             result = await run_command(
-                [sys.executable, "-c", NO_VM_RUNNER, "/unused", "0", json.dumps(plan),
+                [sys.executable, "-m", "oncolab.remote", "/unused", "0", json.dumps(plan),
                  sys.executable, "-c", command],
                 stdin=subprocess.DEVNULL, start_new_session=True, timeout=6,
             )
             self.assertEqual(result.returncode, 42, result.stderr)
-            self.assertFalse(Path(directory, "teardown").exists())
+            self.assertTrue(Path(directory, "teardown").exists())
 
     def test_foreground_payload_can_read_tty_and_signal_its_group(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -136,7 +131,9 @@ async def delayed_spawn(*args, **kwargs):
                 await asyncio.sleep(.01)
     return child
 asyncio.create_subprocess_exec = delayed_spawn
-""" + NO_VM_RUNNER
+from oncolab import remote
+raise SystemExit(remote.main())
+"""
             argv = ["-c", runner, "/unused", "0", json.dumps(plan), "sh", "-ec", command]
             with forked_pty(argv) as (pid, fd):
                 os.write(fd, b"fixture\n")
@@ -159,12 +156,15 @@ exit(asyncio.run(run_payload(["/usr/bin/env"], environment)))
     def test_tty_exec_error_does_not_wait_for_blocked_stderr(self):
         runner = """
 import asyncio, os, sys
-from oncolab.remote import Lifecycle, start_payload
+from oncolab.remote import Lifecycle, SetupExit, start_payload
 with os.fdopen(int(sys.argv[1]), "wb") as pipe:
     os.dup2(pipe.fileno(), 2)
 state = Lifecycle()
 state.configure_environment({}, {})
-status = asyncio.run(start_payload(state, [sys.argv[2]], "/usr/bin:/bin", {}, {}))
+try:
+    status = asyncio.run(start_payload(state, [sys.argv[2]], "/usr/bin:/bin", {}, {}))
+except SetupExit as exc:
+    status = exc.status
 print(f"payload-start-status={status}", flush=True)
 """
         reader, writer = os.pipe()
@@ -209,7 +209,7 @@ except OSError:
 else:
     os.read(tty, 1)
 """
-            argv = ["-c", NO_VM_RUNNER, "/unused", "0", json.dumps(teardown_plan(directory, hook)), "true"]
+            argv = ["-m", "oncolab.remote", "/unused", "0", json.dumps(teardown_plan(directory, hook)), "true"]
             with forked_pty(argv) as (pid, fd):
                 marker = b"teardown has no controlling terminal"
                 self.assertIn(marker, read_pty(fd, marker, timeout=3))
@@ -244,10 +244,9 @@ async def spawn_after_claim(*args, **kwargs):
         Path("spawn-observed").touch()
     return process
 asyncio.create_subprocess_exec = spawn_after_claim
-async def released(**_):
-    assert os.tcgetpgrp(0) == os.getpgrp()
-remote.queue_vm_release = released
-raise SystemExit(remote.main())
+status = remote.main()
+assert os.tcgetpgrp(0) == os.getpgrp()
+raise SystemExit(status)
 """
             argv = ["-c", runner, "/unused", "0", json.dumps(plan), sys.executable, "-c", job_control]
             with forked_pty(argv) as (pid, fd):
@@ -259,12 +258,7 @@ raise SystemExit(remote.main())
             root = Path(directory)
             plan = teardown_plan(directory, "import time; time.sleep(120)")
             plan["setup"]["job"]["argv"] = ["sh", "-c", "touch setup-started; sleep 120"]
-            runner = (
-                "from pathlib import Path; from oncolab import remote; "
-                "remote.queue_vm_release = lambda: Path('released').touch(); "
-                "raise SystemExit(remote.main())"
-            )
-            argv = ["-c", runner, "/unused", "0", json.dumps(plan), "sh", "-c", "touch payload-ran"]
+            argv = ["-m", "oncolab.remote", "/unused", "0", json.dumps(plan), "touch", "payload-ran"]
             with forked_pty(argv) as (pid, fd):
                 asyncio.run(wait_file(root / "setup-started"))
                 os.write(fd, b"\x03")
@@ -300,7 +294,7 @@ print("teardown finished", flush=True)
                 "os.write(2, b'x' * 131072 + b'teardown log'); Path('finished').touch()"
             )
             plan = teardown_plan(directory, hook)
-            runner = await run_command([sys.executable, "-c", NO_VM_RUNNER, "/unused",
+            runner = await run_command([sys.executable, "-m", "oncolab.remote", "/unused",
                                      "0", json.dumps(plan), "true"], timeout=8)
             self.assertEqual(runner.returncode, 0, runner.stderr)
             self.assertTrue(Path(directory, "finished").exists())
@@ -327,7 +321,7 @@ print("teardown finished", flush=True)
             plan = teardown_plan(directory, hook)
             reader, writer = os.pipe()
             with os.fdopen(reader, "rb"), os.fdopen(writer, "wb") as sink:
-                async with running_process([sys.executable, "-c", NO_VM_RUNNER, "/unused",
+                async with running_process([sys.executable, "-m", "oncolab.remote", "/unused",
                                             "0", json.dumps(plan), "true"], stderr=sink) as runner:
                     await wait_file(Path(directory, "finished"))
                     self.assertEqual(await asyncio.wait_for(runner.wait(), 8), 0)

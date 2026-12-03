@@ -12,7 +12,7 @@ from wcwidth import width
 
 from oncolab.diagnostics import outcome
 from oncolab.duration import format_duration
-from oncolab.progress import WAITING, SetupTimeline, display_label
+from oncolab.progress import WAITING, SetupTimeline, completed_rows, display_label
 from oncolab.remote import Lifecycle
 
 from process_fixture import forked_pty, read_pty, run_command, wait_pty_exit
@@ -178,6 +178,34 @@ assert asyncio.run(diagnostic_bytes_async(b'diagnostic\n'))
         event("setup-finish", 9, 1)
         self.assertEqual(timeline.rows(True), [(0, "Setting up…", 0, 9, 1), (2, "rclone", 0, 9, 7),
                                               (2, "config", 0, 6, 0), (2, "mount", 6, 9, 1)])
+
+    def test_retained_drive_path_follows_the_last_ready_prerequisite(self):
+        for last in ("Receiving Drive config…", "Preparing rclone…", "Preparing FUSE…"):
+            with self.subTest(last=last):
+                timeline = SetupTimeline(local_start=10)
+                self.assertEqual(timeline.rows(True)[1][1], "Starting remote setup…")
+                event = timeline.event
+                event("setup-start", 1000)
+                prerequisites = ("Receiving Drive config…", "Preparing rclone…", "Preparing FUSE…")
+                for job in prerequisites:
+                    event("setup-job", job, job, ())
+                    event("setup-active", job, 1000)
+                for job in sorted(prerequisites, key=lambda job: job == last):
+                    event("setup-done", job, 1001.851 if job == last else 1001, 0)
+                for job, deps, start, end in (
+                    ("Starting Drive mounts…", prerequisites, 1001.851, 1001.902),
+                    ("Mounting gdrive:work…", ("Starting Drive mounts…",), 1001.902, 1002.853),
+                ):
+                    event("setup-job", job, job, deps)
+                    event("setup-active", job, start)
+                    event("setup-done", job, end, 0)
+                timeline.local_end = 14.6
+                event("setup-finish", 1003, 0)
+                rows = timeline.rows(True)
+                self.assertEqual([row[1] for row in rows],
+                                 ["Setting up…", last, "Starting Drive mounts…", "Mounting gdrive:work…"])
+                self.assertAlmostEqual(rows[0][3] - rows[0][2], 4.6)
+                self.assertIn("4.6s total · 3.0s in listed steps".encode(), completed_rows(rows, [], False, show_path_total=True))
 
     def test_tty_setup_has_a_parent_in_both_modes_and_retains_only_timings_checks(self):
         script = """

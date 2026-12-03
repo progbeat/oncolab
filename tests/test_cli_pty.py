@@ -80,6 +80,8 @@ if "-M" in argv:
             raise SystemExit(255)
     if os.environ.get("TEST_SSH_FAILURE"):
         raise SystemExit(255)
+    if os.getenv("TEST_REMOVE_SSH"):
+        Path(__file__).unlink()
     assert not sys.stdin.buffer.read(), "SSH bootstrap consumed payload stdin"
     if os.environ.get("TEST_SSH_AUTH_PROMPT"):
         assert "BatchMode=yes" not in argv
@@ -105,7 +107,7 @@ if mode := os.environ.get("TEST_SERIAL_RETRY"):
         raise SystemExit(255)
     print("done")
     raise SystemExit(0)
-parts = shlex.split(argv[-1])
+parts = shlex.split(argv[-1].partition(" 0\n")[2] if argv[-1].startswith("trap ") else argv[-1])
 if parts[:2] == ["python3", "-c"]:
     if os.environ.get("TEST_STAGE_INTERRUPT"):
         attempts = Path(os.environ["XDG_CONFIG_HOME"]) / "stage-attempted"
@@ -144,7 +146,7 @@ if "-T" in argv:
 assert "-t" in argv and os.isatty(0)
 if os.environ.get("TEST_FULL_TTY"):
     os.write(1, b"Z" * 8192)
-    raise SystemExit(7)
+    raise SystemExit(255)
 os.environ["SSH_TTY"] = os.ttyname(0)
 root = Path(os.environ["XDG_CONFIG_HOME"])
 if os.environ.get("TEST_RETRY_INPUT"):
@@ -234,6 +236,20 @@ raise SystemExit(namespace["main"]())
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, data)
 
+    async def test_pty_exec_failure_before_dispatch_stops_vm(self):
+        with self.launch_fixture() as (root, oncolab, env):
+            released = root / "released"
+            env.update(PATH=str(root), TEST_REMOVE_SSH="1", TEST_RELEASE_MARKER=str(released))
+            master, slave = pty.openpty()
+            try:
+                result = await run_command([oncolab, "--attempts", "1", "--", "true"], env=env,
+                                           stdin=slave, stdout=slave, stderr=subprocess.PIPE, timeout=8)
+            finally:
+                os.close(master)
+                os.close(slave)
+            self.assertEqual(result.returncode, 255, result.stderr)
+            self.assertTrue(released.exists())
+
     async def test_failed_ssh_releases_vm_even_when_stderr_is_closed(self):
         with self.launch_fixture() as (root, oncolab, env):
             released = root / "released"
@@ -264,7 +280,7 @@ raise SystemExit(namespace["main"]())
                                         timeout=20)
                 self.assertEqual(result.returncode, 0 if succeeded else 255, result.stderr)
                 self.assertEqual(result.stdout, b"hello\n" if succeeded else b"")
-                self.assertTrue(released.is_file())
+                self.assertEqual(released.is_file(), not succeeded)
                 stores = (root / "bootstrap-stores").read_text().splitlines()
                 self.assertEqual(len(stores), expected_calls)
                 self.assertEqual(len(set(stores)), 1)
@@ -289,7 +305,7 @@ raise SystemExit(namespace["main"]())
                 self.assertEqual(result.stderr.count("✓ Connecting via SSH".encode()), 1, result.stderr)
                 self.assertEqual(result.stderr.count("Connecting via SSH…".encode()), 1, result.stderr)
                 self.assertEqual(result.stdout, b"done\n" if not status else b"")
-                self.assertTrue((root / "released").is_file())
+                self.assertEqual((root / "released").is_file(), status == 255)
 
     async def test_interactive_ssh_timing_reports_refused_and_unconfirmed_entry(self):
         for mode in ("stale", "ambiguous"):
@@ -370,8 +386,10 @@ raise SystemExit(namespace["main"]())
                     log = Path(tmp) / "ssh.log"
                     log.write_bytes(b"Control master terminated unexpectedly" if reason == "disconnect" else b"")
                     cmd = [sys.executable, "-c", script]
-                    code, _, _ = await asyncio.wait_for(interactive_ssh(cmd, failure, b"HANDOFF", display, channels, log, None), 3)
+                    finish = Mock()
+                    code, _, _ = await asyncio.wait_for(interactive_ssh(cmd, failure, b"HANDOFF", display, channels, log, finish), 3)
                     self.assertEqual(code, expected)
+                    finish.assert_called_once_with(None if reason == "copy" else expected)
 
     async def test_vm_release_precedes_drain_of_completed_ssh_output(self):
         for close_terminal in (False, True):
@@ -391,7 +409,7 @@ raise SystemExit(namespace["main"]())
                                 master = None
                             else:
                                 termios.tcflow(slave, termios.TCOON)
-                        self.assertEqual(await asyncio.wait_for(proc.wait(), 6), 7)
+                        self.assertEqual(await asyncio.wait_for(proc.wait(), 6), 255)
                         if close_terminal:
                             continue
                         os.set_blocking(master, False)
@@ -550,13 +568,13 @@ raise SystemExit(namespace["main"]())
             self.assertEqual(result.returncode, 19)
             self.assertEqual(result.stderr, b"Traceback (most recent call last):\nRuntimeError: user failure\n")
 
-    async def test_payload_exit_255_does_not_add_a_diagnostic(self):
+    async def test_payload_exit_255_uses_ssh_failure_policy(self):
         with self.launch_fixture() as (_, oncolab, env):
             result = await run_command([oncolab, "--timings", "--", "exit-255"], env=env,
                                     stdin=subprocess.DEVNULL, timeout=12)
             self.assertEqual((result.returncode, result.stdout), (255, b"user output\n"))
-            self.assertTrue(result.stderr.endswith(b"mux_client_request_session: this is payload stderr\n"))
-            self.assertNotIn("✗ Setting up…".encode(), result.stderr)
+            self.assertIn(b"mux_client_request_session: this is payload stderr\n", result.stderr)
+            self.assertIn(b"[SSH connection failed]", result.stderr)
 
     async def test_ssh_exit_255_with_native_error_reports_recovery(self):
         for name, explanation in (
@@ -682,7 +700,7 @@ raise SystemExit(namespace["main"]())
                         self.assertNotIn("✗ Setting up…", (root / "diagnostics").read_text())
                     elif outcome == "failed-timings":
                         diagnostics = (root / "diagnostics").read_text()
-                        self.assertRegex(diagnostics, r"✗ Setting up… +\d+\.\ds\n  ✓ Starting remote setup… +\d+\.\ds\n  ✗ Failing test hook +\d+\.\ds")
+                        self.assertRegex(diagnostics, r"✗ Setting up… +\d+\.\ds\n  ✗ Failing test hook +\d+\.\ds")
                         self.assertIn("[Setup failed] Failing test hook (exit 7).", diagnostics)
                     if outcome == "timings":
                         frames = re.findall(rb"Quiet job[^\r\n]*?(0\.\ds)", output)
@@ -693,10 +711,9 @@ raise SystemExit(namespace["main"]())
                         self.assertLess(banner, output.index(b"READY_FOR_TEST"))
                         self.assertNotIn("✓ Creating Colab VM…".encode(), output)
                         diagnostics = (root / "diagnostics").read_text()
-                        startup = float(re.search(r"✓ Starting remote setup… +(\d+\.\d)s", diagnostics)[1])
-                        total = float(re.search(r"✓ Setting up… +(\d+\.\d)s", diagnostics)[1])
-                        self.assertGreaterEqual(startup, 1.0)  # Includes staged data and runner startup.
-                        self.assertGreaterEqual(total, startup + .6)
+                        self.assertNotIn("Starting remote setup…", diagnostics)
+                        total, path = re.search(r"✓ Setting up… +(\d+\.\d)s total · (\d+\.\d)s in listed steps", diagnostics).groups()
+                        self.assertGreaterEqual(float(total) - float(path), 1.0)  # Staging and runner launch.
                         for phase in ("Creating Colab VM…", "Connecting via SSH…", "Setting up…"):
                             self.assertIn("✓ " + phase, diagnostics)
                     elif outcome == "failure":

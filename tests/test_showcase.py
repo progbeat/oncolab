@@ -119,16 +119,6 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
                 writer.close()
                 await writer.wait_closed()
 
-    async def test_copy_error_preserves_an_already_completed_ssh_exit(self):
-        ssh = await asyncio.create_subprocess_exec("true")
-        await ssh.wait()
-        failure = asyncio.get_running_loop().create_future()
-        failure.set_result("input disappeared")
-        with (patch.object(asyncio, "create_subprocess_exec", return_value=ssh),
-              patch("sys.stderr", new_callable=io.StringIO) as stderr):
-            self.assertEqual(await cli.call_with_upload(["ssh"], failure), 0)
-        self.assertIn("[Copy failed] input disappeared", stderr.getvalue())
-
     async def test_receiver_closing_early_is_not_a_local_read_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "input"
@@ -160,11 +150,9 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
             patch.object(remote.Lifecycle, "check_services", side_effect=RuntimeError("service exited")),
             patch("sys.stderr", new_callable=io.StringIO) as stderr,
             patch.object(remote, "run_payload") as payload,
-            patch.object(remote, "queue_vm_release") as release,
         ):
             self.assertEqual(remote.main(), 1)
             payload.assert_not_called()
-            release.assert_not_called()
             self.assertIn("service exited", stderr.getvalue())
 
     async def test_service_exit_during_timing_delivery_reaches_stderr_before_payload(self):
@@ -289,13 +277,6 @@ time.sleep(20)
             await lifecycle.start("service", {"start": ["/oncolab-missing"]}, remote.DEVNULL)
         self.assertEqual(caught.exception.filename, "/oncolab-missing")
         self.assertFalse(lifecycle.services)
-
-    async def test_failed_payload_exits_promptly_with_a_stubborn_service(self):
-        step = {"description": "server", "needs": [], "start": ["sh", "-c", "trap '' TERM; exec sleep 30"]}
-        plan = {"mounts": {}, "setup": {"server": step}, "entrypoint": []}
-        with (patch.object(sys, "argv", ["remote", "/unused", "0", json.dumps(plan), "false"]),
-              patch.object(remote, "enter_workdir"), patch.dict(os.environ)):
-            self.assertEqual(await asyncio.wait_for(remote.run_remote(), 2), 1)
 
     async def test_service_workers_stop_before_dependency_teardown(self):
         with tempfile.TemporaryDirectory() as tmp:

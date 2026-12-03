@@ -2,8 +2,7 @@
 
 Runtime dependency checks, starting services, teardown order, and
 invoking hooks belong here. Volume-specific operations live in their
-hooks. Request the normal VM shutdown after remote teardown; leave
-allocation, local failure recovery, and the SSH transport to the launcher.
+hooks. The SSH shell schedules VM shutdown after this runner exits.
 """
 
 import asyncio
@@ -593,7 +592,8 @@ async def schedule_setup(jobs, run, plan, drive, lifecycle, report):
 
     if use_drive:
         drive.environment = installer_environment
-        submit("drive-config", "Receiving Drive config…", partial(drive.receive_config, plan))
+        submit("drive-config", "Receiving Drive config…", partial(drive.receive_config, plan),
+               *(workdir_ready if "setup_roots" in plan else ()))
         submit("rcd", "Starting Drive mounts…", drive.start, "fuse", "rclone", "drive-config")
         drive_tasks.append("rcd")
         for name in cli_mounts:
@@ -756,33 +756,23 @@ async def run_remote():
                         lifecycle.check_services(getattr(run, "setup_event", None))
             finally:
                 await lifecycle.flush_setup_output()
-            if not status:
-                if marker := plan.get("terminal_handoff"):
-                    os.write(1, marker.encode())
-                status = await start_payload(lifecycle, [*plan["entrypoint"], *command],
-                                             ssh_path, profile_command_env, command_env)
+            if status:
+                return 128 - status if status < 0 else status
+            if marker := plan.get("terminal_handoff"):
+                os.write(1, marker.encode())
+            status = await start_payload(lifecycle, [*plan["entrypoint"], *command],
+                                         ssh_path, profile_command_env, command_env)
+        except SetupExit as exc:
+            return exc.status
         except (OSError, RuntimeError) as exc:
             await report_async("Remote preparation failed", str(exc))
-            status = status or 1
+            return 1
         except Exception as exc:
             await internal_error("remote preparation", exc, plan.get("debug"))
-            status = status or 1
-        if status:
-            return 128 - status if status < 0 else status
+            return 1
         async with spool_diagnostics(lifecycle.diagnostics) as spool:
-            if not await lifecycle.cleanup(drive, run_hook=partial(run_teardown, spool=spool)):
-                endpoint = plan.get("vm_endpoint")
-                vm_name = f"VM {endpoint!r}" if endpoint else "The VM"
-                await report_async("VM release unconfirmed", f"{vm_name} may still be running after incomplete cleanup.")
-                return 125
-        try:
-            await queue_vm_release(grace=10 if lifecycle.diagnostics.remaining <= 0 else 1)
-        except OSError:
-            endpoint = plan.get("vm_endpoint")
-            vm_name = f"VM {endpoint!r}" if endpoint else "The VM"
-            await report_async("VM shutdown could not start", f"{vm_name} may still be running.")
-            return 125
-        return 0
+            await lifecycle.cleanup(drive, run_hook=partial(run_teardown, spool=spool))
+        return status
     finally:
         if jobdir:
             shutil.rmtree(jobdir, ignore_errors=True)
@@ -805,14 +795,14 @@ async def start_payload(lifecycle, argv, ssh_path, profile_env, cli_env):
         expanded = expand_profile_env(profile_env, lifecycle.inherited_environment | {"PATH": ssh_path}, "launch.env")
     except RuntimeError as exc:
         await report_async("Command could not start", str(exc))
-        return 1
+        raise SetupExit(1) from None
     environment = {key: value for key, value in (lifecycle.environment | expanded | cli_env).items()
                    if value is not None}
     try:
         code = await run_payload(argv, environment)
     except OSError as exc:
         await report_async("Command could not start", f"{argv[0]}: {exc.strerror}.")
-        return 127 if isinstance(exc, FileNotFoundError) else 126
+        raise SetupExit(127 if isinstance(exc, FileNotFoundError) else 126) from None
     return code if code >= 0 else 128 - code
 
 
@@ -844,33 +834,6 @@ async def run_payload(argv, environment):
         if foreground is not None:
             with suppress(OSError):
                 set_foreground_group(foreground)
-
-
-async def queue_vm_release(*, grace=1):
-    # Give SSH a moment to deliver the exit status. The helper must not
-    # hold a channel open or wait for the launcher to close one.
-    program = r'''
-import os, sys
-from time import sleep
-from google.colab.runtime import unassign
-key = b"TBE_RUNTIME_ADDR"
-if key not in os.environb:
-    os.environb[key] = next(
-        entry.partition(b"=")[2] for entry in open("/proc/1/environ", "rb").read().split(b"\0")
-        if entry.startswith(key + b"=")
-    )
-if os.fork():
-    sys.exit(0)
-sleep(int(sys.argv[1]))
-unassign()
-'''
-    # The short-lived parent reports a failed exec or fork. Its child
-    # survives the end of asyncio.run and the closing SSH channel.
-    launcher = await asyncio.create_subprocess_exec(
-        sys.executable, "-P", "-c", program, str(grace),
-        cwd="/", stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, start_new_session=True)
-    if await launcher.wait():
-        raise OSError("Could not start the VM shutdown helper")
 
 
 async def internal_error(operation, exc, debug):

@@ -17,7 +17,6 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from oncolab.progress import progress_async
 from oncolab import cli, remote
-from oncolab.remote import queue_vm_release
 from oncolab.config import ConfigError, plan
 
 from process_fixture import run_command
@@ -279,9 +278,6 @@ mount = { source = "gdrive:b", target = "/mnt/b" }
 
 
 class Teardown(unittest.TestCase):
-    def setUp(self):
-        self.release = self.enterContext(patch.object(remote, "queue_vm_release"))
-
     def test_early_workdir_failure_scrubs_claimed_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -370,27 +366,26 @@ class Teardown(unittest.TestCase):
                 self.assertFalse((root / "teardown").exists())
                 self.assertFalse((root / "payload").exists())
                 self.assertIn("[Command could not start] [launch.env].VALUE", diagnostics)
-                self.release.assert_not_called()
 
-    def test_failed_teardown_reports_incomplete_cleanup(self):
-        plan = {"entrypoint": [], "mounts": {}, "setup": {}, "workdir": "/", "vm_endpoint": "fixture-vm"}
-        argv = ["remote.py", "/unused", "0", json.dumps(plan), "/bin/sh", "-c", "exit 0"]
-        with (patch("sys.argv", argv), patch.dict(os.environ), patch.object(remote, "enter_workdir"),
-              patch.object(remote.Lifecycle, "cleanup", return_value=False),
-              tempfile.TemporaryFile(mode="w+") as stderr, patch("sys.stderr", stderr)):
-            self.assertEqual(remote.main(), 125)
-            stderr.seek(0)
-            self.assertIn("[VM release unconfirmed] VM 'fixture-vm' may still be running", stderr.read())
-        self.release.assert_not_called()
-
-    def test_shutdown_helper_failure_returns_nonzero_for_local_stop(self):
+    def test_each_command_exit_runs_teardown_and_preserves_status(self):
         plan = {"entrypoint": [], "mounts": {}, "setup": {}, "workdir": "/"}
-        argv = ["remote.py", "/unused", "0", json.dumps(plan), "/bin/sh", "-c", "exit 0"]
-        self.release.side_effect = queue_vm_release
-        with (patch.object(sys, "executable", "/nonexistent/oncolab-python"), patch("sys.argv", argv), patch.dict(os.environ), patch.object(remote, "enter_workdir"),
-              patch("sys.stderr", new_callable=io.StringIO) as stderr):
-            self.assertEqual(remote.main(), 125)
-            self.assertIn("[VM shutdown could not start]", stderr.getvalue())
+        for status in (0, 7, 130):
+            with (self.subTest(status=status), patch.dict(os.environ), patch.object(remote, "enter_workdir"),
+                  patch.object(remote.Lifecycle, "cleanup", return_value=True) as cleanup,
+                  patch("sys.argv", ["runner", "/unused", "0", json.dumps(plan), "sh", "-c", f"exit {status}"])):
+                self.assertEqual(remote.main(), status)
+                cleanup.assert_awaited_once()
+
+    def test_teardown_failure_reports_error_and_preserves_command_status(self):
+        plan = {"entrypoint": [], "mounts": {}, "setup": {
+            "fixture": {"description": "fixture", "needs": [], "argv": ["true"], "teardown": ["false"]}}}
+        for status in (0, 7):
+            with (self.subTest(status=status), patch.dict(os.environ), patch.object(remote, "enter_workdir"),
+                  patch("sys.argv", ["remote", "/unused", "0", json.dumps(plan), "sh", "-c", f"exit {status}"]),
+                  tempfile.TemporaryFile(mode="w+") as stderr, patch("sys.stderr", stderr)):
+                self.assertEqual(remote.main(), status)
+                stderr.seek(0)
+                self.assertIn("[Cleanup incomplete]", stderr.read())
 
 
 class CommandHelp(unittest.TestCase):
@@ -436,7 +431,13 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
                   patch.object(remote, "command_result", new_callable=AsyncMock) as install):
                 install.return_value = subprocess.CompletedProcess([], 0)
                 plan = {"mounts": mounts, "setup": {"git": {"description": "Git", "needs": [], "argv": ["git"]}}}
-                status = await asyncio.wait_for(remote.setup_all(run, plan, drive, lifecycle), 2)
+                plan.update(archive="fixture", copy_supplies_workdir=True, setup_roots=["git"])
+                events = []
+                run.setup_event = lambda *event: events.append(event)
+                with (patch.object(remote, "enter_workdir"),
+                      patch.object(remote, "receive_files", return_value=subprocess.CompletedProcess([], 0))):
+                    status = await asyncio.wait_for(remote.setup_all(run, plan, drive, lifecycle), 2)
+                self.assertIn(("setup-job", "drive-config", "Receiving Drive config…", ("copy",)), events)
             self.assertEqual(status, 0)
             self.assertCountEqual([call.args[0][-1] for call in install.await_args_list],
                                   [remote.FUSE, remote.RCLONE])
@@ -802,7 +803,7 @@ target = "/mnt/work"
                                              ["true"], False, False, False, Event()))
                 self.assertEqual(result, 255)
                 self.assertEqual(operations[1:], ["recover", "close"])
-                self.assertEqual(stderr.getvalue(), '')
+                self.assertIn("[SSH connection failed]", stderr.getvalue())
 
     def test_reconnecting_reclaims_staging_from_previous_unconfirmed_attempt(self):
         attempts = []
@@ -1009,7 +1010,7 @@ target = "/mnt/work"
 
         asyncio.run(exercise())
 
-    def test_local_launcher_stops_the_vm_after_every_ssh_exit_and_preserves_status(self):
+    def test_local_launcher_stops_only_on_ssh_failure_and_preserves_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "sessions.json"
             store.write_text(json.dumps({"vm": {"endpoint": "own-vm"}}))
@@ -1024,18 +1025,44 @@ target = "/mnt/work"
                     events.append("stop VM")
                     return 0
                 with (self.subTest(status=status), connected_ssh(cleanup=cleanup), patch.object(cli, "allocate", return_value=("vm", 0)),
-                      patch.object(cli, "call_command_ssh", return_value=(status, b"", False)) as launch,
+                      patch.object(cli, "call_with_upload", return_value=status) as launch,
                       patch("oncolab.vm.stop_vm", side_effect=stop_vm) as stop):
                     self.assertEqual(cli.execute(args, ["true"], config, None, None, (), {}, False, False, store), status)
                     launch.assert_awaited_once()
-                    stop.assert_awaited_once_with("own-vm", None)
-                    self.assertEqual(events[0], "stop VM")
+                    if status == 255:
+                        stop.assert_awaited_once_with("own-vm")
+                        self.assertEqual(events[0], "stop VM")
+                    else:
+                        stop.assert_not_awaited()
+
+    async def test_copy_failure_after_ssh_exit_keeps_remote_shutdown_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vm = cli.VMSession(Path(tmp) / "store", False)
+            vm.endpoint = "fixture-vm"
+            ssh = await asyncio.create_subprocess_exec("sh", "-c", "exit 7")
+            await ssh.wait()
+            wait_with_upload = cli.wait_with_upload
+
+            async def finished_ssh(argv, transfer, **kwargs):
+                transfer.set_result("input disappeared")
+                return await wait_with_upload(ssh, transfer, **kwargs)
+
+            with (connected_ssh(), patch.object(cli, "call_with_upload", side_effect=finished_ssh),
+                  patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                  patch("oncolab.vm.stop_vm", return_value=0) as stop):
+                status = await cli.run_session("vm", {"setup": {}, "mounts": {}, "workdir": "/"},
+                                               None, None, ["true"], False, False, False, Event(),
+                                               copies=[(Path(tmp) / "input", "/data")], vm=vm)
+                await vm.finish()
+            self.assertEqual(status, 7)
+            self.assertIn("[Copy failed] input disappeared", stderr.getvalue())
+            stop.assert_not_awaited()
 
     def test_disconnect_stops_original_vm_without_replaying_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "sessions.json"
             def allocate(*args):
-                store.write_text('{"name": {"endpoint": "original-vm", "_release_grant": "' + "a" * 64 + '"}}')
+                store.write_text('{"name": {"endpoint": "original-vm"}}')
                 return "name", 0
 
             def session(name, config, ini, hosts, command, forward, terminal, color, attempted, **kwargs):
@@ -1052,7 +1079,7 @@ target = "/mnt/work"
                                              False, False, store), 255)
             launch.assert_called_once()
             stop.assert_called_once()
-            stop.assert_awaited_once_with("original-vm", "a" * 64)
+            stop.assert_awaited_once_with("original-vm")
 
     def test_local_volume_startup_remains_interruptible_before_allocation(self):
         with tempfile.TemporaryDirectory() as tmp:

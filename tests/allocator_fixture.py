@@ -23,7 +23,7 @@ if Path(sys.argv[1]).name == "colab":
     del sys.argv[1]
 assert sys.argv[1] == "-I" and sys.argv[2].endswith("/allocation_worker.py")
 if sys.argv[3:4] == ["--stop"]:
-    assert sys.argv[4] == "fixture-vm" and sys.stdin.read() == "a" * 64
+    assert sys.argv[4] == "fixture-vm"
     if ready := os.environ.get("TEST_RELEASE_READY"):
         Path(ready).touch()
         time.sleep(.4)
@@ -54,7 +54,7 @@ if mode == "cancel":
     except KeyboardInterrupt:
         sys.exit(130)
 store, name = sys.argv[3:5]
-Path(store).write_text(json.dumps({name: {"endpoint": "fixture-vm", "_release_grant": "a" * 64}}))
+Path(store).write_text(json.dumps({name: {"endpoint": "fixture-vm"}}))
 """)
     colab = root / "colab"
     colab.write_text("#!/bin/sh\n" + "'''exec' " + shlex.quote(str(launcher)) + ' "$0" "$@"\n' + "' '''\n")

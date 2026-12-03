@@ -41,8 +41,15 @@ measured on the VM. The launcher clears
 progress before giving the command the terminal. Input stays available for SSH
 and the command.
 
-Use `--timings` to retain completed phases on stderr. Successful setup shows
-the dependency chain that determined its duration. A failed setup retains
+Use `--timings` to retain completed phases on stderr. `Setting up…` measures
+wall time from the SSH connection through setup completion. On success its
+indented rows follow the VM dependency chain: at each join, the prerequisite
+that became ready last is shown. For Drive this can be the config transfer,
+FUSE preparation, or rclone installation before the daemon starts. When space
+permits, the subtotal adds the displayed job durations in seconds. The total
+also includes runner startup, event delivery and unlisted work. The local
+wait for the first event can overlap VM work and is retained only if startup
+fails before that event. A failed setup retains
 each failed step and its critical prerequisites. Failed rows show ✗ and the elapsed time.
 If a service exits after its readiness line was printed but before the command starts,
 the final ✗ rows mark both the service and `Setting up…` as failed. A failed preflight predicate shows the step description
@@ -295,11 +302,12 @@ filesystem. It does not consume the main command's input. A ready service
 can keep receiving its input after the main command starts; it may need the
 main command to connect before consuming the rest. A local read failure aborts the session.
 
-After a successful command, each started task's optional `teardown` runs
+After the command exits, each started task's optional `teardown` runs
 before releasing its dependencies. Oncolab waits for the teardown command to
-exit. The command sets its own timeout if it needs one. A failed setup, command or teardown causes
-the launcher to stop the allocated VM. An interrupted launch can end before
-hooks have run. Saving results is the responsibility of the command or user.
+exit. The teardown command sets its own timeout if it needs one. A failed
+teardown reports a diagnostic. When the payload has exited, its status is
+preserved. Interrupting the launch can end it before hooks have run. Saving
+results is the responsibility of the command or user.
 Use `needs` for dependencies and `run` for commands. Older `depends` and
 `script` fields are not supported. To run a local script, stream it into the
 step with `copy = "prepare.sh:-"` and run `["bash", "-s"]`.
@@ -470,10 +478,17 @@ Changing only `HOME` does not change the UID.
   `colab-runtime`. Do not use a key copied from an unverified connection.
 - oncolab can retry a recoverable connection failure while it knows setup
   has not started. If setup might already have started, a nonzero exit from
-  setup, the command, or SSH ends the launch. When the SSH session ends, the local
-  launcher attempts to stop the allocated VM, checks release and returns the
-  SSH exit status, including zero. On success the remote runner also schedules shutdown from
-  inside the VM. A setup hook or command that starts a
+  setup, the command, or SSH ends the launch. On remote shell exit the VM
+  schedules `google.colab.runtime.unassign()`, including when the command
+  returns a nonzero status. The launcher treats a regular SSH exit as a
+  handoff to that helper and returns the status. This handoff does not
+  confirm that Colab has already released the VM. Reserve exit 255 for SSH
+  errors. A command returning 255 triggers the same local recovery.
+- If SSH returns 255, the connection is interrupted, or the runner could
+  not be dispatched, the launcher requests release of the allocated endpoint
+  directly. A GET supplies the XSRF token for a POST to the same endpoint.
+  An accepted request or an already-absent VM finishes local cleanup.
+  Other failures produce a warning with the VM ID. A command that starts a
   separate background session is responsible for detaching its standard
   streams. A descendant that keeps stdout or stderr open can delay setup
   completion or keep the SSH channel open.

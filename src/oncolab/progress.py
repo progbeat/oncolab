@@ -16,7 +16,7 @@ from time import monotonic
 from wcwidth import clip, width, wrap
 
 from .diagnostics import diagnostic_bytes_async
-from .duration import format_duration
+from .duration import displayed_seconds, format_duration
 
 ALLOCATING = "Creating Colab VM…"
 CHECKING_LOGIN = "Checking Colab sign-in…"
@@ -51,7 +51,7 @@ class SetupTimeline:
 
     def __init__(self, local_start=None):
         self.local_start = local_start
-        self.remote_ready = self.local_end = None
+        self.local_end = None
         self.started = self.finished = None
         self.status = None
         self.jobs = {}
@@ -113,10 +113,10 @@ class SetupTimeline:
                      self.finished + offset if self.finished is not None else None, self.status)]
         else:
             rows = [(0, SETTING_UP, self.local_start, self.local_end, self.status)]
-            if timings or self.remote_ready is None:
-                rows.append((2, STARTING_SETUP, self.local_start,
-                             self.remote_ready if self.remote_ready is not None else self.local_end,
-                             0 if self.remote_ready is not None else self.status))
+            # Receiving the VM's first event ends the live wait. Its delivery
+            # can overlap running jobs, so it is not a completed prerequisite.
+            if self.started is None and (self.local_end is None or self.status):
+                rows.append((2, STARTING_SETUP, self.local_start, self.local_end, self.status))
         keep = self.candidates() if timings else set()
         jobs = [key for key in self.starts if key in keep or self.finished is None and key not in self.ends]
         for key in jobs:
@@ -158,7 +158,7 @@ def format_row(row, label_width, columns, now, color, height=1):
     return [line]
 
 
-def completed_rows(rows, labels, color):
+def completed_rows(rows, labels, color, *, show_path_total=False):
     stream = sys.stderr
     if stream is None:
         return b""
@@ -174,8 +174,13 @@ def completed_rows(rows, labels, color):
             if tty:
                 columns = os.get_terminal_size(fd).columns or 80
     label_width = max(map(width, labels), default=1)
-    return "".join(line + newline for row in rows
-                   for line in format_row(row, label_width, columns, 0, color and tty)).encode()
+    lines = [line for row in rows for line in format_row(row, label_width, columns, 0, color and tty)]
+    if show_path_total:
+        seconds = sum(displayed_seconds(end - start) for _, _, start, end, _ in rows[1:])
+        detail = f" total · {seconds:.1f}s in listed steps"
+        if width(lines[0]) + width(detail) <= columns:
+            lines[0] += detail
+    return "".join(line + newline for line in lines).encode()
 
 
 class LiveDisplay:
@@ -294,9 +299,7 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
         nonlocal clock_offset
         received = monotonic()
         display.resume()
-        if kind == "setup-start":
-            timeline.remote_ready = received
-        elif kind == "setup-finish":
+        if kind == "setup-finish":
             timeline.local_end = received
         timeline.event(kind, *fields)
         if display.fd is None:
@@ -316,8 +319,9 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
             # A ready service may fail before handoff. Publish only new outcomes.
             rows = [row for row in timeline.rows(True) if row not in published]
             if rows:
+                show_path_total = setup_started is not None and timeline.status == 0 and not published and len(rows) > 1
                 published.update(rows)
-                await diagnostic_bytes_async(completed_rows(rows, labels, color))
+                await diagnostic_bytes_async(completed_rows(rows, labels, color, show_path_total=show_path_total))
 
     def end_setup(status, *, require_remote_start=False):
         if (timeline is not None and setup_started is not None and timeline.finished is None

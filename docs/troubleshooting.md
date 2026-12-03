@@ -62,12 +62,13 @@ oncolab asks Colab to stop the VM if the connection cannot continue. It
 never retries a command that may have started. Check any expected outputs
 before running it again.
 
-A command that itself exits with status 255 also returns 255 and causes a
-stop request. A lost connection can leave the outcome of the command unknown.
+OpenSSH cannot resume a running command after the connection drops. Exit
+255 triggers local VM release, including when the command itself returns
+255. Use a different exit code for an application error.
 
-### oncolab could not confirm the VM stopped
+### oncolab could not confirm VM release
 
-`[VM release unconfirmed]` can follow incomplete remote cleanup or a stop
-that oncolab could not verify. Check the VM ID in Colab's Manage sessions
-view and stop it there if it is still assigned. With `--debug`, a failed
-local stop also reports the release worker status and failure category.
+`[VM release unconfirmed]` includes the VM ID if the remote shutdown helper
+could not start or Colab did not acknowledge a local stop. Check that ID in
+Colab's Manage sessions view and stop it there if it is still assigned.
+With `--debug`, a failed local stop also reports the worker's failure category.

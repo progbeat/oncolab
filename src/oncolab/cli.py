@@ -184,7 +184,8 @@ async def wait_with_upload(process, transfer, on_interrupt=None):
             await asyncio.wait((finished, transfer), return_when=asyncio.FIRST_COMPLETED)
             if transfer.done():
                 await write_diagnostic_async(outcome("Copy failed", transfer.result()))
-                return 1 if process.returncode is None else process.returncode
+                # None means this local failure interrupted a still-running SSH.
+                return process.returncode
             return finished.result()
         finally:
             finished.cancel()
@@ -216,12 +217,15 @@ def control_master_unavailable(log):
                for line in log.splitlines())
 
 
-def ssh_outcome(status, log_path):
-    log = log_tail(log_path) if status == 255 or status < 0 else b""
-    return status, log, session_open_refused(log)
+def ssh_outcome(status, log_path, on_final_ssh_exit=None):
+    log = log_tail(log_path) if status is not None and (status == 255 or status < 0) else b""
+    refused = session_open_refused(log)
+    if on_final_ssh_exit and not (refused or control_master_unavailable(log)):
+        on_final_ssh_exit(status)
+    return 1 if status is None else status, log, refused
 
 
-async def call_command_ssh(argv, log_path, transfer, *, terminal=False):
+async def call_command_ssh(argv, log_path, transfer, *, terminal=False, on_final_ssh_exit=None):
     status = None
     interrupted = False
 
@@ -232,7 +236,7 @@ async def call_command_ssh(argv, log_path, transfer, *, terminal=False):
     # Preserve OpenSSH's own restore on ordinary exit, including suspend/resume.
     with terminal_settings(terminal, restore_if=lambda: interrupted or status is None or status < 0):
         status = await call_with_upload(argv, transfer, on_interrupt=interrupt_terminal)
-    return ssh_outcome(status, log_path)
+    return ssh_outcome(status, log_path, on_final_ssh_exit)
 
 
 def open_progress_terminal(resources):
@@ -317,8 +321,11 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
             shared_stderr = sys.stderr is not None and sys.stderr.isatty() and os.path.samestat(os.fstat(1), os.fstat(2))
             # Make this the SSH client's controlling tty as well as its stdin.
             attach = ("import fcntl, os, sys, termios\n"
-                      "fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
-                      "os.execvp(sys.argv[1], sys.argv[1:])")
+                      "try:\n"
+                      "    fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
+                      "    os.execvp(sys.argv[1], sys.argv[1:])\n"
+                      "except OSError:\n"
+                      "    sys.exit(255)")
             child = await asyncio.create_subprocess_exec(sys.executable, "-I", "-S", "-c", attach, *argv,
                                                          stdin=slave, stdout=slave, stderr=slave if shared_stderr else None,
                                                          start_new_session=True)
@@ -401,13 +408,11 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
 
         async def wait_for_ssh():
             status = await wait_with_upload(child, transfer)
-            outcome = ssh_outcome(status, log_path)
-            _, log, refused = outcome
-            if on_final_ssh_exit and not (refused or control_master_unavailable(log)):
-                on_final_ssh_exit()
+            outcome = ssh_outcome(status, log_path, on_final_ssh_exit)
+            _, log, _ = outcome
             # Keep output from an orderly exit available even while the VM is
             # being released. A lost session must not hang on a full terminal.
-            if (transfer is not None and transfer.done()) or status < 0 or (status == 255 and ssh_transport_error(log)):
+            if status is None or status < 0 or (status == 255 and ssh_transport_error(log)):
                 disconnected.set_result(None)
             return outcome
 
@@ -537,20 +542,24 @@ async def show_setup_events(listener, run):
             await replies.wait_closed()
 
 
-def report_interpreter_failure(payload, progress_socket):
-    # The runner claims its one-use socket on entry. If uv itself fails to
-    # start Python, the VM shell can still report that failure to the launcher.
-    report = """import json, socket, sys, time
+def with_remote_shutdown(payload, endpoint, progress_socket=None):
+    # The shell owns shutdown even if uv or the runner exits before setup.
+    # Its EXIT trap preserves the SSH command's status.
+    shutdown = shlex.join(["python3", "-P", "-c", files("oncolab").joinpath("shutdown.py").read_text()])
+    warning = outcome("VM release unconfirmed", f"Could not start the shutdown helper for VM {endpoint!r}.")
+    on_exit = f'(cd / && {shutdown} "$PPID") </dev/null >/dev/null 2>&1 || echo {shlex.quote(warning)} >&2'
+    if progress_socket:
+        report = """import json, socket, sys, time
 with socket.socket(socket.AF_UNIX) as stream:
     stream.connect(sys.argv[1])
-    event = ["setup-finish", time.monotonic(), int(sys.argv[2])]
-    stream.sendall(json.dumps(event).encode() + b"\\nnull\\n")
+    stream.sendall(json.dumps(["setup-finish", time.monotonic(), int(sys.argv[2])]).encode() + b"\\nnull\\n")
     stream.recv(1)
 """
-    notify = shlex.join(["python3", "-c", report, progress_socket])
-    guard = (f'status=$?; if [ "$status" -ne 0 ] && [ -S {shlex.quote(progress_socket)} ]; '
-             f'then {notify} "$status" 2>/dev/null; fi')
-    return "trap " + shlex.quote(guard) + " 0\n" + payload
+        notify = shlex.join(["python3", "-c", report, progress_socket])
+        on_exit = (f'status=$?; {on_exit}\n'
+                   f'if [ "$status" -ne 0 ] && [ -S {shlex.quote(progress_socket)} ]; '
+                   f'then {notify} "$status" 2>/dev/null; fi')
+    return "trap " + shlex.quote(on_exit) + " 0\n" + payload
 
 
 def pack_runner(source):
@@ -582,7 +591,7 @@ async def reverse_port(ssh, target, port):
 async def run_session(name, config, rclone_ini, known_hosts, command, forward, terminal, color, attempted, *,
                 copies=(), task_copies=None, store=None, debug=False, connect_label=CONNECTING, unclaimed=None, timings=False, finish_connect=None,
                 volumes=None, session_resources=None,
-                on_connect_end=lambda _when: None, on_final_ssh_exit=None):
+                on_connect_end=lambda _when: None, vm=None):
     proxy, identity, public = ssh_options(name, store)
     ssh_host = "root@colab-runtime"
     drive_stage = "/dev/shm/oncolab-" + secrets.token_hex(12)
@@ -770,16 +779,18 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 await run.finish_display()
             payload = shlex.join(["uv", "run", "--no-project", "python3", "-c", remote,
                                   drive_stage, str(int(color)), json.dumps(config), *command])
-            if timings and not channels:
-                payload = report_interpreter_failure(payload, config["progress_socket"])
+            payload = with_remote_shutdown(payload, vm.endpoint if vm and vm.endpoint else name,
+                                           config.get("progress_socket") if timings and not channels else None)
             argv = [*ssh, *MUX_STATUS, "-E", str(ssh_log), *MUX_ONLY, tty, ssh_host, payload]
+            finish_ssh = vm.finish if vm else None
             attempted.set()
             try:
                 if channels:
                     status, ssh_error, refused = await interactive_ssh(
-                        argv, transfer, config["terminal_handoff"].encode(), run, channels, ssh_log, on_final_ssh_exit)
+                        argv, transfer, config["terminal_handoff"].encode(), run, channels, ssh_log, finish_ssh)
                 else:
-                    status, ssh_error, refused = await call_command_ssh(argv, ssh_log, transfer, terminal=tty == "-t")
+                    status, ssh_error, refused = await call_command_ssh(
+                        argv, ssh_log, transfer, terminal=tty == "-t", on_final_ssh_exit=finish_ssh)
             except asyncio.CancelledError:
                 log = log_tail(ssh_log)
                 if session_open_refused(log) or control_master_unavailable(log):
@@ -793,10 +804,10 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 attempted.clear()
                 if status == 255:
                     raise SSHBootstrapError(status, ssh_error)
-            if status == 255 and (error := ssh_transport_error(ssh_error)):
+            if status == 255:
                 run.end_setup(status)
                 await run.finish_display()
-                await show_ssh_error(error, debug)
+                await show_ssh_error(ssh_transport_error(ssh_error), debug)
             elif status:
                 # A runner lost between setup-start and setup-finish cannot
                 # have handed off the payload. A silent event channel alone
@@ -1051,7 +1062,7 @@ async def command_line(parser, args, command):
 
 
 async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups, terminal, color, store, attempted,
-              *, volumes=None, session_resources=None, on_final_ssh_exit=None):
+              *, volumes=None, session_resources=None, vm=None):
     labels = preparation_labels(config, bool(copies))
     unclaimed = set()
     connection = AllocationLabel()
@@ -1090,7 +1101,7 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
                                    store=store, debug=args.debug, task_copies=task_groups,
                                    connect_label=connection, unclaimed=unclaimed, timings=args.timings, finish_connect=finish_connect,
                                    **({"volumes": volumes} if volumes else {}),
-                                   session_resources=session_resources, on_connect_end=record_connect_end, on_final_ssh_exit=on_final_ssh_exit)
+                                   session_resources=session_resources, on_connect_end=record_connect_end, vm=vm)
             except SSHBootstrapError as exc:
                 if attempted.is_set():
                     raise
@@ -1128,14 +1139,6 @@ async def execute_async(args, command, config, ini, known_hosts, copies, task_gr
             directory = resources.enter_context(TemporaryDirectory(prefix="oncolab-session-"))
             store = Path(directory) / "sessions.json"
         vm = VMSession(store, color, debug=args.debug)
-        stopping = None
-
-        def release_vm():
-            nonlocal stopping
-            if stopping is None:
-                stopping = asyncio.create_task(vm.stop())
-            return stopping
-
         try:
             if volumes:
                 try:
@@ -1147,10 +1150,8 @@ async def execute_async(args, command, config, ini, known_hosts, copies, task_gr
             if not name:
                 return allocation_status
             vm.capture()
-            if vm.record:
-                config = {**config, "vm_endpoint": vm.record[0]}
             status = await retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups, terminal,
-                                     color, store, attempted, volumes=volumes, session_resources=resources, on_final_ssh_exit=release_vm)
+                                     color, store, attempted, volumes=volumes, session_resources=resources, vm=vm)
             if attempted.is_set() and status < 0:
                 await write_diagnostic_async(outcome("SSH outcome unconfirmed",
                     "The remote command may have run; it was not retried.", color=color))
@@ -1164,5 +1165,5 @@ async def execute_async(args, command, config, ini, known_hosts, copies, task_gr
             if args.debug:
                 await write_diagnostics_async(debug_details(exc))
         finally:
-            await finish_cleanup(release_vm())
+            await finish_cleanup(vm.finish())
     return status if status >= 0 else 128 - status
