@@ -65,6 +65,10 @@ class FileTransfers:
                 if len(key) > 64:
                     raise ValueError("Invalid copy request")
             key = key.decode("ascii").strip()
+            if key == "input-status":
+                if not self.failure.done():
+                    await asyncio.get_running_loop().sock_sendall(stream, b"1")
+                return
             source = self.sources.get(key)
             if source is None:
                 return

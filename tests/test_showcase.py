@@ -119,6 +119,29 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
                 writer.close()
                 await writer.wait_closed()
 
+    async def test_input_read_failure_prevents_dependent_work(self):
+        for disconnect in (False, True):
+            with self.subTest(disconnect=disconnect), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                transfers = FileTransfers()
+                key = transfers.input_file(root / "unavailable")
+                path = str(root / "copies.sock")
+                await transfers.start(path)
+                self.addAsyncCleanup(transfers.close)
+                lifecycle = remote.Lifecycle()
+                lifecycle.environment = os.environ.copy()
+                steps = {
+                    "read": {"description": "Read input", "needs": [], "input": key, "argv": ["cat"]},
+                    "next": {"description": "Use input", "needs": ["read"], "argv": ["touch", str(root / "used")]},
+                }
+                # A headless runner can survive its SSH transport.
+                setup = asyncio.create_task(lifecycle.prepare(run, {"copy_socket": path, "setup": steps}, None))
+                await asyncio.wait_for(asyncio.shield(transfers.failure), 3)
+                if disconnect:
+                    await transfers.close()
+                self.assertNotEqual(await asyncio.wait_for(setup, 3), 0)
+                self.assertFalse((root / "used").exists())
+
     async def test_receiver_closing_early_is_not_a_local_read_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "input"

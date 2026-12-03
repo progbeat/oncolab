@@ -1061,17 +1061,25 @@ target = "/mnt/work"
                         stop.assert_not_awaited()
                         self.assertEqual(events, ["close master"])
 
-    async def test_copy_failure_after_ssh_exit_keeps_remote_shutdown_handoff(self):
+    async def test_copy_failure_racing_with_ssh_exit_keeps_remote_shutdown_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
             vm = cli.VMSession(Path(tmp) / "store", False)
             vm.endpoint = "fixture-vm"
-            ssh = await asyncio.create_subprocess_exec("sh", "-c", "exit 7")
-            await ssh.wait()
-            wait_with_upload = cli.wait_with_upload
+            ssh = await asyncio.create_subprocess_exec("sh", "-c", "read -r line; exit 7", stdin=asyncio.subprocess.PIPE)
+            wait_for_exit = ssh.wait
 
             async def finished_ssh(argv, transfer, **kwargs):
-                transfer.set_result("input disappeared")
-                return await wait_with_upload(ssh, transfer, **kwargs)
+                async def wait():
+                    transfer.set_result("input disappeared")
+                    try:
+                        await wait_for_exit()
+                    finally:
+                        # SSH exits while the launcher releases its wait task.
+                        ssh.stdin.close()
+                        await wait_for_exit()
+
+                with patch.object(ssh, "wait", wait):
+                    return await cli.wait_with_upload(ssh, transfer, **kwargs)
 
             with (connected_ssh(), patch.object(cli, "call_with_upload", side_effect=finished_ssh),
                   patch("sys.stderr", new_callable=io.StringIO) as stderr,

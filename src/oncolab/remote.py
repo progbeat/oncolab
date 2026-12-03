@@ -363,10 +363,22 @@ class Lifecycle:
             elif argv := step.get("argv"):
                 return await command_result(argv, self.environment, stdin)
 
-        if "input" in step:
-            async with file_stream(plan, step["input"]) as stream:
-                return await launch(stream)
-        return await launch()
+        if "input" not in step:
+            return await launch()
+        async with file_stream(plan, step["input"]) as stream:
+            result = await launch(stream)
+        if result is None or result.returncode == 0:
+            # EOF on an SSH forward can also mean that its producer or transport failed.
+            # Ready services may still be consuming stdin; check for failure without waiting for EOF.
+            try:
+                async with file_stream(plan, "input-status") as stream:
+                    stream.setblocking(False)
+                    if await asyncio.get_running_loop().sock_recv(stream, 1) == b"1":
+                        return result
+            except OSError:
+                pass
+            raise SetupPreflightError("Could not confirm local task input.")
+        return result
 
     def check_services(self, setup_event=None, *, required=True):
         exited = [(name, child.returncode) for name, child in self.services.items() if child.returncode is not None]

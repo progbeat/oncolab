@@ -176,25 +176,28 @@ async def call_with_upload(argv, transfer=None, *, on_interrupt=None):
 
 
 async def wait_with_upload(process, transfer, on_interrupt=None):
+    copy_failure = None
     try:
         if transfer is None:
             return await process.wait()
         finished = asyncio.create_task(process.wait())
         try:
             await asyncio.wait((finished, transfer), return_when=asyncio.FIRST_COMPLETED)
-            if transfer.done():
-                await write_diagnostic_async(outcome("Copy failed", transfer.result()))
-                # None means this local failure interrupted a still-running SSH.
-                return process.returncode
-            return finished.result()
+            if not transfer.done():
+                return finished.result()
+            copy_failure = transfer.result()
         finally:
             finished.cancel()
             await asyncio.gather(finished, return_exceptions=True)
+        # Sample immediately before the decision to stop SSH.
+        return process.returncode
     finally:
         if process.returncode is None:
             if on_interrupt:
                 on_interrupt()
             await stop_process(process, grace=1)
+        if copy_failure is not None:
+            await write_diagnostic_async(outcome("Copy failed", copy_failure))
 
 
 def session_open_refused(log):
