@@ -21,6 +21,9 @@ import sys
 
 args = sys.argv[1:]
 if "-O" in args:
+    if "forward" in args:
+        print("remote port forwarding failed", file=sys.stderr)
+        raise SystemExit(255)
     raise SystemExit(0)
 assert args[-2] == "root@colab-runtime", f"unknown SSH destination {args[-2]!r}"
 assert len(os.fsencode(args[-1])) < 128 * 1024, "SSH command exceeds Linux shell-argument limit"
@@ -40,15 +43,13 @@ if "-M" in args:
         if option == "-L" and args[i+1].startswith("/"):
             local, remote = args[i+1].split(":", 1)
             os.symlink(remote.replace("/dev/shm/oncolab-", ram), local)
-    raise SystemExit(0)
-if command[:2] == ["python3", "-c"]:
     # The bootstrap's private JSON also contains the remote directory paths.
     import tempfile
     with tempfile.TemporaryFile() as staged:
         staged.write(sys.stdin.buffer.read().replace(b"/dev/shm/oncolab-", os.fsencode(ram)))
         staged.seek(0)
         os.dup2(staged.fileno(), 0)
-        os.execv(sys.executable, [sys.executable, *command[1:]])
+        os.execv("/bin/sh", ["sh", "-c", shell_command])
 os.environ["TEST_COMMAND_VALUE"] = "ssh-only"
 os.execv("/bin/sh", ["sh", "-c", shell_command])
 '''
@@ -74,13 +75,20 @@ class Showcase(unittest.IsolatedAsyncioTestCase):
         await self.run_case(streamed=False, bad_workdir=True)
 
     async def test_interpreter_start_failure_retains_headless_setup_timings(self):
-        await self.run_case(streamed=False, broken_interpreter=True)
+        for phase in ("staging", "interrupted-staging", "runner"):
+            with self.subTest(phase=phase):
+                await self.run_case(streamed=False, broken_interpreter=phase)
 
     async def test_runner_lost_during_headless_setup_retains_timings(self):
         await self.run_case(streamed=False, runner_killed=True)
 
+    async def test_failed_export_during_remote_setup_retains_forward_timing(self):
+        for failure in ("export", "forward"):
+            with self.subTest(failure=failure):
+                await self.run_case(streamed=False, export_failure=failure)
+
     async def run_case(self, *, streamed, missing_uv=False, large=False, fail_setup=False, bad_workdir=False,
-                       runner_killed=False, broken_interpreter=False):
+                       runner_killed=False, broken_interpreter=False, export_failure=False):
         executable = shutil.which("oncolab")
         self.assertIsNotNone(executable)
         with tempfile.TemporaryDirectory(prefix="oc-e2e-", dir="/tmp") as directory:
@@ -133,24 +141,71 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
             env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FAKE_RAM": str(fake_ram),
                    "XDG_CONFIG_HOME": str(root), "NO_COLOR": "1", **fake_runtime(root)}
             uv = root / "uv"
-            uv.write_text("#!/bin/sh\n" + ("echo interpreter unavailable >&2; exit 42\n" if broken_interpreter
+            uv.write_text("#!/bin/sh\n" + ("echo interpreter unavailable >&2; exit 42\n" if broken_interpreter == "runner"
                             else 'shift 2; exec "$@"\n'))
             uv.chmod(0o755)
+            if broken_interpreter in ("staging", "interrupted-staging"):
+                interpreter = root / "python3"
+                interpreter.write_text("#!/bin/sh\nexit " + ("130" if broken_interpreter == "interrupted-staging" else "42") + "\n")
+                interpreter.chmod(0o755)
             released = root / "released"
             env["TEST_RELEASE_MARKER"] = str(released)
             if missing_uv:
                 env.update(TEST_UV_MISSING="1", TEST_RELEASE_MARKER=str(released), TEST_RELEASE_STATUS="21")
             if bad_workdir:
                 work.touch()
-            result = await run_command([executable, *(["--timings"] if bad_workdir or runner_killed or broken_interpreter or missing_uv else []), "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",
+            if export_failure:
+                env["TEST_NFS_FAILURE"] = export_failure
+                rclone = root / "rclone"
+                rclone.write_text(f"#!{sys.executable}\n" + r'''
+import http.client, os, socket, sys, time
+from pathlib import Path
+with socket.socket(socket.AF_UNIX) as listener:
+    listener.bind(sys.argv[sys.argv.index("--rc-addr") + 1].removeprefix("unix://"))
+    listener.listen(1)
+    with listener.accept()[0] as peer:
+        with peer.makefile("rb") as request:
+            request.readline()
+            headers = http.client.parse_headers(request)
+            request.read(int(headers["Content-Length"]))
+        while not Path(sys.argv[0]).with_name("vm").joinpath("prepared").exists():
+            time.sleep(.02)
+        body = b'{"addr":"127.0.0.1:9100"}'
+        peer.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode())
+        peer.sendall(body if os.environ["TEST_NFS_FAILURE"] == "forward" else body[:1])
+sys.stdin.buffer.read()
+''')
+                rclone.chmod(0o755)
+                (root / "host").mkdir()
+            result = await run_command([executable, *(["--timings"] if bad_workdir or runner_killed or broken_interpreter or missing_uv or export_failure else []),
+                                     *(["-v", f"{root}/host:/mnt/vol:ro"] if export_failure else []), "--config", str(profile), "--profile", "web", "-e", "VALUE=override", "--",
                                      "sh", "-ec", 'test "$VALUE" = override; test "$SHARED" = profile; test -z "$(find "$FAKE_RAM" -name "*env.json")"; test -z "$(find "$FAKE_RAM" -name "*argv.json")"; test "${#1}" = "${2:-0}"; cat',
                                      *(["fixture", "p" * 60_000, "60000"] if large else [])],
                                     env=env, input="main stdin\n", text=True, timeout=20)
+            if export_failure:
+                self.assertEqual(result.returncode, 255 if export_failure == "forward" else 1, result.stderr)
+                self.assertRegex(result.stderr, r"✗ Setting up… +\d+\.\ds")
+                self.assertRegex(result.stderr, r"✗ Connecting NFS export for /mnt/vol… +\d+\.\ds")
+                rows = [line for line in result.stderr.splitlines() if line.lstrip().startswith(("✓", "✗"))]
+                self.assertEqual(len({len(line) for line in rows}), 1, rows)
+                reason = "SSH could not open a reverse port" if export_failure == "forward" else "Could not start local NFS export"
+                self.assertEqual(result.stderr.count(reason), 1)
+                self.assertNotIn("Missing SSH port", result.stderr)
+                return
             if broken_interpreter:
+                if broken_interpreter == "interrupted-staging":
+                    self.assertEqual(result.returncode, 130, result.stderr)
+                    self.assertIn("[cancelled]", result.stderr)
+                    self.assertNotIn("✗", result.stderr)
+                    return
                 self.assertEqual(result.returncode, 42, result.stderr)
+                self.assertIn("✓ Connecting via SSH…", result.stderr)
                 self.assertEqual(list(fake_ram.glob("*-job")), [])
-                self.assertIn("interpreter unavailable", result.stderr)
-                self.assertRegex(result.stderr, r"✗ Setting up… +\d+\.\ds\n  ✗ Starting remote setup… +\d+\.\ds")
+                if broken_interpreter == "runner":
+                    self.assertIn("interpreter unavailable", result.stderr)
+                    self.assertRegex(result.stderr, r"✓ Receiving launch data… +\d+\.\ds\n  ✗ Starting remote setup… +\d+\.\ds")
+                else:
+                    self.assertIn("✗ Setting up…", result.stderr)
                 return
             if runner_killed:
                 self.assertEqual(result.returncode, 137, result.stderr)
@@ -160,7 +215,7 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
                 return
             if bad_workdir:
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertRegex(result.stderr, r"✗ Setting up… +\d+\.\ds\n  ✗ Starting remote setup… +\d+\.\ds")
+                self.assertRegex(result.stderr, r"✗ Starting remote runner… +\d+\.\ds")
                 self.assertIn("[Remote preparation failed]", result.stderr)
                 return
             if fail_setup:

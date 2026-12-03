@@ -72,6 +72,8 @@ class FileTransfers:
             source = self.sources.get(key)
             if source is None:
                 return
+            if callable(source):
+                source = await source()
             if isinstance(source, bytes):
                 del self.sources[key]
                 await asyncio.get_running_loop().sock_sendall(stream, source)

@@ -33,16 +33,20 @@ def display_label(label):
                    for char in label)
 
 
-def preparation_labels(plan, has_copy=False):
-    labels = [ALLOCATING, CHECKING_LOGIN, WAITING, CONNECTING, SETTING_UP, "  " + STARTING_SETUP]
+def preparation_labels(plan, has_copy=False, volumes=None):
+    labels = [ALLOCATING, CHECKING_LOGIN, WAITING, CONNECTING, SETTING_UP, "  " + STARTING_SETUP,
+              "  Starting remote runner…", "  Receiving launch data…"]
     if has_copy:
         labels.append("  " + COPYING)
     setup = plan.get("setup", {})
     labels.extend("  " + display_label(step["description"]) for step in setup.values())
     if mounts := plan.get("mounts"):
-        labels.extend("  " + label for label in (*DRIVE_PREPARATION, "Receiving Drive config…"))
+        labels.extend("  " + label for label in (*DRIVE_PREPARATION, "Receiving Drive config…", "Removing temporary Drive config…"))
         claimed = {step.get("mount") for step in setup.values()}
         labels.extend(display_label(f"  Mounting {name.removeprefix('mounts.')}…") for name in mounts if name not in claimed)
+    for name, volume in (volumes or {}).items():
+        labels.extend((display_label(f"Starting local NFS export {name}…"),
+                       display_label(f"  Connecting NFS export for {volume['target']}…")))
     return labels
 
 
@@ -52,6 +56,7 @@ class SetupTimeline:
     def __init__(self, local_start=None):
         self.local_start = local_start
         self.local_end = None
+        self.wait_started = local_start
         self.started = self.finished = None
         self.status = None
         self.jobs = {}
@@ -113,10 +118,6 @@ class SetupTimeline:
                      self.finished + offset if self.finished is not None else None, self.status)]
         else:
             rows = [(0, SETTING_UP, self.local_start, self.local_end, self.status)]
-            # Receiving the VM's first event ends the live wait. Its delivery
-            # can overlap running jobs, so it is not a completed prerequisite.
-            if self.started is None and (self.local_end is None or self.status):
-                rows.append((2, STARTING_SETUP, self.local_start, self.local_end, self.status))
         keep = self.candidates() if timings else set()
         jobs = [key for key in self.starts if key in keep or self.finished is None and key not in self.ends]
         for key in jobs:
@@ -125,6 +126,11 @@ class SetupTimeline:
                 ended, status = self.ends.get(key, (None, None))
                 rows.append((2, label, self.starts[key] + offset,
                              ended + offset if ended is not None else None, status))
+        # Before the runner reports, live waiting follows any completed receipt.
+        # Delivery overlaps VM work and is retained only on early failure.
+        if self.local_start is not None and self.started is None and (self.local_end is None or self.status):
+            if "launch-data" not in self.starts or self.ends.get("launch-data", (None, None))[1] == 0:
+                rows.append((2, STARTING_SETUP, self.wait_started, self.local_end, self.status))
         return rows
 
 
@@ -296,6 +302,8 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
         display.resume()
         if kind == "setup-finish":
             timeline.local_end = received
+        if kind == "setup-done" and fields[0] == "launch-data":
+            timeline.wait_started = received
         timeline.event(kind, *fields)
         if display.fd is None:
             return

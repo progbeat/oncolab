@@ -214,7 +214,7 @@ def selected_setup(entries, command, cli_needs, cli_volume_names):
                 pending.append(dependency)
     graph = {name: needs for name, needs in graph.items() if name in selected}
     try:
-        return {name: graph[name] for name in graphlib.TopologicalSorter(graph).static_order()}, roots
+        return {name: graph[name] for name in graphlib.TopologicalSorter(graph).static_order()}
     except graphlib.CycleError as exc:
         raise ConfigError("Setup dependencies contain a cycle") from exc
 
@@ -317,7 +317,7 @@ def parse_plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=Non
         while name in entries:
             name += "-local"
         volume_specs[name] = {"source": fields[0], "target": fields[1], "readonly": fields[2:] == ["ro"]}
-    jobs, roots = selected_setup(entries, command, cli_needs, volume_specs)
+    jobs = selected_setup(entries, command, cli_needs, volume_specs)
     for name, needs in jobs.items():
         if name in STANDARD_SETUP:
             setup[name] = {"description": STANDARD_SETUP[name], "needs": []}
@@ -365,10 +365,8 @@ def parse_plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=Non
     entrypoint = strings(command["entrypoint"], "entrypoint")
     config = {"mounts": mounts, "setup": setup, "entrypoint": entrypoint,
               "workdir": str(workdir), "env": env}
-    if any("skip_if" in step for step in setup.values()):
-        config["setup_roots"] = roots
-        if explicit_mounts:
-            config["explicit_mounts"] = explicit_mounts
+    if explicit_mounts and any(step.get("mount") in explicit_mounts and "skip_if" in step for step in setup.values()):
+        config["explicit_mounts"] = explicit_mounts
     if command["env"]:
         config["profile_command_env"] = command["env"]
     if volumes:

@@ -193,8 +193,8 @@ class CopySetup(unittest.IsolatedAsyncioTestCase):
         async def fail_copy(label, command):
             return subprocess.CompletedProcess([], 7, b"", b"destination already exists")
 
-        plan = {"setup": {"guarded": {"needs": [], "skip_if": ["sleep", "30"]}},
-                "setup_roots": ["guarded"], "archive": ["files", ["x"], []]}
+        plan = {"setup": {"guarded": {"needs": [], "description": "guarded", "skip_if": ["sleep", "30"]}},
+                "archive": ["files", ["x"], []]}
         self.assertEqual(await asyncio.wait_for(setup_all(fail_copy, plan, None), 2), 7)
 
     async def test_copy_creates_the_workdir_before_setup(self):

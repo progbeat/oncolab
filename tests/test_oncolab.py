@@ -170,7 +170,7 @@ mount = { source = "drive:work", target = "/mnt/work" }
         with self.assertRaisesRegex(ConfigError, "std:missing"):
             self.parse('[launch]\nneeds = ["std:missing"]')
 
-    def test_selected_roots_keep_shared_and_direct_dependencies_distinct(self):
+    def test_selection_includes_guarded_jobs_and_their_dependencies(self):
         config, *_ = self.parse("""
 [profiles.web.launch]
 needs = ["tool"]
@@ -181,7 +181,7 @@ needs = ["index"]
 skip_if = ["test", "-x", "/usr/bin/tool"]
 run = "true"
 """, profile="web", cli_needs=["std:rclone"])
-        self.assertEqual(config["setup_roots"], ["tool", "std:rclone"])
+        self.assertEqual(set(config["setup"]), {"tool", "std:rclone", "index"})
         self.assertEqual(config["setup"]["tool"]["skip_if"], ["test", "-x", "/usr/bin/tool"])
         self.assertIn("index", config["setup"])
 
@@ -312,35 +312,16 @@ class Teardown(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             job = Path(tmp) / "job"
             job.mkdir(mode=0o700)
-            plan = {"mounts": {}, "jobdir": str(job), "has_env": True}
+            plan = {"setup": {}, "mounts": {}, "jobdir": str(job), "has_env": True}
             argv = ["remote.py", str(Path(tmp) / "drive"), "0", json.dumps(plan), "unused"]
             with (patch("sys.argv", argv), patch.dict(os.environ),
                   patch.object(remote, "enter_workdir") as enter,
-                  patch.object(remote.Lifecycle, "prepare") as progress,
+                  patch.object(remote, "start_payload") as payload,
                   patch("sys.stderr", new_callable=io.StringIO) as stderr):
                 self.assertEqual(remote.main(), 1)
                 self.assertIn("Staged environment is missing", stderr.getvalue())
             enter.assert_not_called()
-            progress.assert_not_called()
-
-    def test_pruned_drive_is_not_advertised_in_single_channel(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            stage = Path(tmp) / "drive"
-            stage.mkdir(mode=0o700)
-            (stage / "request").write_text("unused ticket")
-            plan = {
-                "workdir": tmp, "entrypoint": [], "setup_roots": ["cached"],
-                "mounts": {"mounts.work": {"target": "/mnt/work"}},
-                "setup": {
-                    "work": {"description": "work", "needs": [], "mount": "mounts.work"},
-                    "cached": {"description": "cached", "needs": ["work"], "skip_if": ["true"]},
-                },
-            }
-            command = ["/bin/sh", "-ec", 'test -z "${COLAB_DRIVE+x}${ONCOLAB_MOUNT_WORK+x}"']
-            argv = ["remote.py", str(stage), "0", json.dumps(plan), *command]
-            with (patch("sys.argv", argv), patch.dict(os.environ),
-                  patch.object(remote, "enter_workdir")):
-                self.assertEqual(remote.main(), 0)
+            payload.assert_not_called()
 
     def test_bad_command_env_after_setup_skips_payload_and_teardown(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -435,18 +416,18 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
                   patch.object(remote, "command_result", new_callable=AsyncMock) as install):
                 install.return_value = subprocess.CompletedProcess([], 0)
                 plan = {"mounts": mounts, "setup": {"git": {"description": "Git", "needs": [], "argv": ["git"]}}}
-                plan.update(archive="fixture", copy_supplies_workdir=True, setup_roots=["git"])
+                plan.update(archive="fixture", copy_supplies_workdir=True)
                 events = []
                 run.setup_event = lambda *event: events.append(event)
                 with (patch.object(remote, "enter_workdir"),
                       patch.object(remote, "receive_files", return_value=subprocess.CompletedProcess([], 0))):
                     status = await asyncio.wait_for(remote.setup_all(run, plan, drive, lifecycle), 2)
-                self.assertIn(("setup-job", "drive-config", "Receiving Drive config…", ("copy",)), events)
+                self.assertIn(("setup-job", "drive-config", "Receiving Drive config…", ()), events)
             self.assertEqual(status, 0)
             self.assertCountEqual([call.args[0][-1] for call in install.await_args_list],
                                   [remote.FUSE, remote.RCLONE])
             for call in install.await_args_list:
-                self.assertIs(call.args[1], drive.environment)
+                self.assertEqual(call.args[1], drive.environment)
             self.assertEqual(drive.environment, expected)
             self.assertEqual(lifecycle.environment["PATH"], "/profile/bin")
             self.assertEqual(lifecycle.environment["RCLONE_RC_BASEURL"], "/alt")
@@ -553,32 +534,21 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
 
 
 class ConditionalSetup(unittest.IsolatedAsyncioTestCase):
-    async def test_skips_unused_dependencies_but_runs_shared_or_direct_dependencies(self):
-        def step(name, needs=(), check=None, **fields):
-            result = {"description": name, "argv": ["true"], "needs": list(needs), **fields}
-            if check is not None:
-                result["skip_if"] = [sys.executable, "-c", f"raise SystemExit({check})"]
-            return result
-
-        setup = {
-            "index": step("index"),
-            "unused": step("unused"),
-            "one": step("one", ["index", "unused"], check=0, teardown=["false"]),
-            "two": step("two", ["index"], check=1),
-        }
-        for roots, expected in (
-            (["one"], []),
-            (["one", "two"], ["index", "two"]),
-            (["one", "index"], ["index"]),
-        ):
-            with self.subTest(roots=roots):
-                lifecycle = remote.Lifecycle()
-                run = AsyncMock(return_value=subprocess.CompletedProcess([], 0))
-                run.setup_event = None
-                plan = {"setup": setup, "setup_roots": roots}
-                self.assertEqual(await remote.setup_all(run, plan, None, lifecycle), 0)
-                self.assertEqual([call.args[0] for call in run.await_args_list], expected)
-                self.assertNotIn("setup:one", lifecycle.began)
+    async def test_guard_observes_dependency_and_belongs_to_its_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ready = str(Path(tmp) / "installed")
+            setup = {
+                "install": {"description": "Install", "needs": [], "argv": ["touch", ready]},
+                "use": {"description": "Use", "needs": ["install"], "skip_if": ["test", "-f", ready],
+                        "argv": ["false"], "teardown": ["false"]},
+            }
+            lifecycle = remote.Lifecycle()
+            with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                status = await progress_async(lambda run: lifecycle.prepare(run, {"setup": setup}, None), False, False, setup=True, timings=True)
+            self.assertEqual(status, 0, stderr.getvalue())
+            self.assertTrue(Path(ready).exists())
+            self.assertNotIn("setup:use", lifecycle.began)
+            self.assertRegex(stderr.getvalue(), r"✓ Install .*\n  ✓ Use ")
 
     async def test_interrupted_setup_cancels_an_inflight_drive_request(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -653,13 +623,37 @@ run = "true"
         drive.attach.assert_awaited_once_with(config["mounts"]["mounts.work"])
         self.assertEqual(lifecycle.environment["OUTPUT"], "/mnt/work")
 
+    async def test_explicit_mount_dedup_checks_guard_after_needs_before_attach(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            attached, ready, saved = (root / key for key in ("attached", "ready", "saved"))
+            async def attach(mount):
+                self.assertTrue(ready.exists())
+                attached.touch()
+            drive = Mock(receive_config=AsyncMock(return_value=None), start=AsyncMock(return_value=None),
+                         attach=AsyncMock(side_effect=attach), detach=AsyncMock(return_value=True))
+            drive.socket.exists.return_value = False
+            lifecycle = remote.Lifecycle()
+            prep = {"description": "prepare", "needs": [], "argv": ["touch", str(ready)]}
+            work = {"description": "work", "needs": ["prepare"], "skip_if": ["test", "-e", str(attached)],
+                    "mount": "mounts.work", "teardown": ["touch", str(saved)]}
+            plan = {"setup": {"prepare": prep, "work": work}, "explicit_mounts": ["mounts.work"],
+                    "mounts": {"mounts.work": {"source": "fixture:", "target": str(root / "mnt")}}}
+            async def run(label, action):
+                if label not in ("Preparing FUSE…", "Preparing rclone…"):
+                    return await action()
+            self.assertEqual(await remote.setup_all(run, plan, drive, lifecycle), 0)
+            self.assertTrue(await lifecycle.cleanup(drive))
+            drive.attach.assert_awaited_once()
+            self.assertTrue(saved.exists())
+
     async def test_bad_probe_does_not_run_setup(self):
         for check, diagnostic, copied_workdir in (
             ([sys.executable, "-c", "raise SystemExit(2)"], "exit 2", True),
             (["/oncolab-fixture-missing-binary"], "could not start", False),
         ):
             setup = {"tool": {"description": "tool", "needs": [], "skip_if": check}}
-            config = {"setup": setup, "setup_roots": ["tool"]}
+            config = {"setup": setup}
             if copied_workdir:
                 config.update(archive=["files", [], []], copy_supplies_workdir=True)
             lifecycle = remote.Lifecycle()
@@ -672,7 +666,7 @@ run = "true"
                 self.assertEqual(status, 1)
                 self.assertRegex(stderr.getvalue(), r"\[Setup failed\] setup\.tool\.skip_if.*" + diagnostic)
                 self.assertEqual("✓ Copying files…" in stderr.getvalue(), copied_workdir)
-                self.assertRegex(stderr.getvalue(), r"✗ tool \(skip_if\) +\d+\.\ds")
+                self.assertRegex(stderr.getvalue(), r"✗ tool +\d+\.\ds")
                 launch.assert_not_called()
 
     async def test_failed_probe_cancels_another_running_probe(self):
@@ -693,7 +687,7 @@ run = "true"
 
         with patch.object(remote, "command_result", side_effect=probe):
             with self.assertRaisesRegex(RuntimeError, r"setup\.bad\.skip_if.*exit 2"):
-                await asyncio.wait_for(remote.active_setup(setup, list(setup), None), 1)
+                await asyncio.wait_for(remote.setup_all(AsyncMock(), {"setup": setup}, None), 1)
         self.assertTrue(cancelled.is_set())
 
     async def test_standard_installers_run_standalone_or_once_with_drive(self):
@@ -910,7 +904,8 @@ target = "/mnt/work"
                 remote_dir = remote_socket.removesuffix("-copies.sock")
                 self.assertNotIn("SECRET_FIXTURE", repr(argv))
                 self.assertNotIn(raw, data)
-                ticket = data
+                ticket = base64.b64decode(json.loads(data)[remote_dir]["request"])
+                data = data.replace(remote_dir.encode(), str(stage).encode())
                 return await run_command(["/bin/sh", "-c", argv[-1].replace(remote_dir, str(stage))], input=data)
 
             async def payload(argv, *_args, **_kwargs):
@@ -1115,24 +1110,65 @@ target = "/mnt/work"
             stop.assert_called_once()
             stop.assert_awaited_once_with("original-vm")
 
-    def test_local_volume_startup_remains_interruptible_before_allocation(self):
+    def test_local_volume_startup_overlaps_allocation_and_remains_interruptible(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.toml"
             config.touch()
             argv = ["oncolab", "--config", str(config), "-v", f"{tmp}:/content/export", "--", "true"]
 
+            allocating = asyncio.Event()
+
+            async def wait_for_vm(*args):
+                allocating.set()
+                await asyncio.Future()
+
             async def start_export(*args):
+                await allocating.wait()
                 signal.raise_signal(signal.SIGINT)
                 await asyncio.Future()
 
-            with (patch("sys.argv", argv), patch.object(cli, "LocalVolumes") as volumes,
-                  patch.object(cli, "allocate") as allocate,
+            with (patch("sys.argv", argv), patch("oncolab.volumes.LocalVolumes") as volumes,
+                  patch.object(cli, "allocate", side_effect=wait_for_vm) as allocate,
                   patch("sys.stderr", new_callable=io.StringIO) as stderr):
-                volumes.return_value.__aenter__.side_effect = start_export
+                def start(jobs, _dispatched):
+                    volumes.return_value.ports = {"data": jobs.create_task(start_export())}
+                volumes.return_value.start.side_effect = start
                 self.assertEqual(cli.main(), 130)
-            allocate.assert_not_called()
+            allocate.assert_awaited_once()
             self.assertIn("[cancelled]", stderr.getvalue())
             self.assertNotIn("exporter readiness expired", stderr.getvalue())
+
+    async def test_failed_export_before_dispatch_reports_only_its_cause(self):
+        from types import SimpleNamespace
+        args = SimpleNamespace(debug=False, timings=True, attempts=1, forward_agent=False)
+        for phase in ("allocation", "ssh"):
+            entered = asyncio.Event()
+            async def wait(*_args, **_kw):
+                entered.set()
+                await asyncio.Future()
+            async def allocate(*_):
+                if phase == "allocation":
+                    await wait()
+                return 0
+            async def fail(*_args, **_kw):
+                await entered.wait()
+                raise OSError("export unavailable")
+            with (self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp,
+                  patch.object(cli, "run_allocator", allocate), patch.object(cli, "bootstrap_ssh", wait),
+                  patch.object(cli, "ssh_cleanup", return_value=0), patch("shutil.which", return_value="rclone"),
+                  patch.object(asyncio, "create_subprocess_exec", fail), patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                setup = {name: {"needs": [], "description": name} for name in ("one", "two")}
+                status = await cli.execute_async(args, ["true"], {"setup": setup},
+                    None, None, (), {}, False, False, Path(tmp) / "store",
+                    volumes={name: {"source": tmp, "target": "/mnt/" + name, "read_only": True}
+                             for name in ("one", "two")})
+            self.assertEqual(status, 1)
+            self.assertEqual(stderr.getvalue().splitlines()[-1], "[Local volume setup failed] export unavailable")
+            self.assertNotIn("[cancelled]", stderr.getvalue())
+            failures = [line.strip() for line in stderr.getvalue().splitlines() if "✗" in line]
+            self.assertEqual(len(failures), 2)
+            for name, row in zip(("one", "two"), sorted(failures)):
+                self.assertRegex(row, rf"^✗ Starting local NFS export {name}…\s+\d+\.\d+s$")
 
     def test_ssh_timing_stops_at_authentication_before_later_mux_failure(self):
         now = 0

@@ -82,12 +82,18 @@ if "-M" in argv:
         raise SystemExit(255)
     if os.getenv("TEST_REMOVE_SSH"):
         Path(__file__).unlink()
-    assert not sys.stdin.buffer.read(), "SSH bootstrap consumed payload stdin"
     if os.environ.get("TEST_SSH_AUTH_PROMPT"):
         assert "BatchMode=yes" not in argv
         with open("/dev/tty") as terminal:
             (Path(os.environ["XDG_CONFIG_HOME"]) / "waiting-for-passphrase").touch()
             assert terminal.readline() == "fixture phrase\n"
+    if "oncolab-staged" in argv[-1]:
+        if os.environ.get("TEST_STAGE_INTERRUPT"):
+            (root / "stage-attempted").touch()
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGINT)
+        os.execv("/bin/sh", ["sh", "-c", argv[-1]])
+    assert not sys.stdin.buffer.read(), "SSH bootstrap consumed payload stdin"
     raise SystemExit(0)
 if mode := os.environ.get("TEST_SERIAL_RETRY"):
     root = Path(os.environ["XDG_CONFIG_HOME"])
@@ -107,17 +113,7 @@ if mode := os.environ.get("TEST_SERIAL_RETRY"):
         raise SystemExit(255)
     print("done")
     raise SystemExit(0)
-parts = shlex.split(argv[-1].partition(" 0\n")[2] if argv[-1].startswith("trap ") else argv[-1])
-if parts[:2] == ["python3", "-c"]:
-    if os.environ.get("TEST_STAGE_INTERRUPT"):
-        attempts = Path(os.environ["XDG_CONFIG_HOME"]) / "stage-attempted"
-        if attempts.exists():
-            raise SystemExit(0)
-        attempts.touch()
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
-        os.kill(os.getpid(), signal.SIGINT)
-    time.sleep(.45)
-    os.execv(sys.executable, [sys.executable, *parts[1:]])
+parts = shlex.split(argv[-1].split("export _ONCOLAB_RUNNER_UPTIME\n")[-1])
 if "-T" in argv:
     if os.environ.get("TEST_PAYLOAD_HANG"):
         Path(argv[argv.index("-E") + 1]).write_text("debug2: mux_client_request_session: master session id: 2")
@@ -700,7 +696,7 @@ raise SystemExit(namespace["main"]())
                         self.assertNotIn("✗ Setting up…", (root / "diagnostics").read_text())
                     elif outcome == "failed-timings":
                         diagnostics = (root / "diagnostics").read_text()
-                        self.assertRegex(diagnostics, r"✗ Setting up… +\d+\.\ds\n  ✗ Failing test hook +\d+\.\ds")
+                        self.assertRegex(diagnostics, r"✗ Failing test hook +\d+\.\ds")
                         self.assertIn("[Setup failed] Failing test hook (exit 7).", diagnostics)
                     if outcome == "timings":
                         frames = re.findall(rb"Quiet job[^\r\n]*?(0\.\ds)", output)
@@ -714,7 +710,8 @@ raise SystemExit(namespace["main"]())
                         self.assertNotIn("Starting remote setup…", diagnostics)
                         wall = re.search(r"(?m)^✓ Setting up… +(\d+\.\d)s$", diagnostics).group(1)
                         job = re.search(r"(?m)^  ✓ Quiet job +(\d+\.\d)s$", diagnostics).group(1)
-                        self.assertGreaterEqual(float(wall) - float(job), 1.0)  # Staging and runner launch.
+                        self.assertGreaterEqual(float(wall) - float(job), .5)  # Delivery before runner entry.
+                        self.assertIn("✓ Starting remote runner…", diagnostics)
                         for phase in ("Creating Colab VM…", "Connecting via SSH…", "Setting up…"):
                             self.assertIn("✓ " + phase, diagnostics)
                     elif outcome == "failure":

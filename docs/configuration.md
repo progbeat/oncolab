@@ -33,26 +33,25 @@ attempt budget on that VM. Key and host verification failures are not retried.
 During preparation, the terminal keeps its normal echo and line editing, as
 in `uv run`. The cursor rests at the right edge of the progress display
 between updates. Once SSH connects, the local launcher starts the `Setting up…`
-timer. Its first step, `Starting remote setup…`, includes transferring setup data
-and starting the runner. The first setup event from the VM completes that step.
-The parent timer continues through the remote jobs. The launcher animates every
-row on its local clock between events. Individual VM jobs retain their durations
-measured on the VM. The launcher clears
-progress before giving the command the terminal. Input stays available for SSH
-and the command.
+timer. Private launch data travels over the connecting SSH session's stdin.
+The launcher animates progress locally and clears it before the foreground
+command takes the terminal. Input stays available for SSH and the command.
 
 Use `--timings` to retain completed phases on stderr. `Setting up…` measures
-wall time from the SSH connection through setup completion. On success its
-indented rows follow the VM dependency chain: at each join, the prerequisite
-that became ready last is shown. For Drive this can be the config transfer,
-FUSE preparation, or rclone installation before the daemon starts. The parent
-timer also includes runner startup, event delivery and unlisted work. The local
-wait for the first event can overlap VM work and is retained only if startup
-fails before that event. A failed setup retains
-each failed step and its critical prerequisites. Failed rows show ✗ and the elapsed time.
-If a service exits after its readiness line was printed but before the command starts,
-the final ✗ rows mark both the service and `Setting up…` as failed. A failed preflight predicate shows the step description
-with `(skip_if)` and the time spent checking it.
+local elapsed time through receipt of setup completion. Its indented rows
+follow the dependencies that determined completion. At each join the launcher
+follows the prerequisite that became ready last. Launch-data receipt (when
+needed), remote runner startup, volume forwarding, copies, installers,
+user jobs, mounts and removal of the temporary Drive config participate in
+this calculation. Each job's time includes its own `skip_if` check. A
+failed job stays visible with ✗, its elapsed time and its critical prerequisites.
+
+`Starting remote setup…` gives live feedback while waiting for the first
+runner event. The retained `Starting remote runner…` duration is measured
+on the VM from shell entry through initialization. SSH channel negotiation
+and event delivery also contribute to the parent elapsed time. Waiting for
+an event can overlap work already running on the VM. If a ready service
+exits before handoff, its row and the parent are marked failed.
 Command output is unchanged. Setup commands show captured output on failure,
 service and readiness output stays quiet, and teardown output goes to stderr.
 Setup and teardown diagnostics may be truncated if stderr cannot keep up.
@@ -95,7 +94,12 @@ CLI sources are relative to the current local directory; profile sources
 are relative to the profile. Use existing directories. The default is
 read/write; request read-only explicitly for inputs. Copies cannot target
 a mounted directory. Setup jobs without a dependency can run concurrently
-with mounting; the command starts after setup succeeds.
+with mounting. Host exports start alongside VM allocation. If an export
+fails before the remote runner is dispatched, `--timings` retains the
+local export's elapsed time. Each volume has
+its own setup prerequisite that waits for the export and opens its reverse
+SSH port. Other volumes and independent setup jobs can run concurrently.
+The command starts after setup succeeds.
 
 Volume setup rejects a target that is already mounted. Teardown accepts a
 volume the command has already unmounted and refuses to unmount a different filesystem.
@@ -314,36 +318,27 @@ step with `copy = "prepare.sh:-"` and run `["bash", "-s"]`.
 
 #### Skip setup when it is already satisfied
 
-Set `skip_if` to a shell string or an argv array. oncolab checks it on the VM
-in the setup environment before running any selected setup jobs. It must not
-rely on files, mounts, or tools created by another setup job. During this check,
-Drive path variables can describe candidate mounts; they do not confirm that a
-mount exists.
+Set `skip_if` to a shell string or an argv array. After all of a job's
+`needs` are ready, the runner evaluates the check in the setup environment
+and working directory, immediately before the job's own copy, mount, `run`
+or `start`. The check can inspect files and tools prepared by its dependencies.
 
 ```toml
-[launch]
-needs = ["fuse3"]
+[setup.tools]
+run = "./install-project-tools"
 
-[setup.apt-update]
-run = "apt-get update -qq"
-
-[setup.fuse3]
-needs = ["apt-update"]
-skip_if = "command -v fusermount3 >/dev/null"
-run = ["apt-get", "install", "-y", "-qq", "fuse3"]
+[setup.git]
+needs = ["tools"]
+skip_if = "command -v git >/dev/null"
+run = "./install-git"
 ```
 
-Exit 0 marks the job satisfied without running its setup or teardown. Exit 1
-runs the job normally. Other statuses or failure to start the predicate fail
-setup. Dependencies needed only by skipped jobs do not run. Dependencies
-requested directly or still required by another job run once. Select roots
-explicitly as above: without `[launch].needs`, every configured job is
-requested directly.
-
-The predicate skips remote jobs, not local preparation. Local files must
-still pass validation, local volumes can start their host-side exports,
-and Drive credentials can be sent to the VM before the predicate runs.
-Do not use `skip_if` to prevent credentials from reaching the VM.
+Exit 0 satisfies the job and skips its action and teardown. Its dependents
+can proceed. Exit 1 runs the job. Any other status or failure to start the
+check fails the job. Selected dependencies run once even when the check skips
+its owner. Independent branches can proceed while another job is checking.
+Local exports and private credential transfer can start before the check.
+Use the profile's selection and `needs` to choose what to prepare.
 
 ### Google Drive mounts
 
@@ -377,11 +372,14 @@ from several named remotes in that file. If a source or target contains a
 literal comma, declare the mount in TOML instead of using `--mount`.
 Targets must be empty,
 non-overlapping directories below `/content`, `/mnt`, `/home`, or `/root`.
-For Drive mounts that run, the tool exports `ONCOLAB_MOUNT_<NAME>` to setup jobs
-and the command (uppercased, with hyphens replaced by underscores). A mount named
-`work` also sets `COLAB_DRIVE`. If `skip_if` skips a named mount but an identical `--mount` is requested,
-jobs that need the named mount still wait for it to be ready. Otherwise, a
-mount pruned by `skip_if` provides neither variable.
+Setup starts with the candidate target paths in `ONCOLAB_MOUNT_<NAME>`
+(uppercase with hyphens replaced by underscores). The candidate named
+`work` also sets `COLAB_DRIVE`. A prerequisite or independent running job
+can see a target before its mount has been decided. Jobs that use a mount
+declare it in `needs`. When a guard skips the mount, later jobs and the
+payload receive the updated environment with that mount removed. If the
+same mount was requested explicitly with `--mount`, it still attaches once
+and those jobs receive its target.
 
 All mounts in the session share one rclone config. If `[rclone].config` is
 set, use that file; `~` is expanded and relative paths resolve beside the
