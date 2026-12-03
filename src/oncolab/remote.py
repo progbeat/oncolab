@@ -10,7 +10,6 @@ import socket
 import json
 import os
 import shutil
-import stat
 import sys
 import time
 from asyncio.subprocess import DEVNULL
@@ -177,10 +176,7 @@ class DriveMounts:
         self.environment = None
 
     async def receive_config(self, plan):
-        ticket = self.directory / "request"
-        key = ticket.read_text("ascii")
-        ticket.unlink()
-        async with file_stream(plan, key) as stream:
+        async with file_stream(plan, plan.pop("drive_key")) as stream:
             stream.setblocking(False)
             remaining = plan["drive_config_size"]
             fd = os.open(self.config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -253,10 +249,19 @@ async def file_stream(plan, key):
         yield stream
 
 
+async def receive_json(plan, key):
+    async with file_stream(plan, key) as stream:
+        stream.setblocking(False)
+        data = bytearray()
+        while block := await asyncio.get_running_loop().sock_recv(stream, 65536):
+            data.extend(block)
+    return json.loads(data)
+
+
 async def receive_files(plan, archive):
     key, targets, modes = archive
     async with file_stream(plan, key) as stream:
-        return await command_result([sys.executable, "-I", str(Path(plan["jobdir"]) / "copy.py"),
+        return await command_result([sys.executable, "-I", "-c", plan["copy_helper"],
                                      "receive", json.dumps([targets, modes])], stdin=stream)
 
 
@@ -477,11 +482,11 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
     tasks = {}
     setup_event = getattr(run, "setup_event", None)
 
-    async def execute(name, step, command, dependencies, started):
+    async def execute(name, step, command, dependencies):
         description = step["description"]
-        await asyncio.gather(*(tasks[dep] for dep in dependencies if dep != "launch-data"))
+        await asyncio.gather(*(tasks[dep] for dep in dependencies))
         if setup_event:
-            setup_event("setup-active", name, time.monotonic() if started is None else started)
+            setup_event("setup-active", name, time.monotonic())
         status = 1
         try:
             if step.get("skip_if") and await lifecycle.skip(name, step, plan.get("explicit_mounts", ())):
@@ -515,11 +520,11 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
     try:
         pipeline = build_setup(plan, drive, lifecycle)
         async with asyncio.TaskGroup() as group:
-            for name, (step, command, dependencies, started) in pipeline.items():
+            for name, (step, command, dependencies) in pipeline.items():
                 lifecycle.nodes[name] = step
                 if setup_event:
                     setup_event("setup-job", name, step["description"], dependencies)
-                tasks[name] = group.create_task(execute(name, step, command, dependencies, started))
+                tasks[name] = group.create_task(execute(name, step, command, dependencies))
     except ExceptionGroup as errors:
         failure = errors.exceptions[0]
         if isinstance(failure, SetupExit):
@@ -535,15 +540,26 @@ def build_setup(plan, drive, lifecycle):
     """Declare jobs and prerequisites before executing any remote setup."""
     jobs = {}
 
-    def add(name, description, command, *dependencies, step=None, started=None):
+    def add(name, description, command, *dependencies, step=None):
         if step is None or "description" not in step:
             step = {**(step or {}), "description": description}
-        jobs[name] = (step, command, dependencies, started)
+        jobs[name] = (step, command, dependencies)
 
-    root = ("launch-data",) if plan.get("launch_data") else ()
+    root = ()
     if initialize := getattr(lifecycle, "initialize", None):
-        add("runner", "Starting remote runner…", initialize, *root, started=lifecycle.runner_started)
-        root = ("runner",)
+        add("plan", "Starting remote setup…", initialize)
+        root = ("plan",)
+
+    env_ready = ()
+    if plan.get("fetch_env"):
+        async def load_env():
+            lifecycle.configure_environment(plan["mounts"], await receive_json(plan, "env"))
+        add("env", "Receiving setup environment…", load_env, *root)
+        env_ready = ("env",)
+    if plan.get("fetch_command"):
+        async def load_command():
+            plan["command_data"] = await receive_json(plan, "command")
+        add("command", "Receiving command data…", load_command, *root)
 
     archive = plan.get("archive")
     copy_supplies_workdir = plan.get("copy_supplies_workdir", False)
@@ -583,7 +599,7 @@ def build_setup(plan, drive, lifecycle):
     for name, (key, description, script) in standards.items():
         if use_drive or name in setup:
             executable = name.removeprefix("std:") if name in setup else None
-            add(key, description, partial(install, script, executable), *workdir_ready)
+            add(key, description, partial(install, script, executable), *workdir_ready, *env_ready)
 
     if use_drive:
         async def start_drive():
@@ -616,7 +632,7 @@ def build_setup(plan, drive, lifecycle):
             return ProcessResult(None, int(status), b"", bytes(reason) + b"\n")
         if not (reply.isdigit() and len(reply) <= 5 and 0 < int(reply) <= 65535):
             raise SetupError(f"Missing SSH port for {target}.")
-        hook = ["/usr/bin/python3", "-I", str(Path(plan["jobdir"]) / "volume_hook.py")]
+        hook = ["/usr/bin/python3", "-I", "-c", plan["volume_helper"]]
         args = [target, reply.decode(), mode]
         step.update(argv=[*hook, "mount", *args], teardown=[*hook, "unmount", *args])
 
@@ -628,6 +644,8 @@ def build_setup(plan, drive, lifecycle):
             dependencies.append("copy")
         elif not dependencies:
             dependencies.extend(root)
+        if any(key in step for key in ("argv", "start", "skip_if", "volume")):
+            dependencies.extend(env_ready)
         key = setup_key(name)
         if volume := step.get("volume"):
             port_key = f"forward:{name}"
@@ -641,6 +659,11 @@ def build_setup(plan, drive, lifecycle):
             step = {**step, "mount_target": mount["target"]}
         else:
             command = partial(lifecycle.run_step, key, step, plan)
+        if source := step.get("action_source"):
+            async def load_actions(step=step, source=source):
+                step.update(await receive_json(plan, source))
+            add(source, "Receiving setup commands…", load_actions, *root)
+            dependencies.append(source)
         add(key, step["description"], command, *dependencies, step=step)
 
     async def seal_drive():
@@ -655,35 +678,30 @@ def build_setup(plan, drive, lifecycle):
     return jobs
 
 
-def main():
-    return asyncio.run(run_until_signal(run_remote()))
-
-
-def load_staged_json(directory, key, label):
-    # The bootstrap only removes the original name, not claimed data.
-    claimed = directory / f"active-{key}.json"
+async def bootstrap():
+    prefix, color = sys.argv[1:]
+    path = prefix + "-plan.sock"
+    global _ONCOLAB_COLOR
+    _ONCOLAB_COLOR = color == "1"
+    reader, writer = await asyncio.open_unix_connection(path)
     try:
-        (directory / f"{key}.json").rename(claimed)
-    except FileNotFoundError:
-        raise RuntimeError(f"Staged {label} is missing; refusing to run without it") from None
-    try:
-        with claimed.open() as file:
-            claimed.unlink()
-            return json.load(file)
+        size = int(await reader.readline())
+        plan = json.loads(await reader.readexactly(size))
+        os.unlink(path)  # Arm the exit trap before acknowledging the plan.
+        writer.write(b"1")
+        await writer.drain()
+        plan["copy_socket"] = prefix + "-copies.sock"
+        plan["drive_directory"] = prefix + "-drive"
+        events = (reader, writer) if plan["progress"] else (None, None)
+        return await run_remote(plan, events=events)
     finally:
-        claimed.unlink(missing_ok=True)
+        writer.close()
+        with suppress(OSError):
+            await writer.wait_closed()
 
 
 @asynccontextmanager
-async def setup_events(path):
-    """Stream changes to the launcher. Only handoff waits for the display."""
-    reader = writer = None
-    if path:
-        with suppress(OSError):
-            reader, writer = await asyncio.open_unix_connection(path)
-        with suppress(OSError):
-            os.unlink(path)  # Claim this launch even when progress forwarding is unavailable.
-
+async def setup_events(reader, writer):
     async def run(_description, command):
         return await command()
 
@@ -717,53 +735,29 @@ async def setup_events(path):
         raise
     else:
         await flush()
-    finally:
-        if writer is not None:
-            # All normal events were acknowledged. On cancellation, discard
-            # outstanding events without waiting for a stalled connection.
-            writer.transport.abort()
-            with suppress(OSError):
-                await writer.wait_closed()
 
 
-
-async def run_remote():
-    global _ONCOLAB_COLOR
-    directory, color, raw_plan, *command = sys.argv[1:]
-    _ONCOLAB_COLOR = color == "1"
-    plan = json.loads(raw_plan)
+async def run_remote(plan, *, events=(None, None)):
     ssh_path = os.environ["PATH"]
     os.environ["PATH"] = str(Path.home() / ".local/bin") + ":" + ssh_path
     drive = None
-    jobdir = Path(plan["jobdir"]) if "jobdir" in plan else None
-    command_env, profile_command_env = {}, {}
     lifecycle = Lifecycle()
-    boot = os.environ.pop("_ONCOLAB_RUNNER_UPTIME", "")
-    lifecycle.runner_started = time.monotonic()
-    if boot:
-        lifecycle.runner_started -= max(0, time.clock_gettime(time.CLOCK_BOOTTIME) - float(boot))
 
     async def initialize():
-        nonlocal command_env, profile_command_env, command
-        setup_env = {}
-        if jobdir:
-            check_private_dir(jobdir)
-            if plan.get("has_env"):
-                setup_env, command_env, profile_command_env = load_staged_json(jobdir, "env", "environment")
-            if plan.get("has_argv"):
-                command = load_staged_json(jobdir, "argv", "command arguments")
         if not plan.get("copy_supplies_workdir"):
             enter_workdir(plan)
-        lifecycle.configure_environment(plan["mounts"], setup_env)
+        if not plan.get("fetch_env"):
+            lifecycle.configure_environment(plan["mounts"], plan.get("env", {}))
 
     lifecycle.initialize = initialize
     status = 1
     try:
         try:
             try:
-                async with setup_events(plan.get("progress_socket")) as (run, flush):
+                async with setup_events(*events) as (run, flush):
                     if plan["mounts"]:
-                        check_private_dir(Path(directory))
+                        directory = Path(plan["drive_directory"])
+                        directory.mkdir(mode=0o700)
                         drive = DriveMounts(directory)
                     if getattr(run, "setup_event", None):
                         lifecycle.setup_output = []
@@ -777,7 +771,8 @@ async def run_remote():
                 return 128 - status if status < 0 else status
             if marker := plan.get("terminal_handoff"):
                 os.write(1, marker.encode())
-            status = await start_payload(lifecycle, [*plan["entrypoint"], *command],
+            command, command_env, profile_command_env = plan.pop("command_data")
+            status = await start_payload(lifecycle, command,
                                          ssh_path, profile_command_env, command_env)
         except SetupExit as exc:
             return exc.status
@@ -791,20 +786,12 @@ async def run_remote():
             await lifecycle.cleanup(drive, run_hook=partial(run_teardown, spool=spool))
         return status
     finally:
-        if jobdir:
-            shutil.rmtree(jobdir, ignore_errors=True)
         children = list(lifecycle.services.values())
         if drive:
             drive.seal()
             if drive.server:
                 children.append(drive.server)
         await asyncio.gather(*(stop_group(child, grace=0) for child in children))
-
-
-def check_private_dir(path):
-    st = path.lstat()
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
-        raise RuntimeError(f"Staging directory {path.name!r} is not private")
 
 
 async def start_payload(lifecycle, argv, ssh_path, profile_env, cli_env):
@@ -864,7 +851,7 @@ async def internal_error(operation, exc, debug):
 
 if __name__ == "__main__":
     try:
-        raise SystemExit(main())
+        raise SystemExit(asyncio.run(run_until_signal(bootstrap())))
     except Exception as exc:
         asyncio.run(internal_error("remote execution", exc, globals().get("_ONCOLAB_DEBUG", False)))
         raise SystemExit(1) from None

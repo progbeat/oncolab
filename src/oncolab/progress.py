@@ -35,7 +35,7 @@ def display_label(label):
 
 def preparation_labels(plan, has_copy=False, volumes=None):
     labels = [ALLOCATING, CHECKING_LOGIN, WAITING, CONNECTING, SETTING_UP, "  " + STARTING_SETUP,
-              "  Starting remote runner…", "  Receiving launch data…"]
+              "  Receiving setup environment…", "  Receiving command data…"]
     if has_copy:
         labels.append("  " + COPYING)
     setup = plan.get("setup", {})
@@ -55,8 +55,7 @@ class SetupTimeline:
 
     def __init__(self, local_start=None):
         self.local_start = local_start
-        self.local_end = None
-        self.wait_started = local_start
+        self.local_end = self.plan_ready = None
         self.started = self.finished = None
         self.status = None
         self.jobs = {}
@@ -124,13 +123,13 @@ class SetupTimeline:
             label, _ = self.jobs[key]
             if label:
                 ended, status = self.ends.get(key, (None, None))
-                rows.append((2, label, self.starts[key] + offset,
-                             ended + offset if ended is not None else None, status))
-        # Before the runner reports, live waiting follows any completed receipt.
-        # Delivery overlaps VM work and is retained only on early failure.
+                if key == "plan" and self.local_start is not None:
+                    rows.append((2, label, self.local_start, self.plan_ready, status))
+                else:
+                    rows.append((2, label, self.starts[key] + offset,
+                                 ended + offset if ended is not None else None, status))
         if self.local_start is not None and self.started is None and (self.local_end is None or self.status):
-            if "launch-data" not in self.starts or self.ends.get("launch-data", (None, None))[1] == 0:
-                rows.append((2, STARTING_SETUP, self.wait_started, self.local_end, self.status))
+            rows.append((2, STARTING_SETUP, self.local_start, self.local_end, self.status))
         return rows
 
 
@@ -277,8 +276,8 @@ class LiveDisplay:
             self.fd = None
 
 
-async def progress_async(work, live, color, *, labels=(), setup=False, timings=False, setup_started=None):
-    timeline = SetupTimeline(setup_started) if setup and (live or timings) else None
+async def progress_async(work, live, color, *, labels=(), setup=False, timings=False):
+    timeline = SetupTimeline() if setup and (live or timings) else None
     display = LiveDisplay(live, labels, color)
     clock_offset = float("inf")
     published = set()
@@ -302,8 +301,8 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
         display.resume()
         if kind == "setup-finish":
             timeline.local_end = received
-        if kind == "setup-done" and fields[0] == "launch-data":
-            timeline.wait_started = received
+        elif kind == "setup-done" and fields[0] == "plan":
+            timeline.plan_ready = received
         timeline.event(kind, *fields)
         if display.fd is None:
             return
@@ -325,12 +324,18 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
                 published.update(rows)
                 await diagnostic_bytes_async(completed_rows(rows, labels, color))
 
-    def end_setup(status, *, require_remote_start=False):
-        if (timeline is not None and setup_started is not None and timeline.finished is None
-                and (not require_remote_start or timeline.started is not None)):
+    def end_setup(status):
+        if timeline is not None and timeline.local_start is not None and timeline.finished is None:
             timeline.status = status
             timeline.finished = timeline.local_end = monotonic()
 
+    def begin_setup(when):
+        if timeline is not None:
+            timeline.local_start = when
+            display.rows = timeline.rows(timings)
+            display.schedule()
+
+    run.begin_setup = begin_setup
     run.pause_display = display.pause
     run.resume_after_line = lambda: display.resume(after_line=True)
     run.finish_display = finish_display
@@ -338,9 +343,6 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
     run.invalidate = display.schedule if display.fd is not None else None
     if timeline is not None:
         run.setup_event = setup_event
-        if setup_started is not None:
-            display.rows = timeline.rows(timings)
-            display.schedule()
     try:
         return await work(run)
     except Exception as exc:

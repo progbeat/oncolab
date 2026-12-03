@@ -28,29 +28,37 @@ one-second delay. A server-provided `Retry-After` is never shortened.
 `COLAB_CLI_REQUEST_TIMEOUT`, `COLAB_CLI_RETRY_BACKOFF`, and
 `COLAB_CLI_ASSIGN_RETRIES` still apply; `--attempts` overrides the last one.
 Once the VM has been allocated, retryable SSH failures receive a fresh
-attempt budget on that VM. Key and host verification failures are not retried.
+attempt budget on that VM. After authentication, a refused command channel can
+be retried while SSH still has the original input. Once the launcher has
+forwarded terminal input to an SSH attempt, it preserves that attempt’s failure.
+An ambiguous disconnect
+ends the launch because SSH may already have consumed stdin. Key and host verification failures are not retried.
 
 During preparation, the terminal keeps its normal echo and line editing, as
 in `uv run`. The cursor rests at the right edge of the progress display
 between updates. Once SSH connects, the local launcher starts the `Setting up…`
-timer. Private launch data travels over the connecting SSH session's stdin.
+timer. The first SSH command starts the runner. It receives its setup plan
+over a private Unix socket forwarded through that connection.
 The launcher animates progress locally and clears it before the foreground
 command takes the terminal. Input stays available for SSH and the command.
+Small command definitions and environment values travel with the plan. Large
+ones transfer as parallel jobs and only their consumers wait for them.
 
 Use `--timings` to retain completed phases on stderr. `Setting up…` measures
 local elapsed time through receipt of setup completion. Its indented rows
 follow the dependencies that determined completion. At each join the launcher
-follows the prerequisite that became ready last. Launch-data receipt (when
-needed), remote runner startup, volume forwarding, copies, installers,
+follows the prerequisite that became ready last. Runner startup and plan
+receipt, large input transfers, volume forwarding, copies, installers,
 user jobs, mounts and removal of the temporary Drive config participate in
 this calculation. Each job's time includes its own `skip_if` check. A
 failed job stays visible with ✗, its elapsed time and its critical prerequisites.
 
 `Starting remote setup…` gives live feedback while waiting for the first
-runner event. The retained `Starting remote runner…` duration is measured
-on the VM from shell entry through initialization. SSH channel negotiation
-and event delivery also contribute to the parent elapsed time. Waiting for
-an event can overlap work already running on the VM. If a ready service
+runner event. Its retained duration runs from the local SSH connection signal
+until the launcher receives the runner’s plan-ready event. This includes
+opening the command channel, starting the interpreter and delivering the plan.
+Subsequent job durations use the VM’s monotonic clock. Network buffering and
+rounding can affect how closely the displayed durations add up. If a ready service
 exits before handoff, its row and the parent are marked failed.
 Command output is unchanged. Setup commands show captured output on failure,
 service and readiness output stays quiet, and teardown output goes to stderr.

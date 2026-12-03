@@ -40,100 +40,104 @@ from pathlib import Path
 argv = sys.argv[1:]
 if "-O" in argv:
     raise SystemExit(0)
-if "-M" in argv:
-    root = Path(os.environ["XDG_CONFIG_HOME"])
-    for i, arg in enumerate(argv[:-1]):
-        if arg == "-R" and argv[i + 1].endswith("/progress.sock"):
-            remote, local = argv[i + 1].split(":", 1)
-            (root / Path(remote).name).symlink_to(local)
-    if os.environ.get("TEST_SSH_HANG"):
-        # Model a wedged client plus a proxy that inherited SSH's stderr.
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        proxy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-        (root / "hung-ssh").write_text(f"{os.getpid()} {proxy.pid}")
-        while True:
-            time.sleep(1)
-    if mode := os.environ.get("TEST_SSH_RETRY"):
-        log = root / "bootstrap-stores"
-        count = len(log.read_text().splitlines()) if log.exists() else 0
-        proxy = shlex.split(next(arg for arg in argv if arg.startswith("ProxyCommand=")))
-        store = proxy[2]
-        with log.open("a") as stream:
-            print(store, file=stream)
-        if count < 2 and mode in {"transient", "unknown"}:
-            diagnosis = ("kex_exchange_identification: Connection closed by remote host"
-                         if mode == "transient" else "redact me: token=secret-fixture")
-            print(diagnosis, file=sys.stderr)
-            raise SystemExit(255)
-        if mode == "auth":
-            print("root@colab-runtime: Permission denied (publickey).", file=sys.stderr)
-            raise SystemExit(255)
-        if mode == "gone":
-            print("[colab] Error: No active sessions found. Create one with 'colab new'.", file=sys.stderr)
-            raise SystemExit(255)
-        if mode == "proxy-auth":
-            assert proxy[-2] == "2>"
-            log_path = Path(proxy[-1])
-            assert log_path.stat().st_mode & 0o777 == 0o600
-            log_path.write_text("x" * 50000 + "\n[colab] Server rejected pubkey: fixture-secret\n")
-            print("kex_exchange_identification: Connection closed by remote host", file=sys.stderr)
-            raise SystemExit(255)
-    if os.environ.get("TEST_SSH_FAILURE"):
+import asyncio, socket
+root = Path(os.environ["XDG_CONFIG_HOME"])
+log_path = Path(argv[argv.index("-E") + 1])
+if os.environ.get("TEST_SSH_HANG"):
+    # Model a wedged client plus a proxy that inherited SSH's stderr.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    proxy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (root / "hung-ssh").write_text(f"{os.getpid()} {proxy.pid}")
+    while True:
+        time.sleep(1)
+if mode := os.environ.get("TEST_SSH_RETRY"):
+    log = root / "bootstrap-stores"
+    count = len(log.read_text().splitlines()) if log.exists() else 0
+    proxy = shlex.split(next(arg for arg in argv if arg.startswith("ProxyCommand=")))
+    store = proxy[2]
+    with log.open("a") as stream:
+        print(store, file=stream)
+    if count < 2 and mode in {"transient", "unknown"}:
+        diagnosis = ("kex_exchange_identification: Connection closed by remote host"
+                     if mode == "transient" else "redact me: token=secret-fixture")
+        log_path.write_text(diagnosis)
         raise SystemExit(255)
-    if os.getenv("TEST_REMOVE_SSH"):
-        Path(__file__).unlink()
-    if os.environ.get("TEST_SSH_AUTH_PROMPT"):
-        assert "BatchMode=yes" not in argv
-        with open("/dev/tty") as terminal:
-            (Path(os.environ["XDG_CONFIG_HOME"]) / "waiting-for-passphrase").touch()
-            assert terminal.readline() == "fixture phrase\n"
-    if "oncolab-staged" in argv[-1]:
-        if os.environ.get("TEST_STAGE_INTERRUPT"):
-            (root / "stage-attempted").touch()
-            signal.signal(signal.SIGINT, signal.SIG_DFL)
-            os.kill(os.getpid(), signal.SIGINT)
-        os.execv("/bin/sh", ["sh", "-c", argv[-1]])
-    assert not sys.stdin.buffer.read(), "SSH bootstrap consumed payload stdin"
-    raise SystemExit(0)
-if mode := os.environ.get("TEST_SERIAL_RETRY"):
-    root = Path(os.environ["XDG_CONFIG_HOME"])
-    if "-E" not in argv:
-        raise SystemExit(0)
+    if mode == "auth":
+        log_path.write_text("root@colab-runtime: Permission denied (publickey).")
+        raise SystemExit(255)
+    if mode == "gone":
+        log_path.write_text("[colab] Error: No active sessions found.")
+        raise SystemExit(255)
+    if mode == "proxy-auth":
+        assert proxy[-2] == "2>"
+        log_path = Path(proxy[-1])
+        assert log_path.stat().st_mode & 0o777 == 0o600
+        log_path.write_text("x" * 50000 + "\n[colab] Server rejected pubkey: fixture-secret\n")
+
+        raise SystemExit(255)
+if os.environ.get("TEST_SSH_FAILURE"):
+    raise SystemExit(255)
+if os.environ.get("TEST_SSH_AUTH_PROMPT"):
+    assert "BatchMode=yes" not in argv
+    print("Passphrase: ", end="", flush=True)
+    with open("/dev/tty") as terminal:
+        (Path(os.environ["XDG_CONFIG_HOME"]) / "waiting-for-passphrase").touch()
+        assert terminal.readline() == "fixture phrase\n"
+pipe = next(arg.split()[-1] for arg in argv if arg.startswith("LocalCommand="))
+Path(pipe).write_text("1")
+if os.environ.get("TEST_RUNNER_INTERRUPT"):
+    (root / "interrupted").touch()
+    raise SystemExit(130)
+mode = os.environ.get("TEST_SERIAL_RETRY")
+if mode:
     attempts = root / "serial-attempts"
     count = int(attempts.read_text()) if attempts.exists() else 0
     attempts.write_text(str(count + 1))
-    if count == 0:
-        log = Path(argv[argv.index("-E") + 1])
-        if mode == "stale":
-            log.write_text("Control socket connect(/tmp/fixture-mux): Connection refused")
-        elif mode == "missing" and '*:muxclient():*' in ' '.join(argv):
-            log.write_text('debug1: mux.c:muxclient(): example: Control socket "/tmp/fixture-mux" does not exist')
-        elif mode == "ambiguous":
-            log.write_text("mux_client_request_session: read from master failed: Broken pipe")
+    if count == 0 and mode in ("before", "read-ahead"):
+        if mode == "before":
+            log_path.write_text("mux_client_request_session: session request failed: Session open refused by peer")
+        else:
+            assert sys.stdin.buffer.read() == b"piped input"
+        raise SystemExit(255)
+if os.environ.get("TEST_RETRY_INPUT"):
+    first = root / "ssh-starting"
+    if not first.exists():
+        first.touch()
+        time.sleep(.65)
+        log_path.write_text("mux_client_request_session: session request failed: Session open refused by peer")
+        raise SystemExit(255)
+parts = shlex.split(argv[-1].splitlines()[-1])
+plan_socket = next(arg.split(":")[1] for arg in argv if arg.endswith("/plan.sock"))
+sock = socket.socket(socket.AF_UNIX)
+sock.connect(plan_socket)
+stream = sock.makefile("rb", buffering=0)
+size = int(stream.readline())
+with sock.makefile("rb") as data:
+    config = json.loads(data.read(size))
+sock.sendall(b"1")
+if mode:
+    if mode == "killed":
+        raise SystemExit(137)
+    if mode == "after":
         raise SystemExit(255)
     print("done")
     raise SystemExit(0)
-parts = shlex.split(argv[-1].split("export _ONCOLAB_RUNNER_UPTIME\n")[-1])
+command = config["command_data"][0]
 if "-T" in argv:
     if os.environ.get("TEST_PAYLOAD_HANG"):
-        Path(argv[argv.index("-E") + 1]).write_text("debug2: mux_client_request_session: master session id: 2")
         (Path(os.environ["XDG_CONFIG_HOME"]) / "payload-entered").write_text(str(os.getpid()))
         time.sleep(30)
-    if shlex.split(argv[-1])[-1] == "fail-with-traceback":
+    if command[-1] == "fail-with-traceback":
         print("Traceback (most recent call last):\nRuntimeError: user failure", file=sys.stderr)
         raise SystemExit(19)
-    if shlex.split(argv[-1])[-1] == "transport-255":
-        Path(argv[argv.index("-E") + 1]).write_text("mux.c:mux_client_request_session():1982 (pid=8): "
-                                                     "read from master failed: Broken pipe")
+    if command[-1] == "transport-255":
+        log_path.write_text("Connection reset by peer")
         raise SystemExit(255)
-    if shlex.split(argv[-1])[-1] == "transport-lost":
-        assert "LogLevel=ERROR" in argv
-        assert any(arg.startswith("LogVerbose=") and "*:mux_client_request_session():*" in arg for arg in argv)
-        Path(argv[argv.index("-E") + 1]).write_text("debug2: mux_client_request_session: master session id: 2\n"
-                                                     "debug2: Control master terminated unexpectedly")
+    if command[-1] == "transport-lost":
+        log_path.write_text("Connection closed by remote host")
         raise SystemExit(255)
-    if shlex.split(argv[-1])[-1] == "exit-255":
-        Path(argv[argv.index("-E") + 1]).write_text("debug2: Received exit status from master 255")
+    if command[-1] == "exit-255":
+        Path(argv[argv.index("-E") + 1]).write_text("debug1: client_input_channel_req: channel 0 rtype exit-status reply 0")
         print("user output")
         print("mux_client_request_session: this is payload stderr", file=sys.stderr)
         raise SystemExit(255)
@@ -141,17 +145,11 @@ if "-T" in argv:
     raise SystemExit(0)
 assert "-t" in argv and os.isatty(0)
 if os.environ.get("TEST_FULL_TTY"):
+    log_path.write_text("debug1: client_input_channel_req: channel 0 rtype exit-status reply 0")
     os.write(1, b"Z" * 8192)
     raise SystemExit(255)
 os.environ["SSH_TTY"] = os.ttyname(0)
 root = Path(os.environ["XDG_CONFIG_HOME"])
-if os.environ.get("TEST_RETRY_INPUT"):
-    first = root / "mux-starting"
-    if not first.exists():
-        first.touch()
-        time.sleep(.65)
-        Path(argv[argv.index("-E") + 1]).write_text("Control socket connect(/fixture): Connection refused")
-        raise SystemExit(255)
 if os.environ.get("TEST_PRETYPED"):
     import termios, tty
     time.sleep(.15)  # OpenSSH negotiates the terminal before it switches to raw mode.
@@ -161,9 +159,19 @@ if os.environ.get("TEST_NO_EVENTS"):
     tty.setraw(0, termios.TCSANOW)
     (root / "ssh-raw-ready").touch()
 if os.environ.get("TEST_TTY_TIMINGS") or os.environ.get("TEST_SSH_AUTH_PROMPT"):
-    Path(argv[argv.index("-E") + 1]).write_text("debug2: mux_client_request_session: master session id: 2")
+    # This fixture shares the SSH client and payload tty. Signal native tty
+    # ownership while retaining remote-style echo for the simulated payload.
+    import termios
+    modes = termios.tcgetattr(0)
+    modes[3] ^= termios.ECHOCTL
+    termios.tcsetattr(0, termios.TCSANOW, modes)
+    time.sleep(.05)
     (root / "ssh-preparing").touch()
     time.sleep(.65)  # Connected, but the runner has not sent its first event.
+if os.environ.get("TEST_SILENT_ESCAPE"):
+    (root / "quiet-raw").touch()
+    assert sys.stdin.buffer.read(2) == b"~."
+    raise SystemExit(255)
 if os.environ.get("TEST_SSH_ESCAPE"):
     print("LOGIN_PROMPT ", end="", flush=True)
     assert sys.stdin.readline() == "~.\n"
@@ -176,14 +184,11 @@ if os.environ.get("TEST_TTY_START_FAILURE"):
     raise SystemExit(7)
 if os.environ.get("TEST_TTY_TIMINGS"):
     print("SSH_STARTUP_BANNER", flush=True)
-assert parts[-1] == "arg with $ and spaces"
-source, stage, color, plan, *_ = parts[5:]
-config = json.loads(plan)
+assert command[-1] == "arg with $ and spaces"
+source = parts[5]
 config["workdir"] = str(root)
-if os.environ.get("TEST_NO_EVENTS") and "progress_socket" in config:
-    config["progress_socket"] = "missing.sock"
-if config.get("progress_socket"):
-    config["progress_socket"] = str(root / Path(config["progress_socket"]).name)
+if any(arg.endswith("/copies.sock") for arg in argv):
+    config["copy_socket"] = next(arg.split(":")[1] for arg in argv if arg.endswith("/copies.sock"))
 if os.environ.get("TEST_TTY_SETUP_FAILURE"):
     config["setup"] = {
         "fail": {"description": "Failing test hook", "needs": [],
@@ -210,14 +215,19 @@ if os.environ.get("TEST_NO_EVENTS"):
 if os.environ.get("TEST_TTY_RAW_OUTPUT"):
     script = "import os, tty; tty.setraw(0); os.write(1, b'RAW_FIRST\\nRAW_LAST\\r\\r\\n'); raise SystemExit(19)"
 else:
-    if config.get("has_env"):
+    if config.get("env"):
         script = ("import fcntl, struct, termios; "
                   "assert struct.unpack('4H', fcntl.ioctl(0, termios.TIOCGWINSZ, bytes(8))) == (24,80,720,480); "
                   "assert os.environ['SAVED_TTY']==os.ttyname(0); " + script)
     script = ("import os; assert os.environ['TERM']=='xterm-256color' and "
               "os.environ['SSH_TTY']==os.ttyname(0); " + script)
-sys.argv = ["-c", stage, color, json.dumps(config), sys.executable, "-c", script]
-raise SystemExit(namespace["main"]())
+config["command_data"][0] = [sys.executable, "-c", script]
+async def run():
+    events = await asyncio.open_unix_connection(sock=sock)
+    if not config["progress"] or os.environ.get("TEST_NO_EVENTS"):
+        events = (None, None)
+    return await namespace["run_remote"](config, events=events)
+raise SystemExit(asyncio.run(run()))
 ''')
         ssh.chmod(0o755)
         env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", NO_COLOR="1",
@@ -235,7 +245,8 @@ raise SystemExit(namespace["main"]())
     async def test_pty_exec_failure_before_dispatch_stops_vm(self):
         with self.launch_fixture() as (root, oncolab, env):
             released = root / "released"
-            env.update(PATH=str(root), TEST_REMOVE_SSH="1", TEST_RELEASE_MARKER=str(released))
+            env.update(PATH=str(root), TEST_RELEASE_MARKER=str(released))
+            (root / "ssh").unlink()
             master, slave = pty.openpty()
             try:
                 result = await run_command([oncolab, "--attempts", "1", "--", "true"], env=env,
@@ -286,16 +297,15 @@ raise SystemExit(namespace["main"]())
                     self.assertIn(message, result.stderr)
                 self.assertNotIn(b"fixture-secret", result.stderr)
 
-    async def test_serial_retries_only_confirmed_control_socket_loss(self):
+    async def test_retries_stop_once_the_plan_was_sent(self):
         for mode, budget, count, status in (
-            ("missing", 2, 2, 0), ("stale", 2, 2, 0),
-            ("stale", 1, 1, 255), ("ambiguous", 2, 1, 255),
+            ("before", 2, 2, 0), ("before", 1, 1, 255), ("after", 2, 1, 255), ("read-ahead", 2, 1, 255),
         ):
             with self.subTest(mode=mode, budget=budget), self.launch_fixture() as (root, oncolab, env):
                 env.update(TEST_SERIAL_RETRY=mode, COLAB_CLI_RETRY_BACKOFF="0",
                            TEST_RELEASE_MARKER=str(root / "released"))
                 result = await run_command([oncolab, "--timings", "--attempts", str(budget), "--", "true"], env=env,
-                                        stdin=subprocess.DEVNULL, timeout=15)
+                                        input=b"piped input", timeout=15)
                 self.assertEqual(result.returncode, status, result.stderr)
                 self.assertEqual((root / "serial-attempts").read_text(), str(count))
                 self.assertEqual(result.stderr.count("✓ Connecting via SSH".encode()), 1, result.stderr)
@@ -303,8 +313,15 @@ raise SystemExit(namespace["main"]())
                 self.assertEqual(result.stdout, b"done\n" if not status else b"")
                 self.assertEqual((root / "released").is_file(), status == 255)
 
+    async def test_runner_lost_before_first_event_retains_failed_timings(self):
+        with self.launch_fixture() as (_, oncolab, env):
+            env["TEST_SERIAL_RETRY"] = "killed"
+            result = await run_command([oncolab, "--timings", "--", "true"], env=env, timeout=8)
+            self.assertEqual(result.returncode, 137)
+            self.assertRegex(result.stderr.decode(), r"✗ Setting up… +\d+\.\ds\n  ✗ Starting remote setup… +\d+\.\ds")
+
     async def test_interactive_ssh_timing_reports_refused_and_unconfirmed_entry(self):
-        for mode in ("stale", "ambiguous"):
+        for mode in ("before", "after"):
             with self.subTest(mode=mode), self.launch_fixture() as (root, oncolab, env):
                 env.update(TEST_SERIAL_RETRY=mode, COLAB_CLI_RETRY_BACKOFF="0")
                 master, slave = pty.openpty()
@@ -340,13 +357,13 @@ raise SystemExit(namespace["main"]())
                 self.assertTrue(released.is_file())
                 self.assertEqual(len(log.read_text().splitlines()), 1)
 
-    async def test_interrupted_staging_does_not_retry_or_dispatch(self):
+    async def test_interrupted_runner_start_does_not_retry_or_dispatch(self):
         with self.launch_fixture() as (root, oncolab, env):
-            env.update(TEST_STAGE_INTERRUPT="1", COLAB_CLI_RETRY_BACKOFF="0", TEST_RELEASE_MARKER=str(root / "released"))
+            env.update(TEST_RUNNER_INTERRUPT="1", COLAB_CLI_RETRY_BACKOFF="0", TEST_RELEASE_MARKER=str(root / "released"))
             result = await run_command([oncolab, "--attempts", "2", "--env", "VALUE=one", "--", "cat"],
                                        env=env, input=b"payload ran", timeout=10)
             self.assertEqual((result.returncode, result.stdout), (130, b""))
-            self.assertTrue((root / "stage-attempted").exists())
+            self.assertTrue((root / "interrupted").exists())
             self.assertTrue((root / "released").exists())
 
     async def test_abort_while_interactive_output_is_full(self):
@@ -383,7 +400,7 @@ raise SystemExit(namespace["main"]())
                     log.write_bytes(b"Control master terminated unexpectedly" if reason == "disconnect" else b"")
                     cmd = [sys.executable, "-c", script]
                     finish = Mock()
-                    code, _, _ = await asyncio.wait_for(interactive_ssh(cmd, failure, b"HANDOFF", display, channels, log, finish), 3)
+                    code, _ = await asyncio.wait_for(interactive_ssh(cmd, failure, b"HANDOFF", display, channels, log, finish, asyncio.Event()), 3)
                     self.assertEqual(code, expected)
                     finish.assert_called_once_with(None if reason == "copy" else expected)
 
@@ -574,8 +591,8 @@ raise SystemExit(namespace["main"]())
 
     async def test_ssh_exit_255_with_native_error_reports_recovery(self):
         for name, explanation in (
-            ("transport-255", "The SSH session could not be opened."),
-            ("transport-lost", "The SSH connection closed before reporting an exit status."),
+            ("transport-255", "The SSH connection was reset."),
+            ("transport-lost", "The SSH connection closed."),
         ):
             with self.subTest(name=name), self.launch_fixture() as (_, oncolab, env):
                 result = await run_command([oncolab, "--attempts", "0", "--", name], env=env,
@@ -591,13 +608,16 @@ raise SystemExit(namespace["main"]())
             ("failed-timings", 7, "TEST_TTY_SETUP_FAILURE"), ("no-events", 0, "TEST_NO_EVENTS"),
             ("escape", 255, "TEST_SSH_ESCAPE"), ("inherited-tty", 0, None), ("write-only-tty", 0, None),
             ("pretyped", 0, "TEST_PRETYPED"), ("retry-input", 0, "TEST_RETRY_INPUT"),
+            ("auth-refusal", 255, "TEST_RETRY_INPUT"), ("raw-escape", 255, "TEST_SILENT_ESCAPE"),
         ):
             with self.subTest(outcome=outcome), self.launch_fixture() as (root, oncolab, env):
                 if flag:
                     env[flag] = "1"
                 if outcome == "failure":
                     env.pop("NO_COLOR", None)
-                if outcome == "retry-input":
+                if outcome == "auth-refusal":
+                    env["TEST_SSH_AUTH_PROMPT"] = "1"
+                if outcome in ("retry-input", "auth-refusal"):
                     env["COLAB_CLI_RETRY_BACKOFF"] = "0"
                 if outcome == "success":
                     env.update(HOME=str(root), PYTHONIOENCODING="ascii")
@@ -618,6 +638,9 @@ raise SystemExit(namespace["main"]())
                             raise
                 pid, fd = pty.fork()
                 if not pid:
+                    if outcome == "raw-escape":
+                        import tty
+                        tty.setraw(0, termios.TCSANOW)
                     fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 720, 480))
                     if outcome in ("inherited-tty", "write-only-tty"):
                         # Already-open terminal descriptors still work after
@@ -640,10 +663,14 @@ raise SystemExit(namespace["main"]())
                 eof_sent = False
                 try:
                     while time.monotonic() < deadline:
-                        if outcome == "retry-input" and not answered and (root / "mux-starting").exists():
+                        if not answered and (root / "quiet-raw").exists():
+                            os.write(fd, b"~.")
+                            answered = True
+                        if outcome in ("retry-input", "auth-refusal") and not answered and (root / "ssh-starting").exists():
                             os.write(fd, b"passed through the tty\n")
                             answered = True
-                        if not eof_sent and (root / "ssh-raw-ready").exists():
+                        if (not eof_sent and (root / "ssh-raw-ready").exists()
+                                and not termios.tcgetattr(fd)[3] & termios.ICANON):
                             os.write(fd, b"\x04")
                             eof_sent = True
                             continue
@@ -707,11 +734,11 @@ raise SystemExit(namespace["main"]())
                         self.assertLess(banner, output.index(b"READY_FOR_TEST"))
                         self.assertNotIn("✓ Creating Colab VM…".encode(), output)
                         diagnostics = (root / "diagnostics").read_text()
-                        self.assertNotIn("Starting remote setup…", diagnostics)
                         wall = re.search(r"(?m)^✓ Setting up… +(\d+\.\d)s$", diagnostics).group(1)
                         job = re.search(r"(?m)^  ✓ Quiet job +(\d+\.\d)s$", diagnostics).group(1)
                         self.assertGreaterEqual(float(wall) - float(job), .5)  # Delivery before runner entry.
-                        self.assertIn("✓ Starting remote runner…", diagnostics)
+                        startup = re.search(r"(?m)^  ✓ Starting remote setup… +(\d+\.\d)s$", diagnostics).group(1)
+                        self.assertAlmostEqual(float(wall), float(startup) + float(job), delta=.2)
                         for phase in ("Creating Colab VM…", "Connecting via SSH…", "Setting up…"):
                             self.assertIn("✓ " + phase, diagnostics)
                     elif outcome == "failure":

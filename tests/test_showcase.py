@@ -165,16 +165,14 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
 
     def test_main_reports_service_exit_after_readiness_instead_of_success(self):
         plan = {"setup": {}, "mounts": {}, "entrypoint": []}
-        args = ["remote.py", "/unused", "0", json.dumps(plan), "true"]
         with (
             patch.dict(os.environ, {}),
-            patch.object(remote.sys, "argv", args),
             patch.object(remote, "enter_workdir"),
             patch.object(remote.Lifecycle, "check_services", side_effect=RuntimeError("service exited")),
             patch("sys.stderr", new_callable=io.StringIO) as stderr,
             patch.object(remote, "run_payload") as payload,
         ):
-            self.assertEqual(remote.main(), 1)
+            self.assertEqual(asyncio.run(remote.run_remote(plan)), 1)
             payload.assert_not_called()
             self.assertIn("service exited", stderr.getvalue())
 
@@ -198,19 +196,19 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
             lifecycle.services[name] = service
 
         with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as listener:
-            path = str(Path(tmp) / "events")
+            path = str(Path(tmp) / "events-plan.sock")
             listener.bind(path)
             listener.listen(1)
             listener.setblocking(False)
             plan = {"setup": {"service": {"description": "Service", "needs": [], "start": ["unused"]}},
-                    "mounts": {}, "entrypoint": [], "progress_socket": path}
+                    "mounts": {}, "entrypoint": [], "command_data": [["true"], {}, {}], "progress": True}
             with (patch.dict(os.environ), patch.object(remote, "enter_workdir"),
-                  patch.object(remote.sys, "argv", ["remote", "/unused", "0", json.dumps(plan), "true"]),
+                  patch.object(remote.sys, "argv", ["remote", path.removesuffix("-plan.sock"), "0"]),
                   patch("oncolab.progress.diagnostic_bytes_async", write), patch.object(remote.Lifecycle, "start", start),
                   patch.object(remote, "stop_group"), patch("sys.stderr", new_callable=io.StringIO) as stderr,
                   patch.object(remote, "start_payload", return_value=7) as payload):
                 status, _ = await asyncio.wait_for(asyncio.gather(
-                    remote.run_remote(), cli.progress_async(lambda run: cli.show_setup_events(listener, run),
+                    remote.bootstrap(), cli.progress_async(lambda run: cli.serve_plan(listener, plan, asyncio.Event(), asyncio.get_running_loop().create_future(), run),
                                                            False, False, setup=True, timings=True)), 45)
             self.assertEqual(status, 1)
         self.assertIn("Service exited before the main command", stderr.getvalue())

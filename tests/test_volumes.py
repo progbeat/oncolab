@@ -279,19 +279,19 @@ asyncio.run(main())
             steps["git"] = {"description": "Git", "needs": [], "argv": ["true"]}
             with patch.object(lifecycle, "run_step", launch):
                 status = await asyncio.wait_for(lifecycle.prepare(run, {"setup": steps, "copy_socket": path,
-                    "jobdir": tmp}, None), 3)
+                    "volume_helper": "pass"}, None), 3)
             self.assertEqual(status, 0)
             self.assertTrue(ready.is_set())
             self.assertIn("setup:two", started)
 
     def test_reverse_port_never_uses_non_numeric_output(self):
-        with patch.object(cli, "bootstrap_ssh", return_value=Mock(returncode=0, stdout=b"not a port")):
+        with patch.object(cli, "command_result", return_value=Mock(returncode=0, stdout=b"not a port")):
             with self.assertRaises(cli.SSHBootstrapError) as failure:
                 asyncio.run(cli.reverse_port(["ssh"], "VM", 9998))
         self.assertFalse(failure.exception.retry)
 
     async def test_reverse_forward_spawn_failure_is_a_transport_error(self):
-        with patch.object(cli, "bootstrap_ssh", side_effect=OSError(errno.EAGAIN, "unavailable")):
+        with patch.object(cli, "command_result", side_effect=OSError(errno.EAGAIN, "unavailable")):
             with self.assertRaises(cli.SSHBootstrapError) as failure:
                 await cli.reverse_port(["ssh"], "vm", 9000)
         self.assertEqual(failure.exception.reason, "SSH could not open a reverse port.")
