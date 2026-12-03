@@ -11,8 +11,6 @@ from contextlib import suppress
 from shutil import rmtree
 from pathlib import Path
 
-from oncolab.remote import run_teardown
-
 from process_fixture import wait_file, forked_pty, read_pty, run_command, running_process, wait_pty_exit
 
 
@@ -233,23 +231,23 @@ print(f"payload-start-status={status}", flush=True)
     def test_teardown_does_not_inherit_the_payload_controlling_terminal(self):
         with tempfile.TemporaryDirectory() as directory:
             hook = """
+from pathlib import Path
 import os
 try:
     tty = os.open("/dev/tty", os.O_RDONLY)
 except OSError:
-    print("teardown has no controlling terminal", flush=True)
+    Path("no-tty").touch()
 else:
     os.read(tty, 1)
 """
             argv = ["-c", RUN_PLAN + "raise SystemExit(status)", json.dumps(teardown_plan(directory, hook)), "true"]
             with forked_pty(argv) as (pid, fd):
-                marker = b"teardown has no controlling terminal"
-                self.assertIn(marker, read_pty(fd, marker, timeout=3))
+                asyncio.run(wait_file(Path(directory, "no-tty")))
                 self.assertEqual(asyncio.run(wait_pty_exit(pid)), 0)
 
     def test_native_payload_returns_the_foreground_group_before_teardown(self):
         with tempfile.TemporaryDirectory() as directory:
-            plan = teardown_plan(directory, "print('teardown visible', flush=True)")
+            plan = teardown_plan(directory, "from pathlib import Path; Path('finished').touch()")
             job_control = """
 import os, signal, termios
 from pathlib import Path
@@ -282,7 +280,7 @@ raise SystemExit(status)
 """
             argv = ["-c", runner, json.dumps(plan), sys.executable, "-c", job_control]
             with forked_pty(argv) as (pid, fd):
-                self.assertIn(b"teardown visible", read_pty(fd, b"teardown visible", timeout=6))
+                asyncio.run(wait_file(Path(directory, "finished")))
                 self.assertEqual(asyncio.run(wait_pty_exit(pid)), 0)
 
     def test_native_setup_ctrl_c_does_not_wait_for_teardown(self):
@@ -318,30 +316,21 @@ print("teardown finished", flush=True)
                 os.write(fd, b"\x03")
                 self.assertEqual(asyncio.run(wait_pty_exit(pid)), 130)
 
-    async def test_serial_teardown_log_does_not_depend_on_spool_writes(self):
-        with tempfile.TemporaryDirectory() as directory:
-            hook = (
-                "import os, resource; from pathlib import Path; "
-                "resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0)); "
-                "os.write(2, b'x' * 131072 + b'teardown log'); Path('finished').touch()"
-            )
-            plan = teardown_plan(directory, hook)
-            runner = await run_command([sys.executable, "-c", RUN_PLAN + "raise SystemExit(status)", json.dumps(plan), "true"], timeout=8)
-            self.assertEqual(runner.returncode, 0, runner.stderr)
-            self.assertTrue(Path(directory, "finished").exists())
-            self.assertEqual(runner.stderr, b"x" * 131072 + b"teardown log")
-
-    def test_teardown_drains_after_the_shared_spool_limit(self):
-        hook = [sys.executable, "-c", "import os; os.write(2, b'x' * (6 * 1024 * 1024))"]
-        with tempfile.TemporaryFile() as spool:
-            self.assertTrue(asyncio.run(run_teardown(hook, os.environ, spool=spool)))
-            self.assertTrue(asyncio.run(run_teardown(hook, os.environ, spool=spool)))
-            self.assertEqual(spool.tell(), 4 * 1024 * 1024)
-
-    def test_teardown_continues_when_the_spool_rejects_writes(self):
-        hook = [sys.executable, "-c", "import os; os.write(2, b'x' * 131072)"]
-        with open(os.devnull, "rb") as unwritable:
-            self.assertTrue(asyncio.run(run_teardown(hook, os.environ, spool=unwritable)))
+    async def test_only_failed_teardown_reports_its_stderr_tail(self):
+        for status in (0, 23):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                hook = f"import os; print('hook stdout'); os.write(2, b'X' * 131072 + b'last line'); exit({status})"
+                result = await run_command([sys.executable, "-c", RUN_PLAN + "raise SystemExit(status)",
+                                            json.dumps(teardown_plan(directory, hook)), "echo", "payload"], timeout=5)
+                self.assertEqual((result.returncode, result.stdout), (0, b"payload\n"))
+                if status:
+                    self.assertIn(b"Teardown of job", result.stderr)
+                    self.assertIn(b"exit 23", result.stderr)
+                    self.assertIn(b"last line", result.stderr)
+                    self.assertNotIn(b"hook stdout", result.stderr)
+                    self.assertLess(len(result.stderr), 8192)
+                else:
+                    self.assertFalse(result.stderr, len(result.stderr))
 
     async def test_serial_teardown_finishes_when_optional_stderr_is_not_read(self):
         with tempfile.TemporaryDirectory() as directory:

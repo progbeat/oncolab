@@ -137,7 +137,7 @@ if "-T" in argv:
         log_path.write_text("Connection closed by remote host")
         raise SystemExit(255)
     if command[-1] == "exit-255":
-        Path(argv[argv.index("-E") + 1]).write_text("debug1: client_input_channel_req: channel 0 rtype exit-status reply 0")
+        Path(argv[argv.index("-E") + 1]).write_text("debug1: Received exit status from master 255")
         print("user output")
         print("mux_client_request_session: this is payload stderr", file=sys.stderr)
         raise SystemExit(255)
@@ -145,7 +145,7 @@ if "-T" in argv:
     raise SystemExit(0)
 assert "-t" in argv and os.isatty(0)
 if os.environ.get("TEST_FULL_TTY"):
-    log_path.write_text("debug1: client_input_channel_req: channel 0 rtype exit-status reply 0")
+    log_path.write_text("mux_master_session_cleanup_cb: entering for channel 0\nReceived exit status from master 255")
     os.write(1, b"Z" * 8192)
     raise SystemExit(255)
 os.environ["SSH_TTY"] = os.ttyname(0)
@@ -397,7 +397,7 @@ raise SystemExit(asyncio.run(run()))
                     script += "raise SystemExit(255)"
                 with tempfile.TemporaryDirectory() as tmp:
                     log = Path(tmp) / "ssh.log"
-                    log.write_bytes(b"Control master terminated unexpectedly" if reason == "disconnect" else b"")
+                    log.write_bytes(b"channel 0 rtype exit-status reply 0\nReceived exit status from master 255" if reason == "disconnect" else b"")
                     cmd = [sys.executable, "-c", script]
                     finish = Mock()
                     code, _ = await asyncio.wait_for(interactive_ssh(cmd, failure, b"HANDOFF", display, channels, log, finish, asyncio.Event()), 3)

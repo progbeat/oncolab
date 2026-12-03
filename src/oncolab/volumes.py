@@ -1,14 +1,12 @@
 """Export local directories over NFS for the lifetime of a launch."""
 
 import asyncio
-import http.client
 import json
 import os
 import shutil
-import socket
 import stat
 from asyncio.subprocess import DEVNULL, PIPE
-from contextlib import AsyncExitStack, asynccontextmanager, closing, suppress
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -18,18 +16,24 @@ from .processes import finish_spawn, stop_process
 
 PRIVATE_ROOT = Path("/tmp").resolve() / f"oc-volumes-{os.geteuid()}"
 EXPORT_FAILED = "Could not start local NFS export. Install rclone 1.76.0 or newer with NFS support on this computer."
+RC_TIMEOUT = 8
 
 
-def rclone_rc(control, method, *, timeout=None, **options):
-    with socket.socket(socket.AF_UNIX) as stream, closing(http.client.HTTPConnection("localhost")) as client:
-        stream.settimeout(timeout)
-        stream.connect(str(control))
-        client.sock = stream
-        client.request("POST", "/" + method, json.dumps(options), {"Content-Type": "application/json"})
-        response = client.getresponse()
-        if response.status != 200:
-            raise OSError(EXPORT_FAILED if method == "serve/start" else f"rclone {method} failed (HTTP {response.status})")
-        return json.load(response)
+async def rclone_rc(control, method, **options):
+    async with asyncio.timeout(RC_TIMEOUT):
+        reader, writer = await asyncio.open_unix_connection(control)
+        try:
+            body = json.dumps(options).encode()
+            # HTTP/1.0 delimits rclone's JSON response by EOF, without chunked encoding.
+            writer.write(f"POST /{method} HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                         f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+            await writer.drain()
+            header, separator, data = (await reader.read()).partition(b"\r\n\r\n")
+            if not separator or header.split(b" ", 2)[1:2] != [b"200"]:
+                raise OSError(EXPORT_FAILED if method == "serve/start" else f"rclone {method} failed")
+            return json.loads(data)
+        finally:
+            writer.close()
 
 
 class LocalVolumeError(OSError):
@@ -78,10 +82,10 @@ class LocalVolumes:
                 options["read_only"] = True
             else:
                 options["vfs_cache_mode"] = "full"
-            async with asyncio.timeout(8):
+            async with asyncio.timeout(RC_TIMEOUT):
                 while child.returncode is None:
                     try:
-                        reply = await asyncio.to_thread(rclone_rc, control, "serve/start", timeout=8, **options)
+                        reply = await rclone_rc(control, "serve/start", **options)
                         address = reply.get("addr") if isinstance(reply, dict) else None
                         if not isinstance(address, str):
                             raise OSError(EXPORT_FAILED)
@@ -96,7 +100,7 @@ class LocalVolumes:
             started = monotonic()
             try:
                 return await start(number, name, volume)
-            except (OSError, http.client.HTTPException, ValueError) as exc:
+            except (OSError, ValueError) as exc:
                 reason = str(exc) if isinstance(exc, OSError) and str(exc) else EXPORT_FAILED
                 if dispatched is not None and dispatched.is_set():
                     # The VM graph now owns this forward. Let that job report
@@ -109,17 +113,18 @@ class LocalVolumes:
 
     async def finish_writes(self, name, child, control):
         async def queue():
-            while True:
-                try:
-                    entries = (await asyncio.to_thread(rclone_rc, control, "vfs/queue"))["queue"]
-                    if not isinstance(entries, list):
-                        raise ValueError("Invalid rclone write queue")
-                    return entries
-                except (OSError, http.client.HTTPException):
-                    # Losing the control socket doesn't stop a healthy writer.
-                    if child.returncode is not None:
-                        raise
-                    await asyncio.sleep(.25)
+            async with asyncio.timeout(RC_TIMEOUT):
+                while True:
+                    try:
+                        entries = (await rclone_rc(control, "vfs/queue"))["queue"]
+                        if not isinstance(entries, list):
+                            raise ValueError("Invalid rclone write queue")
+                        return entries
+                    except OSError:
+                        # Let a briefly unavailable RC recover while rclone keeps writing.
+                        if child.returncode is not None:
+                            raise
+                        await asyncio.sleep(.25)
 
         try:
             pending = await queue()
@@ -129,15 +134,18 @@ class LocalVolumes:
             # uploads in the queue until they finish.
             for item in pending:
                 if item["tries"] == 0 and item["expiry"] > 0:
-                    with suppress(OSError, http.client.HTTPException):  # An item may have finished already.
-                        await asyncio.to_thread(rclone_rc, control, "vfs/queue-set-expiry", id=item["id"], expiry=-1e9)
+                    try:
+                        await rclone_rc(control, "vfs/queue-set-expiry", id=item["id"], expiry=-1e9)
+                    except OSError:
+                        break  # Recheck the queue; the item may already have finished.
             delay = .01
             while await queue():
                 await asyncio.sleep(delay)
                 delay = min(1, delay * 2)
-        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError):
             message = outcome("Local volume writeback unconfirmed", f"Could not verify writes for {name!r}.", color=self.color)
             await diagnostic_bytes_async((message + "\n").encode())
+            await stop_process(child)
 
     async def close_export(self, name, child, control):
         if control:

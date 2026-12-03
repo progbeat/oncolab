@@ -328,7 +328,7 @@ class Teardown(unittest.TestCase):
                       tempfile.TemporaryFile(mode="w+") as stderr, patch("sys.stderr", stderr)):
                     self.assertEqual(asyncio.run(remote.run_remote(dict(plan, command_data=(["sh", "-c", f"exit {status}"], {}, {})))), status)
                     stderr.seek(0)
-                    self.assertIn("[Cleanup incomplete] Teardown of Broken failed", stderr.read())
+                    self.assertIn("[Cleanup incomplete] Teardown of broken failed", stderr.read())
                     self.assertTrue(saved.is_file())
 
 

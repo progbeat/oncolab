@@ -108,9 +108,9 @@ async def run_until_signal(work):
             signal.signal(number, handler)
 
 
-async def start_group(argv, environment, stdin, *, output=asyncio.subprocess.DEVNULL):
+async def start_group(argv, environment, stdin, *, stderr=asyncio.subprocess.DEVNULL):
     return await asyncio.create_subprocess_exec(
-        *argv, env=environment, stdin=stdin, stdout=output, stderr=output, start_new_session=True)
+        *argv, env=environment, stdin=stdin, stdout=asyncio.subprocess.DEVNULL, stderr=stderr, start_new_session=True)
 
 
 async def stop_process(child, *, grace=5):

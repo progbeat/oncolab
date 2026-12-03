@@ -53,6 +53,9 @@ class Showcase(unittest.IsolatedAsyncioTestCase):
     async def test_task_input_and_teardown_use_profile_env_without_consuming_main_stdin(self):
         await self.run_case(streamed=True)
 
+    async def test_skipped_drive_mount_needs_no_credentials_or_tools(self):
+        await self.run_case(streamed=False, skipped_mount=True)
+
     async def test_missing_uv_still_requests_release(self):
         await self.run_case(streamed=False, missing_uv=True)
 
@@ -77,7 +80,7 @@ class Showcase(unittest.IsolatedAsyncioTestCase):
                 await self.run_case(streamed=False, export_failure=failure)
 
     async def run_case(self, *, streamed, missing_uv=False, large=False, fail_setup=False, bad_workdir=False,
-                       runner_killed=False, broken_interpreter=False, export_failure=False):
+                       runner_killed=False, broken_interpreter=False, export_failure=False, skipped_mount=False):
         executable = shutil.which("oncolab")
         self.assertIsNotNone(executable)
         with tempfile.TemporaryDirectory(prefix="oc-e2e-", dir="/tmp") as directory:
@@ -129,6 +132,15 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
 ''')
             env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FAKE_RAM": str(fake_ram),
                    "XDG_CONFIG_HOME": str(root), "NO_COLOR": "1", **fake_runtime(root)}
+            if skipped_mount:
+                env["RCLONE_CONFIG"] = os.devnull
+                for tool in ("fusermount3", "rclone"):
+                    stub = root / tool
+                    stub.write_text(f"#!/bin/sh\ntouch '{root}/drive-tool-ran'\necho --unix-socket\n")
+                    stub.chmod(0o755)
+                profile.write_text(profile.read_text().replace('needs = ["transfer"]', 'needs = ["transfer", "drive"]')
+                                   + '\n[setup.drive]\nneeds = ["prepare"]\nskip_if = "test -e prepared"\n'
+                                     'mount = { source = "fixture:", target = "/mnt/work" }\n')
             uv = root / "uv"
             uv.write_text("#!/bin/sh\n" + ("echo interpreter unavailable >&2; exit 42\n" if broken_interpreter
                             else 'shift 2; exec "$@"\n'))
@@ -167,6 +179,8 @@ sys.stdin.buffer.read()
                                      "sh", "-ec", 'test "$VALUE" = override; test "$SHARED" = profile; test -z "$(find "$FAKE_RAM" -name "*env.json")"; test -z "$(find "$FAKE_RAM" -name "*argv.json")"; test "${#1}" = "${2:-0}"; cat',
                                      *(["fixture", "p" * 60_000, "60000"] if large else [])],
                                     env=env, input="main stdin\n", text=True, timeout=20)
+            if skipped_mount:
+                self.assertFalse((root / "drive-tool-ran").exists())
             if large:
                 self.assertEqual((root / "ssh-execs").read_text().splitlines(), ["exec"])
             if export_failure:

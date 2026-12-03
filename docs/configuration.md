@@ -50,7 +50,8 @@ follow the dependencies that determined completion. At each join the launcher
 follows the prerequisite that became ready last. Runner startup and plan
 receipt, large input transfers, volume forwarding, copies, installers,
 user jobs, mounts and removal of the temporary Drive config participate in
-this calculation. Each job's time includes its own `skip_if` check. A
+this calculation. A job's time includes its `skip_if` check. A conditional
+Drive mount shows the check separately when it can gate the shared Drive tools. A
 failed job stays visible with ✗, its elapsed time and its critical prerequisites.
 
 `Starting remote setup…` gives live feedback while waiting for the first
@@ -61,9 +62,9 @@ Subsequent job durations use the VM’s monotonic clock. Network buffering and
 rounding can affect how closely the displayed durations add up. If a ready service
 exits before handoff, its row and the parent are marked failed.
 Command output is unchanged. Setup commands show captured output on failure,
-service and readiness output stays quiet, and teardown output goes to stderr.
-Setup and teardown diagnostics may be truncated if stderr cannot keep up.
-Oncolab keeps up to 4 MiB of combined hook output during teardown.
+and service and readiness output stays quiet. Successful teardown hooks are
+silent. A failed hook reports its name, exit status and the last 4 KiB of stderr
+after cleanup. Diagnostic output is best effort when stderr cannot keep up.
 For normal completion, SSH can still wait for output it has already accepted.
 
 ## Local volumes
@@ -117,6 +118,9 @@ volumes use rclone's full VFS cache. Consecutive writes to an open or repeatedly
 updated file can share one copy back to the source directory. On orderly exit,
 the launcher asks rclone to start pending uploads and waits for its local write
 queue to empty before stopping the export and removing the temporary cache.
+If rclone’s control socket stays unresponsive, Oncolab reports that writes
+could not be confirmed and stops the export. A responding queue can drain
+for as long as rclone needs.
 Each export excludes the private rclone state directory shared by the user’s launches.
 Local NFS exports stop when the launcher exits, including if it is killed.
 Save or verify important results at their destination while the VM is still running.
@@ -345,7 +349,10 @@ Exit 0 satisfies the job and skips its action and teardown. Its dependents
 can proceed. Exit 1 runs the job. Any other status or failure to start the
 check fails the job. Selected dependencies run once even when the check skips
 its owner. Independent branches can proceed while another job is checking.
-Local exports and private credential transfer can start before the check.
+When every Drive mount is conditional, Oncolab first checks on the VM whether
+any mount needs the local credentials. A skipped mount does not request the
+Drive installers, daemon or credential transfer. Other selected mounts or explicitly selected installers
+can still require that work. Local volume exports can start before the check.
 Use the profile's selection and `needs` to choose what to prepare.
 
 ### Google Drive mounts

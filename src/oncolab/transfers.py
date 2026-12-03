@@ -45,7 +45,11 @@ class FileTransfers:
     async def accept(self):
         loop = asyncio.get_running_loop()
         while True:
-            stream, _ = await loop.sock_accept(self.listener)
+            try:
+                stream, _ = await loop.sock_accept(self.listener)
+            except OSError as exc:
+                self.fail(exc)
+                return
             task = asyncio.create_task(self.send(stream))
             self.active.add(task)
             task.add_done_callback(self.active.discard)
@@ -72,11 +76,10 @@ class FileTransfers:
             source = self.sources.get(key)
             if source is None:
                 return
-            if callable(source):
-                source = await source()
-            if isinstance(source, bytes):
+            if isinstance(source, bytes) or callable(source):
                 del self.sources[key]
-                await asyncio.get_running_loop().sock_sendall(stream, source)
+                data = await source() if callable(source) else source
+                await asyncio.get_running_loop().sock_sendall(stream, data)
                 return
             argv = source
             stream.setblocking(True)
@@ -95,13 +98,16 @@ class FileTransfers:
         except (BrokenPipeError, ConnectionResetError):
             pass  # A setup command may intentionally close its stdin early.
         except (OSError, KeyError, ValueError) as exc:
-            if not self.failure.done():
-                self.failure.set_result(str(exc))
+            self.fail(exc)
         finally:
             if child is not None and child.returncode is None:
                 with suppress(ProcessLookupError):
                     child.kill()
                 await child.wait()
+
+    def fail(self, exc):
+        if not self.failure.done():
+            self.failure.set_result(str(exc))
 
     async def close(self):
         self.accepting.cancel()

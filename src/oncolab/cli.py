@@ -357,7 +357,9 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
             _, log = outcome
             # Keep output from an orderly exit available even while the VM is
             # being released. A lost session must not hang on a full terminal.
-            if status is None or status < 0 or status == 255 and b"rtype exit-status" not in log:
+            # The exit-status packet can precede both channel close and transport loss.
+            closed = b"mux_master_session_cleanup_cb" in log and b"Received exit status from master 255" in log
+            if status is None or status < 0 or status == 255 and not closed:
                 disconnected.set_result(None)
             return outcome
 
@@ -550,11 +552,14 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
     if has_archives:
         config["copy_helper"] = files("oncolab").joinpath("copy.py").read_text()
     if rclone_ini is not None:
-        data = rclone_ini.encode() if isinstance(rclone_ini, str) else rclone_ini
+        async def drive_config():
+            data = await rclone_ini() if callable(rclone_ini) else rclone_ini
+            if isinstance(data, str):
+                data = data.encode()
+            return len(data).to_bytes(8, "big") + data
         drive_key = secrets.token_hex(24)
         config["drive_key"] = drive_key
-        transfers.sources[drive_key] = data
-        config["drive_config_size"] = len(data)
+        transfers.sources[drive_key] = drive_config
     if volumes:
         config["volume_helper"] = files("oncolab").joinpath("volume_hook.py").read_text()
         for number, (volume_name, volume) in enumerate(volumes.plans.items()):
@@ -657,7 +662,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                                        drive=bool(config.get("mounts")))
         ssh_log = Path(tmp) / "ssh.log"
         argv = [*ssh, *connect_options, "-o", "IgnoreUnknown=LogVerbose",
-                "-o", "LogVerbose=*:client_input_channel_req():*", "-E", str(ssh_log), tty, ssh_host, payload]
+                "-o", "LogVerbose=*:mux_client_request_session():*,*:mux_master_session_cleanup_cb():*", "-E", str(ssh_log), tty, ssh_host, payload]
 
         claimed = loop.create_future()
         input_forwarded = Event()
@@ -884,9 +889,14 @@ async def command_line(parser, args, command):
             for name in config["command_env"]:
                 profile_command_env.pop(name, None)
         copies, task_groups = prepare_copies(config, args.copy, args.copy_to)
-        if config["mounts"] and rclone_path is None:
-            rclone_path = await default_rclone_config()
-        ini = read_rclone_config(rclone_path) if rclone_path is not None else None
+        ini = None
+        if config["mounts"]:
+            async def load_config():
+                path = rclone_path or await default_rclone_config()
+                return await asyncio.to_thread(read_rclone_config, path)
+
+            guarded = {step.get("mount") for step in config["setup"].values() if "skip_if" in step}
+            ini = await load_config() if args.mount or config["mounts"].keys() - guarded else load_config
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     color = not os.environ.get("NO_COLOR")

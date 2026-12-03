@@ -10,8 +10,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from threading import Event
 from unittest.mock import Mock, patch
 
 from oncolab import cli, remote, volume_hook
@@ -19,9 +19,9 @@ from oncolab.transfers import FileTransfers
 from oncolab.cli import prepare_copies
 from oncolab.config import ConfigError, plan
 from oncolab.processes import stop_process
-from oncolab.volumes import PRIVATE_ROOT, exporting_volumes, rclone_rc
+from oncolab.volumes import LocalVolumes, PRIVATE_ROOT, exporting_volumes, rclone_rc
 
-from process_fixture import run_command
+from process_fixture import run_command, running_process
 
 
 class VolumePlanTests(unittest.TestCase):
@@ -92,6 +92,31 @@ teardown = ["true"]
 
 
 class VolumeLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stalled_write_queues_do_not_stop_a_responsive_export(self):
+        async def empty_queue(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b'HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{"queue":[]}')
+            await writer.drain()
+            writer.close()
+
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as stalled:
+            path = str(Path(tmp) / "stalled")
+            stalled.bind(path)
+            stalled.listen()
+            healthy = str(Path(tmp) / "healthy")
+            async with await asyncio.start_unix_server(empty_queue, healthy):
+                async def close(name, control):
+                    async with running_process(["cat"], stdin=asyncio.subprocess.PIPE) as child:
+                        await LocalVolumes({}, False).close_export(name, child, control)
+                        return child.returncode
+                with patch("oncolab.volumes.RC_TIMEOUT", .2), patch("oncolab.volumes.diagnostic_bytes_async") as warn:
+                    codes = await asyncio.wait_for(asyncio.gather(
+                        close("stalled1", path), close("stalled2", path), close("healthy", healthy)), 3)
+                self.assertEqual(codes[-1], 0)
+                self.assertEqual(warn.await_count, 2)
+                self.assertTrue(all(b"stalled" in call.args[0] for call in warn.await_args_list))
+
     def test_independent_local_exports_can_start_together(self):
         async def check():
             both = asyncio.Event()
@@ -176,13 +201,12 @@ class VolumeLifecycleTests(unittest.IsolatedAsyncioTestCase):
             plans = {"out": {"source": str(source), "read_only": False}}
             blocks = [letter * 65536 for letter in "abcdefgh"]
             auth = dict(flavor=1, machine_name="test", uid=os.getuid(), gid=os.getgid(), aux_gid=[])
-            written = Event()
-            def rc(control, method, **options):
+            written = asyncio.Event()
+            async def rc(control, method, **options):
                 if method == "serve/start" and options.get("read_only"):
-                    if not written.wait(5):
-                        raise TimeoutError("write did not arrive")
+                    await asyncio.wait_for(written.wait(), 5)
                     raise OSError("second export failed")
-                return rclone_rc(control, method, **options)
+                return await rclone_rc(control, method, **options)
 
             if sibling_fails:
                 plans["second"] = {"source": str(root), "read_only": True}
@@ -199,7 +223,7 @@ class VolumeLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         for i, block in enumerate(blocks):
                             self.assertEqual(nfs.write(file, i * len(block), len(block), block, 2)["status"], 0)
                     _, control = exports.exports["out"]
-                    stats = await asyncio.to_thread(rclone_rc, control, "core/stats")
+                    stats = await rclone_rc(control, "core/stats")
                     self.assertLessEqual(stats["bytes"], 2 * sum(map(len, blocks)))
                     # A briefly unreachable RC socket must not discard queued NFS writes.
                     offline = control.rename(control.with_suffix(".offline"))

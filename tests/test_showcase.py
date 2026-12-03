@@ -103,6 +103,17 @@ async def run(_, command):
 
 class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
 
+    async def test_accept_error_interrupts_idle_ssh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transfers = FileTransfers()
+            with patch.object(asyncio.get_running_loop(), "sock_accept", side_effect=OSError("Too many open files")):
+                await transfers.start(Path(tmp) / "copies.sock")
+                self.addAsyncCleanup(transfers.close)
+                with patch.object(cli, "write_diagnostic_async") as diagnostic:
+                    status = await asyncio.wait_for(cli.call_with_upload(["sleep", "30"], transfers.failure), 1)
+                self.assertIsNone(status)
+                self.assertIn("Too many open files", diagnostic.call_args.args[0])
+
     async def test_session_close_releases_a_pending_file_request(self):
         with tempfile.TemporaryDirectory() as tmp:
             transfers = FileTransfers()

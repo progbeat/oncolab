@@ -13,11 +13,10 @@ import shutil
 import sys
 import time
 from asyncio.subprocess import DEVNULL
-from contextlib import asynccontextmanager, redirect_stderr, suppress
+from contextlib import asynccontextmanager, suppress
 from functools import partial
 from pathlib import Path
 from signal import SIGTTOU, SIG_BLOCK, SIG_SETMASK, pthread_sigmask
-from tempfile import TemporaryFile
 
 if __package__:
     from .diagnostics import Diagnostics, diagnostic_bytes_async, outcome, safe_subprocess_details
@@ -36,81 +35,38 @@ async def report_async(label, message):
     await diagnostic_bytes_async((remote_outcome(label, message) + "\n").encode())
 
 
-@asynccontextmanager
-async def spool_diagnostics(diagnostics):
-    """Keep optional hook output off a possibly blocked terminal during teardown."""
-    try:
-        spool = TemporaryFile(mode="w+", encoding="utf-8")
-    except OSError:
-        yield None
-        return
-    with spool:
-        try:
-            with redirect_stderr(spool):
-                yield spool.buffer
-        finally:
-            spool.seek(0)
-            while diagnostics.remaining > 0 and (chunk := spool.buffer.read(65536)):
-                await diagnostics.write_async(chunk)
-
-
-TEARDOWN_LOG_LIMIT = 4 * 1024 * 1024
-
-
-async def run_teardown_group(argv, environment, output):
-    group = await start_group(argv, environment, DEVNULL, output=output)
-    try:
-        return await group.wait() == 0
-    finally:
-        await stop_group(group)
-
-
-async def run_teardown(hook, environment, *, spool):
-    if spool is None:
-        return await run_teardown_group(hook, environment, DEVNULL)
-
-    # Drain a bounded transcript independently of the child's exit. A
-    # detached descendant can inherit the writer but cannot delay cleanup.
-    sink = spool.fileno()
-    try:
-        remaining = max(0, TEARDOWN_LOG_LIMIT - os.fstat(sink).st_size)
-    except OSError:
-        remaining = 0
-    loop = asyncio.get_running_loop()
+async def run_teardown(hook, environment):
+    # Wait for the hook itself. A detached descendant can keep stderr open.
     reader, writer = os.pipe()
     os.set_blocking(reader, False)
+    tail = bytearray()
+    loop = asyncio.get_running_loop()
 
     def drain():
-        nonlocal remaining
         try:
-            block = os.read(reader, 65536)
+            chunk = os.read(reader, 65536)
         except BlockingIOError:
-            return
-        if not block:
-            loop.remove_reader(reader)
-        block = block[:remaining]
-        while block:
-            try:
-                written = os.write(sink, block)
-            except OSError:
-                written = 0
-            if not written:
-                remaining = 0
-                return
-            remaining -= written
-            block = block[written:]
+            return False
+        tail.extend(chunk)
+        del tail[:-4096]
+        return bool(chunk)
 
     loop.add_reader(reader, drain)
     try:
-        result = await run_teardown_group(hook, environment, writer)
-        # Drain bytes already queued without following anyone who inherited the writer.
-        for _ in range(16):
-            drain()
-        return result
+        child = await start_group(hook, environment, DEVNULL, stderr=writer)
+        try:
+            status = await child.wait()
+        finally:
+            await stop_group(child)
+        if status:
+            for _ in range(16):  # Only drain queued bytes, even with a surviving writer.
+                if not drain():
+                    break
+        return status, tail.decode(errors="replace").strip()
     finally:
-        os.close(writer)
         loop.remove_reader(reader)
         os.close(reader)
+        os.close(writer)
 
 
 # On Ubuntu 24.04 x86-64, rclone only needs the mount helper, not an apt upgrade.
@@ -176,18 +132,19 @@ class DriveMounts:
         self.environment = None
 
     async def receive_config(self, plan):
-        async with file_stream(plan, plan.pop("drive_key")) as stream:
-            stream.setblocking(False)
-            remaining = plan["drive_config_size"]
-            fd = os.open(self.config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as config:
-                while block := await asyncio.get_running_loop().sock_recv(stream, 65536):
-                    remaining -= len(block)
-                    if remaining < 0:
-                        break
-                    config.write(block)
-        if remaining:
-            raise RuntimeError("Incomplete Drive configuration transfer")
+        async with file_reader(plan, plan.pop("drive_key")) as reader:
+            try:
+                remaining = int.from_bytes(await reader.readexactly(8), "big")
+                fd = os.open(self.config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as config:
+                    while remaining:
+                        block = await reader.readexactly(min(remaining, 65536))
+                        config.write(block)
+                        remaining -= len(block)
+                if await reader.read(1):
+                    raise RuntimeError("Unexpected trailing Drive configuration data")
+            except asyncio.IncompleteReadError:
+                raise RuntimeError("Incomplete Drive configuration transfer") from None
 
     async def rc(self, method, **parameters):
         command = ["rclone", "--config", "/dev/null", "rc", "--unix-socket", str(self.socket),
@@ -249,13 +206,20 @@ async def file_stream(plan, key):
         yield stream
 
 
-async def receive_json(plan, key):
+@asynccontextmanager
+async def file_reader(plan, key):
     async with file_stream(plan, key) as stream:
-        stream.setblocking(False)
-        data = bytearray()
-        while block := await asyncio.get_running_loop().sock_recv(stream, 65536):
-            data.extend(block)
-    return json.loads(data)
+        reader, writer = await asyncio.open_connection(sock=stream)
+        try:
+            yield reader
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+
+async def receive_json(plan, key):
+    async with file_reader(plan, key) as reader:
+        return json.loads(await reader.read())
 
 
 async def receive_files(plan, archive):
@@ -419,8 +383,8 @@ class Lifecycle:
             name, _ = exited[0]
             raise RuntimeError(f"{self.nodes[name]['description']} exited before the main command")
 
-    async def cleanup(self, drive, *, run_hook=None):
-        run_hook = run_hook or partial(run_teardown, spool=None)
+    async def cleanup(self, drive):
+        failures = []
         complete = True
         for name in reversed(self.nodes):
             if name not in self.began:
@@ -428,12 +392,12 @@ class Lifecycle:
             step = self.nodes[name]
             if hook := step.get("teardown"):
                 try:
-                    if not await run_hook(hook, self.environment):
-                        await report_async("Cleanup incomplete", f"Teardown of {step['description']} failed.")
-                        complete = False
+                    status, tail = await run_teardown(hook, self.environment)
+                    if status:
+                        message = f"Teardown of {name.removeprefix('setup:')} failed (exit {status})."
+                        failures.append(message + ("\n" + tail if tail else ""))
                 except OSError as exc:
-                    await report_async("Cleanup incomplete", f"Teardown of {step['description']} failed: {exc.strerror}.")
-                    complete = False
+                    failures.append(f"Teardown of {name.removeprefix('setup:')} failed: {exc.strerror}.")
             try:
                 if service := self.services.get(name):
                     await stop_group(service)
@@ -443,7 +407,9 @@ class Lifecycle:
             except OSError as exc:
                 await report_async("Cleanup incomplete", f"Could not release {step['description']}: {exc.strerror}.")
                 complete = False
-        return complete
+        if failures:
+            await report_async("Cleanup incomplete", "\n".join(failures))
+        return complete and not failures
 
 
 async def setup_all(run, plan, drive, lifecycle=None):
@@ -485,11 +451,18 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
     async def execute(name, step, command, dependencies):
         description = step["description"]
         await asyncio.gather(*(tasks[dep] for dep in dependencies))
+        guard = step.get("mount_guard")
+        if guard and not step["skip_mount"]:
+            drive_ready = schedule("rcd", after=(guard,))
+            if setup_event:
+                setup_event("setup-job", name, description, (*dependencies, "rcd"))
+            await drive_ready
         if setup_event:
             setup_event("setup-active", name, time.monotonic())
         status = 1
         try:
-            if step.get("skip_if") and await lifecycle.skip(name, step, plan.get("explicit_mounts", ())):
+            if step.get("skip_mount") or (not guard and step.get("skip_if")
+                                          and await lifecycle.skip(name, step, plan.get("explicit_mounts", ()))):
                 status = 0
                 return
             lifecycle.began.add(name)
@@ -517,14 +490,23 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
             report(transcript)
             raise SetupExit(status)
 
+    def schedule(name, after=()):
+        if name not in tasks:
+            step, command, deps = pipeline[name]
+            for dep in deps:
+                schedule(dep, after)
+            dependencies = (*deps, *after)
+            if setup_event:
+                setup_event("setup-job", name, step["description"], dependencies)
+            tasks[name] = group.create_task(execute(name, step, command, dependencies))
+        return tasks[name]
+
     try:
-        pipeline = build_setup(plan, drive, lifecycle)
+        pipeline, selected = build_setup(plan, drive, lifecycle)
+        lifecycle.nodes.update((name, step) for name, (step, _, _) in pipeline.items())
         async with asyncio.TaskGroup() as group:
-            for name, (step, command, dependencies) in pipeline.items():
-                lifecycle.nodes[name] = step
-                if setup_event:
-                    setup_event("setup-job", name, step["description"], dependencies)
-                tasks[name] = group.create_task(execute(name, step, command, dependencies))
+            for name in selected:
+                schedule(name)
     except ExceptionGroup as errors:
         failure = errors.exceptions[0]
         if isinstance(failure, SetupExit):
@@ -539,11 +521,14 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
 def build_setup(plan, drive, lifecycle):
     """Declare jobs and prerequisites before executing any remote setup."""
     jobs = {}
+    selected = []
 
-    def add(name, description, command, *dependencies, step=None):
+    def add(name, description, command, *dependencies, step=None, implicit=False):
         if step is None or "description" not in step:
             step = {**(step or {}), "description": description}
         jobs[name] = (step, command, dependencies)
+        if not implicit:
+            selected.append(name)
 
     root = ()
     if initialize := getattr(lifecycle, "initialize", None):
@@ -599,16 +584,14 @@ def build_setup(plan, drive, lifecycle):
     for name, (key, description, script) in standards.items():
         if use_drive or name in setup:
             executable = name.removeprefix("std:") if name in setup else None
-            add(key, description, partial(install, script, executable), *workdir_ready, *env_ready)
+            add(key, description, partial(install, script, executable), *workdir_ready, *env_ready, implicit=name not in setup)
 
     if use_drive:
         async def start_drive():
             drive.environment = installer_env()
             await drive.start()
-        add("drive-config", "Receiving Drive config…", partial(drive.receive_config, plan),
-               *root)
-        add("rcd", "Starting Drive mounts…", start_drive, "fuse", "rclone", "drive-config")
-        drive_tasks.append("rcd")
+        add("drive-config", "Receiving Drive config…", partial(drive.receive_config, plan), *root, implicit=True)
+        add("rcd", "Starting Drive mounts…", start_drive, "fuse", "rclone", "drive-config", implicit=True)
         for name in cli_mounts:
             mount = plan["mounts"][name]
 
@@ -654,7 +637,6 @@ def build_setup(plan, drive, lifecycle):
         if mount_key := step.get("mount"):
             mount = mounts[mount_key]
             command = partial(drive.attach, mount)
-            dependencies.append("rcd")
             drive_tasks.append(key)
             step = {**step, "mount_target": mount["target"]}
         else:
@@ -664,6 +646,15 @@ def build_setup(plan, drive, lifecycle):
                 step.update(await receive_json(plan, source))
             add(source, "Receiving setup commands…", load_actions, *root)
             dependencies.append(source)
+        if mount_key:
+            if "skip_if" in step and mount_key not in plan.get("explicit_mounts", ()):
+                async def check_mount(step=step, key=key):
+                    step["skip_mount"] = await lifecycle.skip(key, step, ())
+                guard = step["mount_guard"] = f"guard:{name}"
+                add(guard, f"Checking {name}…", check_mount, *dependencies)
+                dependencies = [guard]
+            else:
+                dependencies.append("rcd")
         add(key, step["description"], command, *dependencies, step=step)
 
     async def seal_drive():
@@ -675,7 +666,7 @@ def build_setup(plan, drive, lifecycle):
 
     if use_drive:
         add("drive-seal", "Removing temporary Drive config…", seal_drive, *drive_tasks)
-    return jobs
+    return jobs, selected
 
 
 async def bootstrap():
@@ -782,8 +773,7 @@ async def run_remote(plan, *, events=(None, None)):
         except Exception as exc:
             await internal_error("remote preparation", exc, plan.get("debug"))
             return 1
-        async with spool_diagnostics(lifecycle.diagnostics) as spool:
-            await lifecycle.cleanup(drive, run_hook=partial(run_teardown, spool=spool))
+        await lifecycle.cleanup(drive)
         return status
     finally:
         children = list(lifecycle.services.values())
