@@ -15,7 +15,6 @@ import json
 import os
 import re
 import secrets
-import select
 import shlex
 import socket
 import sys
@@ -315,15 +314,6 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
         try:
             termios.tcsetattr(slave, termios.TCSANOW, modes)
             copy_window_size()
-            # The private tty owns editing, echo and signal characters. The
-            # outer tty must pass bytes unchanged until the output is drained.
-            tty.setraw(user_fd, termios.TCSANOW)
-            # A readiness notification can race a terminal flush. A zero
-            # minimum keeps reads on inherited stdin nonblocking in that case.
-            raw = termios.tcgetattr(user_fd)
-            raw[6][termios.VMIN] = 0
-            termios.tcsetattr(user_fd, termios.TCSANOW, raw)
-            already_echoed = modes[3] & termios.ECHO and select.select([user_fd], [], [], 0)[0]
             shared_stderr = sys.stderr is not None and sys.stderr.isatty() and os.path.samestat(os.fstat(1), os.fstat(2))
             # Make this the SSH client's controlling tty as well as its stdin.
             # exec preserves the PID and avoids a Python preexec hook while
@@ -347,13 +337,27 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
             if callable(previous_winch):
                 previous_winch(number, frame)
 
-        output_seen = False
+        attached = False
+
+        def attach_terminal():
+            nonlocal attached
+            if not attached:
+                attached = True
+                # Preserve normal input and signals until SSH takes ownership.
+                # Then pass bytes unchanged, including the last bytes of output.
+                with suppress(termios.error):
+                    tty.setraw(user_fd, termios.TCSANOW)
+                    raw = termios.tcgetattr(user_fd)
+                    raw[6][termios.VMIN] = 0  # A terminal flush may race readiness.
+                    termios.tcsetattr(user_fd, termios.TCSANOW, raw)
 
         async def forward_input():
-            # Input queued during allocation was already echoed by the outer
-            # tty. Let SSH take over its tty before forwarding those bytes.
-            while already_echoed and not output_seen and termios.tcgetattr(master)[3] & termios.ECHO:
-                await asyncio.sleep(.01)
+            # A rejected mux request is retryable. Leave its typeahead on the
+            # caller's tty until OpenSSH accepts the session or needs a reply.
+            while (not attached and termios.tcgetattr(master) == modes
+                   and b"master session id:" not in log_tail(log_path)):
+                await asyncio.sleep(.02)
+            attach_terminal()
             while True:
                 await ready(user_fd)
                 data = await read(user_fd)
@@ -371,10 +375,10 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
                     run.resume_after_line()
 
         async def forward_output():
-            nonlocal active, output_seen
+            nonlocal active
             tail = b""
             while data := await read(master, until=session):
-                output_seen = True
+                attach_terminal()
                 if not active:
                     data = tail + data
                     prefix, found, remainder = data.partition(marker)

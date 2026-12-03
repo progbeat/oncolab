@@ -140,6 +140,13 @@ if os.environ.get("TEST_FULL_TTY"):
     raise SystemExit(7)
 os.environ["SSH_TTY"] = os.ttyname(0)
 root = Path(os.environ["XDG_CONFIG_HOME"])
+if os.environ.get("TEST_RETRY_INPUT"):
+    first = root / "mux-starting"
+    if not first.exists():
+        first.touch()
+        time.sleep(.65)
+        Path(argv[argv.index("-E") + 1]).write_text("Control socket connect(/fixture): Connection refused")
+        raise SystemExit(255)
 if os.environ.get("TEST_PRETYPED"):
     import termios, tty
     time.sleep(.15)  # OpenSSH negotiates the terminal before it switches to raw mode.
@@ -149,6 +156,7 @@ if os.environ.get("TEST_NO_EVENTS"):
     tty.setraw(0, termios.TCSANOW)
     (root / "ssh-raw-ready").touch()
 if os.environ.get("TEST_TTY_TIMINGS") or os.environ.get("TEST_SSH_AUTH_PROMPT"):
+    Path(argv[argv.index("-E") + 1]).write_text("debug2: mux_client_request_session: master session id: 2")
     (root / "ssh-preparing").touch()
     time.sleep(.65)  # Connected, but the runner has not sent its first event.
 if os.environ.get("TEST_SSH_ESCAPE"):
@@ -602,7 +610,7 @@ raise SystemExit(namespace["main"]())
                 self.assertEqual(result.stderr, f"[SSH connection failed] {explanation}\n".encode())
 
     def test_delayed_ssh_handoff(self):
-        for outcome in ("success", "failure", "interrupt", "raw", "setup-failure", "timings", "failed-timings", "no-events", "escape", "inherited-tty", "write-only-tty", "pretyped"):
+        for outcome in ("success", "failure", "interrupt", "raw", "setup-failure", "timings", "failed-timings", "no-events", "escape", "inherited-tty", "write-only-tty", "pretyped", "retry-input"):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 oncolab, env = self.fake_commands(root)
@@ -611,6 +619,8 @@ raise SystemExit(namespace["main"]())
                     env.pop("NO_COLOR", None)
                 if outcome == "interrupt":
                     env["TEST_BEFORE_RUNNER_INTERRUPT"] = "1"
+                if outcome == "retry-input":
+                    env.update(TEST_RETRY_INPUT="1", COLAB_CLI_RETRY_BACKOFF="0")
                 if outcome == "pretyped":
                     env["TEST_PRETYPED"] = "1"
                 if outcome == "escape":
@@ -662,6 +672,9 @@ raise SystemExit(namespace["main"]())
                 eof_sent = False
                 try:
                     while time.monotonic() < deadline:
+                        if outcome == "retry-input" and not answered and (root / "mux-starting").exists():
+                            os.write(fd, b"passed through the tty\n")
+                            answered = True
                         if not eof_sent and (root / "ssh-raw-ready").exists():
                             os.write(fd, b"\x04")
                             eof_sent = True
@@ -701,10 +714,12 @@ raise SystemExit(namespace["main"]())
                         self.assertIn(b"Setting up", output[:output.index(b"Starting remote setup")])
 
                     expected = {"success": 0, "failure": 7, "interrupt": 130, "raw": 19,
-                                "setup-failure": 7, "timings": 0, "failed-timings": 7, "no-events": 0, "escape": 255, "inherited-tty": 0, "write-only-tty": 0, "pretyped": 0}[outcome]
+                                "setup-failure": 7, "timings": 0, "failed-timings": 7, "no-events": 0, "escape": 255, "inherited-tty": 0, "write-only-tty": 0, "pretyped": 0, "retry-input": 0}[outcome]
                     self.assertEqual(status, expected, output)
                     if outcome == "success":
                         self.assertTrue(auth_answered, output)
+                        self.assertIn(b"PTY_ROUND_TRIP_OK", output)
+                    elif outcome == "retry-input":
                         self.assertIn(b"PTY_ROUND_TRIP_OK", output)
                     elif outcome == "pretyped":
                         self.assertIn(b"PTY_ROUND_TRIP_OK", output)
