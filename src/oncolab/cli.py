@@ -316,8 +316,6 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
             copy_window_size()
             shared_stderr = sys.stderr is not None and sys.stderr.isatty() and os.path.samestat(os.fstat(1), os.fstat(2))
             # Make this the SSH client's controlling tty as well as its stdin.
-            # exec preserves the PID and avoids a Python preexec hook while
-            # the progress renderer has a live thread.
             attach = ("import fcntl, os, sys, termios\n"
                       "fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
                       "os.execvp(sys.argv[1], sys.argv[1:])")

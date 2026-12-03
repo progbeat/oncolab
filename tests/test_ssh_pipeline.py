@@ -1,56 +1,17 @@
 import asyncio
-import errno
 import json
 import os
-import pty
-import select
 import signal
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from pathlib import Path
 
 from oncolab.remote import run_teardown
 
-from process_fixture import run_command, running_process, wait_pty_exit
-
-
-@contextmanager
-def forked_pty(args, *, inherit=None):
-    pid, fd = pty.fork()
-    if not pid:
-        if inherit is not None:
-            os.set_inheritable(inherit.fileno(), True)
-        os.execv(sys.executable, [sys.executable, *args])
-    try:
-        yield pid, fd
-    finally:
-        os.close(fd)
-        with suppress(ChildProcessError, ProcessLookupError):
-            # WNOHANG also prevents signalling a PID the test already reaped.
-            if not os.waitpid(pid, os.WNOHANG)[0]:
-                os.kill(pid, signal.SIGKILL)
-                asyncio.run(wait_pty_exit(pid))
-
-
-def read_pty(fd, marker, timeout=3):
-    output = bytearray()
-    deadline = time.monotonic() + timeout
-    while marker not in output and time.monotonic() < deadline:
-        if select.select([fd], [], [], .1)[0]:
-            try:
-                chunk = os.read(fd, 65536)
-            except OSError as exc:
-                if exc.errno != errno.EIO:
-                    raise
-                break
-            if not chunk:
-                break
-            output.extend(chunk)
-    return output
+from process_fixture import wait_file, forked_pty, read_pty, run_command, running_process, wait_pty_exit
 
 
 def teardown_plan(directory, hook):
@@ -58,15 +19,6 @@ def teardown_plan(directory, hook):
         "job": {"description": "fixture", "needs": [], "argv": ["true"],
                 "teardown": [sys.executable, "-c", hook]},
     }}
-
-
-def wait_file(path):
-    deadline = time.monotonic() + 8
-    while not path.exists() and time.monotonic() < deadline:
-        time.sleep(.02)
-    if not path.exists():
-        raise AssertionError(f"{path.name} did not appear")
-
 
 
 NO_VM_RUNNER = (
@@ -117,7 +69,7 @@ asyncio.run(remote.queue_vm_release(grace=0))
 """
             env = dict(os.environ, TEST_WORKDIR=str(work), TEST_MODULES=str(modules), TBE_RUNTIME_ADDR="fixture")
             await run_command([sys.executable, "-c", worker], check=True, timeout=8, env=env)
-            wait_file(root / "released")
+            await wait_file(root / "released")
             self.assertFalse((root / "started-in-workdir").exists())
             (modules / "google" / "colab" / "runtime.py").write_text("raise ImportError('missing runtime')")
             failed = await run_command([sys.executable, "-c", worker], timeout=8, env=env)
@@ -134,7 +86,7 @@ asyncio.run(remote.queue_vm_release(grace=0))
             async with running_process([sys.executable, "-c", runner, "/unused", "0", json.dumps(plan),
                                    sys.executable, "-c", script], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
                 try:
-                    await asyncio.to_thread(wait_file, root / "pid")
+                    await wait_file(root / "pid")
                     proc.send_signal(signal.SIGTERM)
                     self.assertEqual(await asyncio.wait_for(proc.wait(), 3), 143)
                     self.assertFalse((root / "teardown").exists())
@@ -242,7 +194,7 @@ print(f"payload-start-status={status}", flush=True)
                        "Path('ready').touch(); signal.pause()")
             argv = ["-m", "oncolab.remote", "/unused", "0", json.dumps(plan), sys.executable, "-c", command]
             with forked_pty(argv) as (pid, fd):
-                wait_file(root / "ready")
+                asyncio.run(wait_file(root / "ready"))
                 os.write(fd, b"\x1c")
                 self.assertEqual(asyncio.run(wait_pty_exit(pid)), 42)
 
@@ -314,7 +266,7 @@ raise SystemExit(remote.main())
             )
             argv = ["-c", runner, "/unused", "0", json.dumps(plan), "sh", "-c", "touch payload-ran"]
             with forked_pty(argv) as (pid, fd):
-                wait_file(root / "setup-started")
+                asyncio.run(wait_file(root / "setup-started"))
                 os.write(fd, b"\x03")
                 self.assertEqual(asyncio.run(wait_pty_exit(pid)), 130)
                 self.assertFalse((root / "payload-ran").exists())
@@ -336,7 +288,7 @@ print("teardown finished", flush=True)
 """
             argv = ["-m", "oncolab.remote", "/unused", "0", json.dumps(teardown_plan(directory, hook)), "true"]
             with forked_pty(argv) as (pid, fd):
-                wait_file(Path(directory, "started"))
+                asyncio.run(wait_file(Path(directory, "started")))
                 os.write(fd, b"\x03")
                 self.assertEqual(asyncio.run(wait_pty_exit(pid)), 130)
 
@@ -377,5 +329,5 @@ print("teardown finished", flush=True)
             with os.fdopen(reader, "rb"), os.fdopen(writer, "wb") as sink:
                 async with running_process([sys.executable, "-c", NO_VM_RUNNER, "/unused",
                                             "0", json.dumps(plan), "true"], stderr=sink) as runner:
-                    await asyncio.to_thread(wait_file, Path(directory, "finished"))
+                    await wait_file(Path(directory, "finished"))
                     self.assertEqual(await asyncio.wait_for(runner.wait(), 8), 0)

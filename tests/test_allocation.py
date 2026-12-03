@@ -16,7 +16,7 @@ import sys
 from allocator_fixture import fake_colab
 from oncolab import allocation, allocation_worker as worker, cli, vm
 
-from process_fixture import running_process
+from process_fixture import wait_file, running_process
 
 
 class Protocol(unittest.TestCase):
@@ -301,15 +301,15 @@ class Protocol(unittest.TestCase):
     def test_countdown_preserves_attempt_and_does_not_round_to_zero_early(self):
         label = allocation.AllocationLabel()
         label.state = ("Creating Colab VM…", "", None, "CPU · attempt 3")
-        self.assertEqual(label.detail(), "CPU · attempt 3")
+        self.assertEqual("".join(label.details()), "CPU · attempt 3")
         label.state = ("Waiting to retry…", "time out", 100.01, "CPU · attempt 3")
         with patch.object(allocation, "monotonic", return_value=100):
-            self.assertEqual(label.detail(), "CPU · attempt 3 · 0.1s · time out")
+            self.assertEqual("".join(label.details()), "CPU · attempt 3 · 0.1s · time out")
         with patch.object(allocation, "monotonic", return_value=100.2):
-            self.assertEqual(label.detail(), "CPU · attempt 3 · 0.0s · time out")
+            self.assertEqual("".join(label.details()), "CPU · attempt 3 · 0.0s · time out")
         label.state = ("Waiting to retry…", "HTTP 503", 90100, "T4 High-RAM · attempt 2/4")
         with patch.object(allocation, "monotonic", return_value=100):
-            self.assertEqual(label.detail(), "T4 High-RAM · attempt 2/4 · 1.1d · HTTP 503")
+            self.assertEqual("".join(label.details()), "T4 High-RAM · attempt 2/4 · 1.1d · HTTP 503")
 
     def test_short_allocation_wait_requests_a_redraw_on_arrival(self):
         async def run():
@@ -695,10 +695,7 @@ time.sleep(4)
             with self.subTest(number=number), tempfile.TemporaryDirectory() as tmp:
                 async with self.run_cli("cancel", tmp) as proc:
                     ready = Path(tmp) / "ready"
-                    deadline = time.monotonic() + 8
-                    while not ready.exists() and time.monotonic() < deadline:
-                        await asyncio.sleep(.02)
-                    self.assertTrue(ready.is_file())
+                    await wait_file(ready, 8)
                     proc.send_signal(number)
                     out, err = await asyncio.wait_for(proc.communicate(), 5)
                     self.assertEqual(proc.returncode, 128 + number)
@@ -712,10 +709,7 @@ time.sleep(4)
         with tempfile.TemporaryDirectory() as tmp, os.fdopen(writer, "wb") as broken:
             async with self.run_cli("cancel", tmp, stderr=broken) as proc:
                 ready = Path(tmp) / "ready"
-                deadline = time.monotonic() + 8
-                while not ready.exists() and time.monotonic() < deadline:
-                    await asyncio.sleep(.02)
-                self.assertTrue(ready.is_file())
+                await wait_file(ready, 8)
                 proc.send_signal(signal.SIGINT)
                 self.assertEqual(await asyncio.wait_for(proc.wait(), 5), 130)
 

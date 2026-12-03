@@ -25,7 +25,7 @@ from .diagnostics import diagnostic_bytes, diagnostic_bytes_async, outcome, safe
 from .allocation_worker import ALLOCATION_FAILED
 from .duration import format_duration
 from .processes import open_process
-from .progress import CHECKING_LOGIN, WAITING, progress_async
+from .progress import CHECKING_LOGIN, progress_async
 
 CHECK = "Colab did not confirm the VM ID; no identified VM could be stopped."
 CANCEL_GRACE = 11
@@ -44,16 +44,13 @@ class AllocationLabel:
     def __call__(self):
         return self.state[0]
 
-    def detail(self):
-        return "".join(value for _, value in self.detail_parts())
-
-    def detail_parts(self):
-        label, detail, deadline, prefix = self.state
+    def details(self):
+        _, detail, deadline, prefix = self.state
         remaining = "" if deadline is None else format_duration(deadline - monotonic(), round_up=True)
         plain = " · ".join(part for part in (prefix, remaining) if part)
         if plain and detail:
             plain += " · "
-        return [("class:label", plain), ("class:retry-reason" if label == WAITING else "class:label", detail)]
+        return plain, detail
 
 
 def colab_python():
@@ -240,7 +237,7 @@ async def run_allocator(args, store, name, terminal, color, labels):
     try:
         status = await progress_async(allocate, terminal, color, labels=labels)
     finally:
-        # Do not write diagnostics over the live prompt-toolkit renderer.
+        # Do not write diagnostics over the live display.
         await write_diagnostics_async(outcome(*message, color=color) if isinstance(message, tuple) else message
                           for message in diagnostics)
     if status == 0 and not store.is_file():

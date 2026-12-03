@@ -708,8 +708,7 @@ def connected_ssh(*, cleanup=None):
 
 
 class CLI(unittest.IsolatedAsyncioTestCase):
-    def test_managed_install_failure_hides_raw_traceback(self):
-        from oncolab.progress import progress
+    async def test_managed_install_failure_hides_raw_traceback(self):
 
         fault = b'Traceback (most recent call last):\n  File "/fixture/install.py", line 9, in build\nRuntimeError: private fixture'
         for debug in (False, True):
@@ -717,7 +716,7 @@ class CLI(unittest.IsolatedAsyncioTestCase):
             drive.socket.exists.return_value = False
             with (patch.object(remote, "command_result", new=AsyncMock(return_value=subprocess.CompletedProcess(
                        [], 23, b"", fault))), patch("sys.stderr", new_callable=io.StringIO) as stderr):
-                status = progress(lambda run: remote.setup_all(run, {"setup": {}, "mounts": {"mounts.test": {"target": "/mnt/test"}}, "debug": debug}, drive),
+                status = await progress_async(lambda run: remote.setup_all(run, {"setup": {}, "mounts": {"mounts.test": {"target": "/mnt/test"}}, "debug": debug}, drive),
                                   False, False)
             self.assertEqual(status, 23)
             self.assertIn("Preparing FUSE", stderr.getvalue())

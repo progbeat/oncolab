@@ -14,14 +14,21 @@ import tempfile
 import termios
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 from allocator_fixture import fake_colab, fake_runtime
 
-from process_fixture import run_command, running_process, wait_pty_exit
+from process_fixture import wait_file, run_command, running_process, wait_pty_exit
 
 
 class Terminal(unittest.IsolatedAsyncioTestCase):
+    @contextmanager
+    def launch_fixture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            yield root, *self.fake_commands(root)
+
     def fake_commands(self, root):
         oncolab = shutil.which("oncolab")
         self.assertIsNotNone(oncolab)
@@ -187,7 +194,7 @@ if os.environ.get("TEST_TTY_SETUP_FAILURE"):
                           "raise SystemExit(7)"]},
     }
 # The VM has no terminal rendering library. Slow setup emits no periodic events.
-sys.modules["prompt_toolkit"] = None
+sys.modules["wcwidth"] = None
 if os.environ.get("TEST_TTY_TIMINGS") and not config["setup"]:
     config["setup"] = {"quiet": {"description": "Quiet job", "needs": [], "argv": ["sleep", ".75"]}}
 namespace = {"__name__": "fixture", "__package__": None}
@@ -220,8 +227,7 @@ raise SystemExit(namespace["main"]())
         return oncolab, env
 
     async def test_installed_cli_preserves_piped_stdin(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            oncolab, env = self.fake_commands(Path(tmp))
+        with self.launch_fixture() as (_, oncolab, env):
             data = b"payload stdin\n"
             result = await run_command([oncolab, "--", "cat"], env=env, input=data,
                                     timeout=12)
@@ -229,9 +235,7 @@ raise SystemExit(namespace["main"]())
             self.assertEqual(result.stdout, data)
 
     async def test_failed_ssh_releases_vm_even_when_stderr_is_closed(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            oncolab, env = self.fake_commands(root)
+        with self.launch_fixture() as (root, oncolab, env):
             released = root / "released"
             env.update(TEST_SSH_FAILURE="1", TEST_RELEASE_MARKER=str(released))
             reader, writer = os.pipe()
@@ -253,9 +257,7 @@ raise SystemExit(namespace["main"]())
             ("gone", "0", 1, False, b"Colab no longer has an active session"),
             ("proxy-auth", "0", 1, False, b"Colab rejected your public key"),
         ):
-            with self.subTest(mode=mode, attempts=attempts), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                oncolab, env = self.fake_commands(root)
+            with self.subTest(mode=mode, attempts=attempts), self.launch_fixture() as (root, oncolab, env):
                 released = root / "released"
                 env.update(TEST_SSH_RETRY=mode, COLAB_CLI_RETRY_BACKOFF="0", TEST_RELEASE_MARKER=str(released))
                 result = await run_command([oncolab, "--attempts", attempts, "--", "cat"], env=env, input=b"hello\n",
@@ -277,9 +279,7 @@ raise SystemExit(namespace["main"]())
             ("missing", 2, 2, 0), ("stale", 2, 2, 0),
             ("stale", 1, 1, 255), ("ambiguous", 2, 1, 255),
         ):
-            with self.subTest(mode=mode, budget=budget), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                oncolab, env = self.fake_commands(root)
+            with self.subTest(mode=mode, budget=budget), self.launch_fixture() as (root, oncolab, env):
                 env.update(TEST_SERIAL_RETRY=mode, COLAB_CLI_RETRY_BACKOFF="0",
                            TEST_RELEASE_MARKER=str(root / "released"))
                 result = await run_command([oncolab, "--timings", "--attempts", str(budget), "--", "true"], env=env,
@@ -293,9 +293,7 @@ raise SystemExit(namespace["main"]())
 
     async def test_interactive_ssh_timing_reports_refused_and_unconfirmed_entry(self):
         for mode in ("stale", "ambiguous"):
-            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                oncolab, env = self.fake_commands(root)
+            with self.subTest(mode=mode), self.launch_fixture() as (root, oncolab, env):
                 env.update(TEST_SERIAL_RETRY=mode, COLAB_CLI_RETRY_BACKOFF="0")
                 master, slave = pty.openpty()
                 try:
@@ -310,19 +308,14 @@ raise SystemExit(namespace["main"]())
                 self.assertIn("✗ Starting remote setup…".encode(), result.stderr)
 
     async def test_ctrl_c_during_unlimited_ssh_backoff_releases_vm(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            oncolab, env = self.fake_commands(root)
+        with self.launch_fixture() as (root, oncolab, env):
             released = root / "released"
             env.update(TEST_SSH_RETRY="unknown", TEST_SSH_FAILURE="1", COLAB_CLI_RETRY_BACKOFF="120",
                        TEST_RELEASE_MARKER=str(released))
             async with running_process([oncolab, "--timings", "--attempts", "0", "--", "true"], env=env,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
                 log = root / "bootstrap-stores"
-                stop = time.monotonic() + 4
-                while not log.exists() and proc.returncode is None and time.monotonic() < stop:
-                    await asyncio.sleep(.02)
-                self.assertTrue(log.exists())
+                await wait_file(log, 4)
                 await asyncio.sleep(.3)  # Let the fake SSH exit and the retry backoff begin.
                 proc.send_signal(signal.SIGINT)
                 output, errors = await asyncio.wait_for(proc.communicate(), 5)
@@ -336,9 +329,7 @@ raise SystemExit(namespace["main"]())
                 self.assertEqual(len(log.read_text().splitlines()), 1)
 
     async def test_interrupted_staging_does_not_retry_or_dispatch(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            oncolab, env = self.fake_commands(root)
+        with self.launch_fixture() as (root, oncolab, env):
             env.update(TEST_STAGE_INTERRUPT="1", COLAB_CLI_RETRY_BACKOFF="0", TEST_RELEASE_MARKER=str(root / "released"))
             result = await run_command([oncolab, "--attempts", "2", "--env", "VALUE=one", "--", "cat"],
                                        env=env, input=b"payload ran", timeout=10)
@@ -384,9 +375,7 @@ raise SystemExit(namespace["main"]())
 
     async def test_vm_release_precedes_drain_of_completed_ssh_output(self):
         for close_terminal in (False, True):
-            with self.subTest(close_terminal=close_terminal), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                oncolab, env = self.fake_commands(root)
+            with self.subTest(close_terminal=close_terminal), self.launch_fixture() as (root, oncolab, env):
                 released = root / "released"
                 env.update(TEST_FULL_TTY="1", TEST_RELEASE_MARKER=str(released))
                 master, slave = pty.openpty()
@@ -395,9 +384,7 @@ raise SystemExit(namespace["main"]())
                     async with running_process([oncolab, "--", "true"], env=env, stdin=slave, stdout=slave,
                                                stderr=subprocess.DEVNULL) as proc:
                         try:
-                            async with asyncio.timeout(6):
-                                while not released.exists():
-                                    await asyncio.sleep(.02)
+                            await wait_file(released, 6)
                         finally:
                             if close_terminal:
                                 os.close(master)
@@ -420,9 +407,7 @@ raise SystemExit(namespace["main"]())
 
     async def test_full_terminal_does_not_prevent_vm_release(self):
         for stream in ("stdout", "stderr"):
-            with self.subTest(stream=stream), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                oncolab, env = self.fake_commands(root)
+            with self.subTest(stream=stream), self.launch_fixture() as (root, oncolab, env):
                 env.pop("NO_COLOR")
                 env["TEST_RELEASE_MARKER"] = str(root / "released")
                 if stream == "stdout":
@@ -439,10 +424,7 @@ raise SystemExit(namespace["main"]())
                         stdout=slave if stream == "stdout" else subprocess.DEVNULL,
                         stderr=slave if stream == "stderr" else subprocess.DEVNULL,
                     ) as proc:
-                        deadline = time.monotonic() + 5
-                        while not marker.exists() and time.monotonic() < deadline:
-                            await asyncio.sleep(.02)
-                        self.assertTrue(marker.exists())
+                        await wait_file(marker, 5)
                         with self.assertRaises(BlockingIOError):
                             while True:
                                 os.write(writer, b"x" * 1024)
@@ -456,9 +438,7 @@ raise SystemExit(namespace["main"]())
     async def test_launcher_releases_owned_vm_on_soft_termination(self):
         for number, closed in ((signal.SIGINT, False), (signal.SIGTERM, False),
                                (signal.SIGHUP, False), (signal.SIGQUIT, False), (signal.SIGTERM, True)):
-            with self.subTest(number=number, closed_stderr=closed), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                oncolab, env = self.fake_commands(root)
+            with self.subTest(number=number, closed_stderr=closed), self.launch_fixture() as (root, oncolab, env):
                 released = root / "released"
                 env.update(TEST_PAYLOAD_HANG="1", TEST_RELEASE_MARKER=str(released))
                 command = [oncolab, "--", "true"]
@@ -466,19 +446,14 @@ raise SystemExit(namespace["main"]())
                     command = ["/bin/sh", "-c", 'exec "$@" 2>&-', "fixture", *command]
                 async with running_process(command, env=env, stdin=subprocess.DEVNULL,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
-                    deadline = time.monotonic() + 8
-                    while not (root / "payload-entered").exists() and time.monotonic() < deadline:
-                        await asyncio.sleep(.02)
-                    self.assertTrue((root / "payload-entered").exists())
+                    await wait_file((root / "payload-entered"), 8)
                     proc.send_signal(number)
                     code = await asyncio.wait_for(proc.wait(), 6)
                     self.assertTrue(released.is_file())
                     self.assertEqual(code, 128 + number)
 
     async def test_cancel_during_ssh_agent_probe_stops_vm(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            oncolab, env = self.fake_commands(root)
+        with self.launch_fixture() as (root, oncolab, env):
             env.update(HOME=str(root), TEST_RELEASE_MARKER=str(root / "released"))
             (root / ".ssh").mkdir()
             (root / ".ssh" / "id_ed25519.pub").write_text("ssh-ed25519 fixture")
@@ -491,10 +466,7 @@ raise SystemExit(namespace["main"]())
             try:
                 async with running_process([oncolab, "--attempts", "1", "--", "true"],
                                       env=env, stdin=slave, stdout=slave, stderr=subprocess.PIPE) as proc:
-                    deadline = time.monotonic() + 6
-                    while not probe.exists() and time.monotonic() < deadline and proc.returncode is None:
-                        await asyncio.sleep(.01)
-                    self.assertTrue(probe.exists())
+                    await wait_file(probe, 6)
                     proc.send_signal(signal.SIGINT)
                     self.assertEqual(await asyncio.wait_for(proc.wait(), 4), 130)
                     self.assertTrue((root / "released").exists())
@@ -504,27 +476,20 @@ raise SystemExit(namespace["main"]())
 
     async def test_process_group_termination_does_not_interrupt_release(self):
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            with self.subTest(number=number), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                oncolab, env = self.fake_commands(root)
+            with self.subTest(number=number), self.launch_fixture() as (root, oncolab, env):
                 ready, done = root / "releasing", root / "released"
                 env.update(TEST_RELEASE_READY=str(ready), TEST_RELEASE_MARKER=str(done),
                            TEST_SSH_FAILURE="1", COLAB_CLI_RETRY_BACKOFF="0")
                 async with running_process([oncolab, "--", "true"], env=env, start_new_session=True,
                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL) as proc:
-                    deadline = time.monotonic() + 5
-                    while not ready.exists() and time.monotonic() < deadline:
-                        await asyncio.sleep(.01)
-                    self.assertTrue(ready.exists())
+                    await wait_file(ready, 5)
                     os.killpg(proc.pid, number)
                     self.assertEqual(await asyncio.wait_for(proc.wait(), 5), 128 + number)
                     self.assertTrue(done.exists())
 
     async def test_targeted_sigint_during_inflight_ssh_reaps_client_and_releases_vm(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            oncolab, env = self.fake_commands(root)
+        with self.launch_fixture() as (root, oncolab, env):
             released = root / "released"
             env.update(TEST_SSH_HANG="1", TEST_RELEASE_MARKER=str(released))
             async with running_process([oncolab, "--attempts", "0", "--", "true"], env=env,
@@ -556,9 +521,7 @@ raise SystemExit(namespace["main"]())
 
     async def test_interrupted_command_does_not_mark_established_ssh_failed(self):
         for direct_ssh in (False, True):
-            with self.subTest(direct_ssh=direct_ssh), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                oncolab, env = self.fake_commands(root)
+            with self.subTest(direct_ssh=direct_ssh), self.launch_fixture() as (root, oncolab, env):
                 released = root / "released"
                 env.update(TEST_PAYLOAD_HANG="1", TEST_RELEASE_MARKER=str(released))
                 async with running_process([oncolab, "--timings", "--", "true"], env=env,
@@ -581,16 +544,14 @@ raise SystemExit(namespace["main"]())
                 self.assertTrue(released.exists())
 
     async def test_command_traceback_passes_through(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            oncolab, env = self.fake_commands(Path(tmp))
+        with self.launch_fixture() as (_, oncolab, env):
             result = await run_command([oncolab, "--", "fail-with-traceback"], env=env,
                                     stdin=subprocess.DEVNULL, timeout=12)
             self.assertEqual(result.returncode, 19)
             self.assertEqual(result.stderr, b"Traceback (most recent call last):\nRuntimeError: user failure\n")
 
     async def test_payload_exit_255_does_not_add_a_diagnostic(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            oncolab, env = self.fake_commands(Path(tmp))
+        with self.launch_fixture() as (_, oncolab, env):
             result = await run_command([oncolab, "--timings", "--", "exit-255"], env=env,
                                     stdin=subprocess.DEVNULL, timeout=12)
             self.assertEqual((result.returncode, result.stdout), (255, b"user output\n"))
@@ -602,40 +563,33 @@ raise SystemExit(namespace["main"]())
             ("transport-255", "The SSH session could not be opened."),
             ("transport-lost", "The SSH connection closed before reporting an exit status."),
         ):
-            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
-                oncolab, env = self.fake_commands(Path(tmp))
+            with self.subTest(name=name), self.launch_fixture() as (_, oncolab, env):
                 result = await run_command([oncolab, "--attempts", "0", "--", name], env=env,
                                         stdin=subprocess.DEVNULL, timeout=12)
                 self.assertEqual((result.returncode, result.stdout), (255, b""))
                 self.assertEqual(result.stderr, f"[SSH connection failed] {explanation}\n".encode())
 
     def test_delayed_ssh_handoff(self):
-        for outcome in ("success", "failure", "interrupt", "raw", "setup-failure", "timings", "failed-timings", "no-events", "escape", "inherited-tty", "write-only-tty", "pretyped", "retry-input"):
-            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                oncolab, env = self.fake_commands(root)
+        for outcome, expected, flag in (
+            ("success", 0, "TEST_SSH_AUTH_PROMPT"), ("failure", 7, "TEST_TTY_START_FAILURE"),
+            ("interrupt", 130, "TEST_BEFORE_RUNNER_INTERRUPT"), ("raw", 19, "TEST_TTY_RAW_OUTPUT"),
+            ("setup-failure", 7, "TEST_TTY_SETUP_FAILURE"), ("timings", 0, "TEST_TTY_TIMINGS"),
+            ("failed-timings", 7, "TEST_TTY_SETUP_FAILURE"), ("no-events", 0, "TEST_NO_EVENTS"),
+            ("escape", 255, "TEST_SSH_ESCAPE"), ("inherited-tty", 0, None), ("write-only-tty", 0, None),
+            ("pretyped", 0, "TEST_PRETYPED"), ("retry-input", 0, "TEST_RETRY_INPUT"),
+        ):
+            with self.subTest(outcome=outcome), self.launch_fixture() as (root, oncolab, env):
+                if flag:
+                    env[flag] = "1"
                 if outcome == "failure":
-                    env["TEST_TTY_START_FAILURE"] = "1"
                     env.pop("NO_COLOR", None)
-                if outcome == "interrupt":
-                    env["TEST_BEFORE_RUNNER_INTERRUPT"] = "1"
                 if outcome == "retry-input":
-                    env.update(TEST_RETRY_INPUT="1", COLAB_CLI_RETRY_BACKOFF="0")
-                if outcome == "pretyped":
-                    env["TEST_PRETYPED"] = "1"
-                if outcome == "escape":
-                    env["TEST_SSH_ESCAPE"] = "1"
-                if outcome == "raw":
-                    env["TEST_TTY_RAW_OUTPUT"] = "1"
-                if outcome in ("setup-failure", "failed-timings"):
-                    env["TEST_TTY_SETUP_FAILURE"] = "1"
+                    env["COLAB_CLI_RETRY_BACKOFF"] = "0"
                 if outcome == "success":
-                    env.update(TEST_SSH_AUTH_PROMPT="1", HOME=str(root), PYTHONIOENCODING="ascii")
+                    env.update(HOME=str(root), PYTHONIOENCODING="ascii")
                 if outcome == "timings":
                     (root / "oncolab").mkdir(exist_ok=True)
                     (root / "oncolab/config.toml").write_text('[env]\nSAVED_TTY = "${SSH_TTY}"\n')
-                if outcome == "no-events":
-                    env["TEST_NO_EVENTS"] = "1"
                 timings = outcome in ("timings", "failed-timings", "no-events", "write-only-tty")
                 if timings:
                     env["TEST_TTY_TIMINGS"] = "1"
@@ -713,35 +667,26 @@ raise SystemExit(namespace["main"]())
                         self.assertGreaterEqual(len(set(frames)), 2, output)
                         self.assertIn(b"Setting up", output[:output.index(b"Starting remote setup")])
 
-                    expected = {"success": 0, "failure": 7, "interrupt": 130, "raw": 19,
-                                "setup-failure": 7, "timings": 0, "failed-timings": 7, "no-events": 0, "escape": 255, "inherited-tty": 0, "write-only-tty": 0, "pretyped": 0, "retry-input": 0}[outcome]
                     self.assertEqual(status, expected, output)
+                    if expected == 0:
+                        self.assertIn(b"PTY_ROUND_TRIP_OK", output)
                     if outcome == "success":
                         self.assertTrue(auth_answered, output)
-                        self.assertIn(b"PTY_ROUND_TRIP_OK", output)
-                    elif outcome == "retry-input":
-                        self.assertIn(b"PTY_ROUND_TRIP_OK", output)
-                    elif outcome == "pretyped":
-                        self.assertIn(b"PTY_ROUND_TRIP_OK", output)
+                    elif outcome in ("pretyped", "timings"):
                         self.assertEqual(output.count(b"passed through the tty"), 1, output)
-                    elif outcome in ("inherited-tty", "write-only-tty"):
-                        if outcome == "write-only-tty":
-                            self.assertIn(b"Quiet job", output)
-                        self.assertIn(b"PTY_ROUND_TRIP_OK", output)
+                    elif outcome == "write-only-tty":
+                        self.assertIn(b"Quiet job", output)
                     elif outcome == "escape":
                         self.assertTrue(answered)
                     elif outcome == "no-events":
-                        self.assertIn(b"PTY_ROUND_TRIP_OK", output)
                         self.assertNotIn("✗ Setting up…", (root / "diagnostics").read_text())
                     elif outcome == "failed-timings":
                         diagnostics = (root / "diagnostics").read_text()
                         self.assertRegex(diagnostics, r"✗ Setting up… +\d+\.\ds\n  ✓ Starting remote setup… +\d+\.\ds\n  ✗ Failing test hook +\d+\.\ds")
                         self.assertIn("[Setup failed] Failing test hook (exit 7).", diagnostics)
-                    elif outcome == "timings":
+                    if outcome == "timings":
                         frames = re.findall(rb"Quiet job[^\r\n]*?(0\.\ds)", output)
                         self.assertGreaterEqual(len(set(frames)), 2, output)
-                        self.assertIn(b"PTY_ROUND_TRIP_OK", output)
-                        self.assertEqual(output.count(b"passed through the tty"), 1, output)
                         # SSH lines start below the erased live display.
                         banner = output.index(b"SSH_STARTUP_BANNER")
                         self.assertRegex(output[:banner], rb"\x1b\[J(?:\x1b\[[0-9;]*m)*$")
@@ -762,7 +707,7 @@ raise SystemExit(namespace["main"]())
                         self.assertNotIn(b"READY_FOR_TEST", output)
                     elif outcome == "raw":
                         self.assertTrue(output.endswith(b"RAW_FIRST\nRAW_LAST\r\r\n"), output)
-                    else:
+                    elif outcome == "interrupt":
                         self.assertIn(b"[cancelled]", output)
                 finally:
                     os.close(fd)
