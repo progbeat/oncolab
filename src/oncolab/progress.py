@@ -6,9 +6,11 @@ must not decide whether a command ran or whether a VM was released.
 
 import asyncio
 import os
+import select
 import sys
 import termios
 from contextlib import suppress
+from itertools import islice
 from time import monotonic
 
 from wcwidth import clip, width, wrap
@@ -180,9 +182,11 @@ class LiveDisplay:
     """Animate only while preparation owns the terminal. Never consume its input."""
     def __init__(self, live, labels, color):
         self.fd = None
+        self.poll = select.poll()
         if live:
             with suppress(OSError, ValueError):
                 self.fd = os.open(os.ttyname(sys.stdout.fileno()), os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+                self.poll.register(self.fd, select.POLLOUT)
         self.color = color
         self.label_width = max(map(width, labels), default=1)
         self.rows = []
@@ -191,14 +195,20 @@ class LiveDisplay:
         self.paused = False
 
     def write(self, frame):
-        if self.fd is not None:
-            data = frame.encode()
-            with suppress(OSError):
-                if os.write(self.fd, data) == len(data):
-                    return
-            # A partial frame makes further relative cursor moves unreliable.
-            os.close(self.fd)
-            self.fd = None
+        if self.fd is None:
+            return False
+        data = frame.encode()
+        try:
+            if os.write(self.fd, data) == len(data):
+                return True
+        except BlockingIOError:
+            return False  # No bytes reached the terminal; retry from the last drawn frame.
+        except OSError:
+            pass
+        # A partial frame makes further relative cursor moves unreliable.
+        os.close(self.fd)
+        self.fd = None
+        return False
 
     def schedule(self, delay=0):
         if self.timer:
@@ -210,14 +220,18 @@ class LiveDisplay:
         self.timer = None
         if self.fd is None:
             return
+        if not self.poll.poll(0):
+            self.schedule(.1)
+            return
         try:
             columns, height = os.get_terminal_size(self.fd)
         except OSError:
             return
         columns, height = columns or 80, height or 24
         now = monotonic()
-        lines = [line for row in self.rows for line in
-                 format_row(row, self.label_width, columns, now, self.color, height)][:height]
+        visible = (line for row in self.rows for line in
+                   format_row(row, self.label_width, columns, now, self.color, height))
+        lines = list(islice(visible, height))
         # Clear and replace in a single write. Leave the cursor at the right
         # edge, so native echo cannot cover the spinner between frames.
         frame = self.erase() if self.height or lines else ""
@@ -225,10 +239,9 @@ class LiveDisplay:
             lines = [clip(line, 0, columns - 1) if width(line) >= columns else line for line in lines]
             frame += "\r\n".join(lines)
             frame += f"\r\x1b[{columns - 1}C " if columns > 1 else " "
-        if frame:
-            self.write(frame)
-        self.height = len(lines)
-        if lines:
+        if frame and self.write(frame):
+            self.height = len(lines)
+        if lines or self.height:
             self.schedule(.1)
 
     def erase(self):

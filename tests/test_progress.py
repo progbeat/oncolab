@@ -339,19 +339,24 @@ print("COMMAND READ", repr(sys.stdin.readline()))
 
     def test_setup_repaints_the_live_status_after_echo_wraps(self):
         script = """
-import asyncio, sys
+import asyncio, sys, termios
 from time import monotonic
 from oncolab.progress import progress_async
 async def work(run):
     run.setup_event("setup-start", monotonic())
-    await asyncio.sleep(.5)
+    await asyncio.sleep(.15)
+    termios.tcflow(1, termios.TCOOFF)
+    await asyncio.sleep(.2)
+    termios.tcflow(1, termios.TCOON)
+    print("RESUMED", flush=True)
+    await asyncio.sleep(.2)
 asyncio.run(progress_async(work, True, False, setup=True, labels=["Setting up…"]))
 print("READ", sys.stdin.readline().strip())
 """
         rendered = self.render_progress(script, 40, type_after=(b"Setting up", b"ab\n"))
         subsequent = rendered.split(b"ab\r\n", 1)[1]
-        self.assertIn(b"Setting up", subsequent)
-        self.assertIn(b"READ ab", subsequent)
+        self.assertIn(b"Setting up", subsequent.split(b"RESUMED", 1)[1])
+        self.assertIn(b"\x1b[JREAD ab", subsequent)
 
     @staticmethod
     def without_ansi(value):
