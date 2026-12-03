@@ -45,9 +45,8 @@ Use `--timings` to retain completed phases on stderr. `Setting up…` measures
 wall time from the SSH connection through setup completion. On success its
 indented rows follow the VM dependency chain: at each join, the prerequisite
 that became ready last is shown. For Drive this can be the config transfer,
-FUSE preparation, or rclone installation before the daemon starts. When space
-permits, the subtotal adds the displayed job durations in seconds. The total
-also includes runner startup, event delivery and unlisted work. The local
+FUSE preparation, or rclone installation before the daemon starts. The parent
+timer also includes runner startup, event delivery and unlisted work. The local
 wait for the first event can overlap VM work and is retained only if startup
 fails before that event. A failed setup retains
 each failed step and its critical prerequisites. Failed rows show ✗ and the elapsed time.
@@ -305,7 +304,8 @@ main command to connect before consuming the rest. A local read failure aborts t
 After the command exits, each started task's optional `teardown` runs
 before releasing its dependencies. Oncolab waits for the teardown command to
 exit. The teardown command sets its own timeout if it needs one. A failed
-teardown reports a diagnostic. When the payload has exited, its status is
+teardown reports a diagnostic and the remaining hooks still run. When the
+payload has exited, its status is
 preserved. Interrupting the launch can end it before hooks have run. Saving
 results is the responsibility of the command or user.
 Use `needs` for dependencies and `run` for commands. Older `depends` and

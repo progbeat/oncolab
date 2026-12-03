@@ -542,12 +542,14 @@ async def show_setup_events(listener, run):
             await replies.wait_closed()
 
 
-def with_remote_shutdown(payload, endpoint, progress_socket=None):
+def with_remote_shutdown(payload, endpoint, progress_socket=None, *, staging_dirs=()):
     # The shell owns shutdown even if uv or the runner exits before setup.
     # Its EXIT trap preserves the SSH command's status.
     shutdown = shlex.join(["python3", "-P", "-c", files("oncolab").joinpath("shutdown.py").read_text()])
     warning = outcome("VM release unconfirmed", f"Could not start the shutdown helper for VM {endpoint!r}.")
     on_exit = f'(cd / && {shutdown} "$PPID") </dev/null >/dev/null 2>&1 || echo {shlex.quote(warning)} >&2'
+    if staging_dirs:
+        on_exit = shlex.join(["rm", "-rf", "--", *staging_dirs]) + "\n" + on_exit
     if progress_socket:
         report = """import json, socket, sys, time
 with socket.socket(socket.AF_UNIX) as stream:
@@ -779,10 +781,16 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 await run.finish_display()
             payload = shlex.join(["uv", "run", "--no-project", "python3", "-c", remote,
                                   drive_stage, str(int(color)), json.dumps(config), *command])
+            staging_dirs = [*staging, drive_stage] if drive_key else list(staging)
             payload = with_remote_shutdown(payload, vm.endpoint if vm and vm.endpoint else name,
-                                           config.get("progress_socket") if timings and not channels else None)
+                                           config.get("progress_socket") if timings and not channels else None, staging_dirs=staging_dirs)
             argv = [*ssh, *MUX_STATUS, "-E", str(ssh_log), *MUX_ONLY, tty, ssh_host, payload]
-            finish_ssh = vm.finish if vm else None
+            def finish_ssh(status):
+                if status is not None and 0 <= status < 255:
+                    pending.clear()  # The remote shell ran its exit trap.
+                if vm:
+                    vm.finish(status)
+
             attempted.set()
             try:
                 if channels:
@@ -813,8 +821,6 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 # have handed off the payload. A silent event channel alone
                 # cannot establish which phase returned an ordinary exit code.
                 run.end_setup(status, require_remote_start=True)
-            if status == 0:
-                pending.clear()
             return status
 
         try:

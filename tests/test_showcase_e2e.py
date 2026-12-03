@@ -148,6 +148,7 @@ teardown = 'test "$VALUE" = shared; test "$COMMAND_ONLY" = shared-only; printf t
                                     env=env, input="main stdin\n", text=True, timeout=20)
             if broken_interpreter:
                 self.assertEqual(result.returncode, 42, result.stderr)
+                self.assertEqual(list(fake_ram.glob("*-job")), [])
                 self.assertIn("interpreter unavailable", result.stderr)
                 self.assertRegex(result.stderr, r"✗ Setting up… +\d+\.\ds\n  ✗ Starting remote setup… +\d+\.\ds")
                 return

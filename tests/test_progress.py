@@ -12,7 +12,7 @@ from wcwidth import width
 
 from oncolab.diagnostics import outcome
 from oncolab.duration import format_duration
-from oncolab.progress import WAITING, SetupTimeline, completed_rows, display_label
+from oncolab.progress import WAITING, SetupTimeline, display_label
 from oncolab.remote import Lifecycle
 
 from process_fixture import forked_pty, read_pty, run_command, wait_pty_exit
@@ -205,7 +205,6 @@ assert asyncio.run(diagnostic_bytes_async(b'diagnostic\n'))
                 self.assertEqual([row[1] for row in rows],
                                  ["Setting up…", last, "Starting Drive mounts…", "Mounting gdrive:work…"])
                 self.assertAlmostEqual(rows[0][3] - rows[0][2], 4.6)
-                self.assertIn("4.6s total · 3.0s in listed steps".encode(), completed_rows(rows, [], False, show_path_total=True))
 
     def test_tty_setup_has_a_parent_in_both_modes_and_retains_only_timings_checks(self):
         script = """

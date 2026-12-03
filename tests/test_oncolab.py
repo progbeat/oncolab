@@ -376,16 +376,20 @@ class Teardown(unittest.TestCase):
                 self.assertEqual(remote.main(), status)
                 cleanup.assert_awaited_once()
 
-    def test_teardown_failure_reports_error_and_preserves_command_status(self):
-        plan = {"entrypoint": [], "mounts": {}, "setup": {
-            "fixture": {"description": "fixture", "needs": [], "argv": ["true"], "teardown": ["false"]}}}
+    def test_failed_teardown_continues_other_hooks_and_preserves_command_status(self):
         for status in (0, 7):
-            with (self.subTest(status=status), patch.dict(os.environ), patch.object(remote, "enter_workdir"),
-                  patch("sys.argv", ["remote", "/unused", "0", json.dumps(plan), "sh", "-c", f"exit {status}"]),
-                  tempfile.TemporaryFile(mode="w+") as stderr, patch("sys.stderr", stderr)):
-                self.assertEqual(remote.main(), status)
-                stderr.seek(0)
-                self.assertIn("[Cleanup incomplete]", stderr.read())
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                saved = Path(tmp) / "saved"
+                plan = {"entrypoint": [], "mounts": {}, "setup": {
+                    "save": {"description": "Save", "needs": [], "argv": ["true"], "teardown": ["touch", str(saved)]},
+                    "broken": {"description": "Broken", "needs": [], "argv": ["true"], "teardown": ["false"]}}}
+                with (patch.dict(os.environ), patch.object(remote, "enter_workdir"),
+                      patch("sys.argv", ["remote", "/unused", "0", json.dumps(plan), "sh", "-c", f"exit {status}"]),
+                      tempfile.TemporaryFile(mode="w+") as stderr, patch("sys.stderr", stderr)):
+                    self.assertEqual(remote.main(), status)
+                    stderr.seek(0)
+                    self.assertIn("[Cleanup incomplete] Teardown of Broken failed", stderr.read())
+                    self.assertTrue(saved.is_file())
 
 
 class CommandHelp(unittest.TestCase):
@@ -452,6 +456,27 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(drive.socket.exists())
             self.assertFalse(drive.config.exists())
 
+    async def test_drive_failure_retains_timing_and_removes_private_config(self):
+        for failing in ("mount", "config/setpath"):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as tmp:
+                drive = remote.DriveMounts(tmp)
+                drive.receive_config = AsyncMock(return_value=None)
+                drive.config.touch()
+                drive.start = AsyncMock(return_value=None)
+                drive.attach = AsyncMock(return_value=None)
+                drive.rc = AsyncMock(return_value=None)
+                drive.socket.touch()
+                action = drive.attach if failing == "mount" else drive.rc
+                action.side_effect = RuntimeError("injected failure")
+                plan = {"setup": {}, "mounts": {"mounts.work": {"target": "/work", "source": "demo:"}}}
+                with (patch.object(remote, "command_result", return_value=subprocess.CompletedProcess([], 0)),
+                      patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                      self.assertRaisesRegex(RuntimeError, "injected failure")):
+                    await cli.progress_async(lambda run: remote.Lifecycle().prepare(run, plan, drive),
+                                             False, False, setup=True, timings=True)
+                self.assertFalse(drive.config.exists())
+                failed = "Mounting work…" if failing == "mount" else "Removing temporary Drive config…"
+                self.assertRegex(stderr.getvalue(), rf"✗ {failed} +\d+\.\ds")
     async def test_rclone_daemon_and_client_use_profile_environment(self):
         with tempfile.TemporaryDirectory() as tmp:
             drive = remote.DriveMounts(tmp)
@@ -1015,11 +1040,11 @@ target = "/mnt/work"
             store = Path(tmp) / "sessions.json"
             store.write_text(json.dumps({"vm": {"endpoint": "own-vm"}}))
             args = SimpleNamespace(debug=False, timings=False, attempts=2, forward_agent=False)
-            config = {"setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
+            config = {"env": {"NAME": "value"}, "setup": {}, "workdir": "/content", "entrypoint": [], "mounts": {}}
             for status in (0, 2, 125, 255):
                 events = []
-                def cleanup(*args, **kwargs):
-                    events.append("ssh cleanup")
+                def cleanup(argv, **kwargs):
+                    events.append("close master" if "-O" in argv else "remove staged files")
                     return 0
                 def stop_vm(*_):
                     events.append("stop VM")
@@ -1034,6 +1059,7 @@ target = "/mnt/work"
                         self.assertEqual(events[0], "stop VM")
                     else:
                         stop.assert_not_awaited()
+                        self.assertEqual(events, ["close master"])
 
     async def test_copy_failure_after_ssh_exit_keeps_remote_shutdown_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:

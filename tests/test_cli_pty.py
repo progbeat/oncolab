@@ -712,8 +712,9 @@ raise SystemExit(namespace["main"]())
                         self.assertNotIn("✓ Creating Colab VM…".encode(), output)
                         diagnostics = (root / "diagnostics").read_text()
                         self.assertNotIn("Starting remote setup…", diagnostics)
-                        total, path = re.search(r"✓ Setting up… +(\d+\.\d)s total · (\d+\.\d)s in listed steps", diagnostics).groups()
-                        self.assertGreaterEqual(float(total) - float(path), 1.0)  # Staging and runner launch.
+                        wall = re.search(r"(?m)^✓ Setting up… +(\d+\.\d)s$", diagnostics).group(1)
+                        job = re.search(r"(?m)^  ✓ Quiet job +(\d+\.\d)s$", diagnostics).group(1)
+                        self.assertGreaterEqual(float(wall) - float(job), 1.0)  # Staging and runner launch.
                         for phase in ("Creating Colab VM…", "Connecting via SSH…", "Setting up…"):
                             self.assertIn("✓ " + phase, diagnostics)
                     elif outcome == "failure":

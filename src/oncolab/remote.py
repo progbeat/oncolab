@@ -382,24 +382,29 @@ class Lifecycle:
 
     async def cleanup(self, drive, *, run_hook=None):
         run_hook = run_hook or partial(run_teardown, spool=None)
+        complete = True
         for name in reversed(self.nodes):
             if name not in self.began:
                 continue
             step = self.nodes[name]
-            try:
-                if hook := step.get("teardown"):
+            if hook := step.get("teardown"):
+                try:
                     if not await run_hook(hook, self.environment):
                         await report_async("Cleanup incomplete", f"Teardown of {step['description']} failed.")
-                        return False
+                        complete = False
+                except OSError as exc:
+                    await report_async("Cleanup incomplete", f"Teardown of {step['description']} failed: {exc.strerror}.")
+                    complete = False
+            try:
                 if service := self.services.get(name):
                     await stop_group(service)
                     del self.services[name]
                 if (target := step.get("mount_target")) and not await drive.detach(target):
-                    return False
+                    complete = False
             except OSError as exc:
-                await report_async("Cleanup incomplete", f"Teardown of {step['description']} failed: {exc.strerror}.")
-                return False
-        return True
+                await report_async("Cleanup incomplete", f"Could not release {step['description']}: {exc.strerror}.")
+                complete = False
+        return complete
 
 
 async def active_setup(setup, roots, environment, setup_event=None, dependencies=()):
@@ -487,6 +492,9 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
         if isinstance(failure, SetupExit):
             return failure.status
         raise failure from None
+    finally:
+        if drive:
+            drive.seal()  # Also scrub when failed prerequisites prevented the sealing job from starting.
     return 0
 
 
@@ -494,13 +502,13 @@ async def schedule_setup(jobs, run, plan, drive, lifecycle, report):
     tasks = {}
     setup_event = getattr(run, "setup_event", None)
 
-    def submit(name, description, command, *dependencies, step=None):
+    def submit(name, description, command, *dependencies, step=None, hidden=False):
         step = step if step is not None else {}
         if "description" not in step:
             step = {**step, "description": description}
         lifecycle.nodes[name] = step
         if setup_event:
-            setup_event("setup-job", name, description, dependencies)
+            setup_event("setup-job", name, None if hidden else description, dependencies)
 
         async def execute():
             await asyncio.gather(*(tasks[dep] for dep in dependencies))
@@ -516,6 +524,8 @@ async def schedule_setup(jobs, run, plan, drive, lifecycle, report):
                 raise
             finally:
                 if setup_event:
+                    if hidden and status:
+                        setup_event("setup-job", name, description, dependencies)
                     setup_event("setup-done", name, time.monotonic(), status)
             if status:
                 transcript = []
@@ -626,23 +636,15 @@ async def schedule_setup(jobs, run, plan, drive, lifecycle, report):
             command = partial(lifecycle.run_step, key, step, plan)
         submit(key, step["description"], command, *dependencies, step=step)
 
-    # Sealing the config can finish after an unrelated setup job. Model it
-    # as a non-display prerequisite so its mount dependencies are not lost.
-    if use_drive and setup_event:
-        setup_event("setup-job", "drive-seal", None, drive_tasks)
-        setup_event("setup-active", "drive-seal", time.monotonic())
     async def seal_drive():
         try:
-            await asyncio.gather(*(tasks[name] for name in drive_tasks))
             if drive.socket.exists():
                 await drive.rc("config/setpath", path="/dev/null")
         finally:
             drive.seal()
-        if setup_event:
-            setup_event("setup-done", "drive-seal", time.monotonic(), 0)
 
     if use_drive:
-        jobs.create_task(seal_drive())
+        submit("drive-seal", "Removing temporary Drive config…", seal_drive, *drive_tasks, hidden=True)
     elif drive:
         drive.seal()
 

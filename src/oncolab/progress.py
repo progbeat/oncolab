@@ -16,7 +16,7 @@ from time import monotonic
 from wcwidth import clip, width, wrap
 
 from .diagnostics import diagnostic_bytes_async
-from .duration import displayed_seconds, format_duration
+from .duration import format_duration
 
 ALLOCATING = "Creating Colab VM…"
 CHECKING_LOGIN = "Checking Colab sign-in…"
@@ -158,7 +158,7 @@ def format_row(row, label_width, columns, now, color, height=1):
     return [line]
 
 
-def completed_rows(rows, labels, color, *, show_path_total=False):
+def completed_rows(rows, labels, color):
     stream = sys.stderr
     if stream is None:
         return b""
@@ -174,13 +174,8 @@ def completed_rows(rows, labels, color, *, show_path_total=False):
             if tty:
                 columns = os.get_terminal_size(fd).columns or 80
     label_width = max(map(width, labels), default=1)
-    lines = [line for row in rows for line in format_row(row, label_width, columns, 0, color and tty)]
-    if show_path_total:
-        seconds = sum(displayed_seconds(end - start) for _, _, start, end, _ in rows[1:])
-        detail = f" total · {seconds:.1f}s in listed steps"
-        if width(lines[0]) + width(detail) <= columns:
-            lines[0] += detail
-    return "".join(line + newline for line in lines).encode()
+    return "".join(line + newline for row in rows
+                   for line in format_row(row, label_width, columns, 0, color and tty)).encode()
 
 
 class LiveDisplay:
@@ -319,9 +314,8 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
             # A ready service may fail before handoff. Publish only new outcomes.
             rows = [row for row in timeline.rows(True) if row not in published]
             if rows:
-                show_path_total = setup_started is not None and timeline.status == 0 and not published and len(rows) > 1
                 published.update(rows)
-                await diagnostic_bytes_async(completed_rows(rows, labels, color, show_path_total=show_path_total))
+                await diagnostic_bytes_async(completed_rows(rows, labels, color))
 
     def end_setup(status, *, require_remote_start=False):
         if (timeline is not None and setup_started is not None and timeline.finished is None
