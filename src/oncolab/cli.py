@@ -693,6 +693,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                         await finish_connect(True, when)
                     run.begin_setup(when)
                     serving = asyncio.create_task(serve_plan(listener, config, attempted, claimed, run))
+                    await asyncio.wait((session, serving), return_when=asyncio.FIRST_COMPLETED)
+                    if not session.done() and not attempted.is_set():
+                        serving.result()  # SSH is still waiting for the plan.
                 status, log = await session
                 if not attempted.is_set() and status in (-SIGINT, 130):
                     raise KeyboardInterrupt

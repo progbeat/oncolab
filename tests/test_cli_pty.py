@@ -234,6 +234,21 @@ raise SystemExit(asyncio.run(run()))
                    TERM="xterm-256color", XDG_CONFIG_HOME=str(root), **fake_runtime(root))
         return oncolab, env
 
+    async def test_plan_accept_failure_stops_ssh_and_releases_vm(self):
+        launcher = """
+import asyncio, errno, os
+from unittest.mock import patch
+from oncolab.cli import main
+with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(errno.EMFILE, os.strerror(errno.EMFILE))):
+    raise SystemExit(main())
+"""
+        with self.launch_fixture() as (root, _, env):
+            env["TEST_RELEASE_MARKER"] = str(root / "released")
+            result = await run_command([sys.executable, "-c", launcher, "--", "true"], env=env, timeout=5)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(os.strerror(errno.EMFILE).encode(), result.stderr)
+            self.assertTrue((root / "released").exists())
+
     async def test_installed_cli_preserves_piped_stdin(self):
         with self.launch_fixture() as (_, oncolab, env):
             data = b"payload stdin\n"
