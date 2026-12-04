@@ -4,6 +4,7 @@ Authentication, allocation identity, HTTP retries, and release requests belong h
 The caller decides when to release a handed-off VM.
 """
 
+import errno
 import json
 import math
 import os
@@ -37,7 +38,7 @@ STOP_INVALID, STOP_AUTH, STOP_UNCONFIRMED = 20, 21, 24
 STOP_DETAILS = {
     STOP_INVALID: "Invalid release request",
     STOP_AUTH: "Could not load Colab credentials",
-    STOP_UNCONFIRMED: "Colab did not acknowledge the release request",
+    STOP_UNCONFIRMED: "Release was not confirmed",
 }
 
 
@@ -122,6 +123,20 @@ def credential_session(auth, authorized_session, refresh_error=(), transport_err
         # Lookup GETs can refresh and resend authentication just as colab
         # does. A write must never be implicitly replayed by the library.
         return session, authorized_session(session.credentials, max_refresh_attempts=0)
+    except Failure:
+        raise
+    except Exception as exc:
+        # Auth exceptions may contain credential material. Only use typed fields.
+        detail = type(exc).__name__
+        if isinstance(exc, json.JSONDecodeError):
+            detail += f" at line {exc.lineno}, column {exc.colno}"
+        elif isinstance(exc, UnicodeDecodeError):
+            detail += f" at byte {exc.start}"
+        elif isinstance(exc, OSError) and isinstance(exc.errno, int) and exc.errno in errno.errorcode:
+            detail += f": [Errno {exc.errno}] {os.strerror(exc.errno)}"
+        failure = Failure(f"Colab CLI authentication: {detail}. "
+                          "Run 'colab sessions' for the Colab CLI diagnostic.")
+        raise failure.with_traceback(exc.__traceback__) from None
     finally:
         auth._run_remote_flow = original
         if refresh is not None:
@@ -370,6 +385,10 @@ def valid_endpoint(value):
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value)
 
 
+def check_vm(endpoint):
+    return f"Check whether VM {endpoint!r} is still active in Colab."
+
+
 def save_session(store, name, result, allocation):
     info = result.get("runtimeProxyInfo")
     if not isinstance(info, dict):
@@ -468,7 +487,7 @@ def main(diagnostic=None):
             try:
                 uncertain = backend.cleanup()
             except Exception as exc:
-                uncertain = f"Colab did not acknowledge the release request for VM {backend.endpoint!r}."
+                uncertain = check_vm(backend.endpoint) if backend.endpoint else "Colab did not confirm a VM ID."
                 if isinstance(exc, Failure):
                     uncertain += f" {exc}"
                 debug_error(exc)

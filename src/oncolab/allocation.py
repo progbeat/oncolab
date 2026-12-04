@@ -29,6 +29,7 @@ from .progress import CHECKING_LOGIN, progress_async
 
 CHECK = "Colab did not confirm the VM ID; no identified VM could be stopped."
 CANCEL_GRACE = 11
+DIAGNOSTIC_LIMIT = 16_384
 
 
 class AllocationError(Exception):
@@ -91,8 +92,8 @@ def diagnostic_batch(messages):
     batch = bytearray()
     for message in messages:
         data = message.encode(encoding, "replace")
-        batch.extend(data[:511] + b"\n")
-        if len(batch) >= 16_384:
+        batch.extend(data[:DIAGNOSTIC_LIMIT - len(batch) - 1] + b"\n")
+        if len(batch) == DIAGNOSTIC_LIMIT:
             break
     return bytes(batch)
 
@@ -142,8 +143,8 @@ async def launch(argv, label, diagnostics, *, debug, budget):
             if proc.returncode != 0:
                 # Show the worker diagnostic for an expected failure. Other exits may contain third-party tracebacks.
                 end = error_stream.seek(0, os.SEEK_END)
-                error_stream.seek(max(0, end - 16_384))
-                text = error_stream.read(16_384).decode(errors="replace")
+                error_stream.seek(max(0, end - DIAGNOSTIC_LIMIT))
+                text = error_stream.read(DIAGNOSTIC_LIMIT).decode(errors="replace")
                 if proc.returncode in (ALLOCATION_FAILED, 130) and text:
                     diagnostics.extend(text.splitlines())
                 elif debug:

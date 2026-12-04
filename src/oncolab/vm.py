@@ -7,7 +7,7 @@ from contextlib import suppress
 from importlib.resources import files
 
 from .allocation import AllocationError, colab_python, write_diagnostic_async
-from .allocation_worker import STOP_DETAILS, valid_endpoint
+from .allocation_worker import STOP_DETAILS, check_vm, valid_endpoint
 from .diagnostics import outcome
 from .processes import stderr_tail
 
@@ -73,7 +73,7 @@ class VMSession:
                 detail = f"Worker status {status}"
                 if reason := STOP_DETAILS.get(status):
                     detail += f": {reason}"
-        message = f"Colab did not acknowledge the release request for VM {self.endpoint!r}."
+        message = check_vm(self.endpoint)
         if detail:
             message += f"\n  {detail}"
         await write_diagnostic_async(outcome("VM release unconfirmed", message, color=self.color))

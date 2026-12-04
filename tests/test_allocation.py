@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import io
 import json
 import os
@@ -463,13 +464,27 @@ with patch.object(worker, "connect", return_value=(None, None)), patch.object(wo
         self.assertIn("HTTP 403 Forbidden", stderr.getvalue())
 
     def test_invalid_oauth_config_reports_release_auth_failure(self):
-        for exc in (json.JSONDecodeError("invalid JSON", "", 0),
-                    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte")):
+        for exc, location in ((json.JSONDecodeError("private-fixture", "{}", 1), "line 1, column 2"),
+                              (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "private-fixture"), "byte 0"),
+                              (IsADirectoryError(errno.EISDIR, "private-fixture"), os.strerror(errno.EISDIR))):
+            def read_credentials():
+                raise exc
+            auth = SimpleNamespace(_run_remote_flow=Mock(), get_credentials=read_credentials)
+            report = io.StringIO()
             with (self.subTest(type=type(exc).__name__),
-                  patch.object(worker, "connect", side_effect=exc),
+                  patch.object(worker, "connect", side_effect=lambda: worker.credential_session(auth, Mock())),
                   patch.object(worker, "Allocation") as allocator):
-                self.assertEqual(worker.stop_owned_vm("own-vm"), worker.STOP_AUTH)
+                self.assertEqual(worker.stop_owned_vm("own-vm", report), worker.STOP_AUTH)
+                self.assertIn(location, report.getvalue())
+                self.assertNotIn("private-fixture", report.getvalue())
                 allocator.assert_not_called()
+            debug = io.StringIO()
+            with (patch.object(worker, "connect", side_effect=lambda: worker.credential_session(auth, Mock())),
+                  patch.object(sys, "argv", ["worker", "sessions", "vm", "NONE", "DEFAULT", "0", "1", "1", "5", "0"]),
+                  patch.object(worker, "emit")):
+                self.assertEqual(worker.main(debug), worker.ALLOCATION_FAILED)
+            self.assertIn("in read_credentials", debug.getvalue())
+            self.assertNotIn("private-fixture", debug.getvalue())
 
     def test_stop_retries_transient_auth_failure(self):
         backend = Mock()
@@ -503,7 +518,7 @@ with patch.object(worker, "connect", return_value=(None, None)), patch.object(wo
 
     def test_inaccessible_session_store_preserves_save_error_and_releases_vm(self):
         with tempfile.TemporaryDirectory() as tmp:
-            missing = Path(tmp) / "missing" / "sessions.json"
+            missing = Path(tmp, *(["missing-" * 20] * 4), "sessions.json")
             info = dict(url="https://test.colab.dev/", token="proxy-fixture", tokenExpiresInSeconds=3600)
             diagnostic = io.StringIO()
             backend = worker.Allocation(None, "NONE", "DEFAULT", False)
@@ -514,12 +529,13 @@ with patch.object(worker, "connect", return_value=(None, None)), patch.object(wo
                   patch.object(os, "stat", side_effect=PermissionError(13, "Permission denied", str(missing))),
                   patch.object(backend, "cleanup", side_effect=worker.Failure("HTTP 403 Forbidden")) as cleanup):
                 self.assertEqual(worker.main(diagnostic), worker.ALLOCATION_FAILED)
-            self.assertIn("[Could not save Colab session]", diagnostic.getvalue())
-            self.assertIn("[VM release unconfirmed]", diagnostic.getvalue())
-            self.assertIn("HTTP 403 Forbidden", diagnostic.getvalue())
-            self.assertIn(str(missing.with_suffix(".tmp")), diagnostic.getvalue())
-            self.assertIn("[Errno 2]", diagnostic.getvalue())
-            self.assertNotIn("proxy-fixture", diagnostic.getvalue())
+            output = allocation.diagnostic_batch(diagnostic.getvalue().splitlines()).decode()
+            self.assertIn("[Could not save Colab session]", output)
+            self.assertIn("[VM release unconfirmed]", output)
+            self.assertIn("HTTP 403 Forbidden", output)
+            self.assertIn(str(missing.with_suffix(".tmp")), output)
+            self.assertIn("[Errno 2]", output)
+            self.assertNotIn("proxy-fixture", output)
             cleanup.assert_called_once()
 
     def test_sigint_at_successful_handoff_releases_vm(self):
