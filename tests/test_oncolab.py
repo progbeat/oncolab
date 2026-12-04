@@ -1007,14 +1007,16 @@ target = "/mnt/work"
             with (self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp,
                   patch.object(cli, "run_allocator", allocate), patch.object(cli, "call_with_upload", wait), patch("shutil.which", return_value="rclone"),
                   patch.object(asyncio, "create_subprocess_exec", fail), patch("sys.stderr", new_callable=io.StringIO) as stderr):
+                source = Path(tmp, *(["long-path-" * 10] * 6))
+                source.mkdir(parents=True)
                 setup = {name: {"needs": [], "description": name} for name in ("one", "two")}
                 status = await cli.execute_async(args, ["true"], {"setup": setup},
                     None, None, (), {}, False, False, Path(tmp) / "store",
-                    volumes={name: {"source": tmp, "target": "/mnt/" + name, "read_only": True}
+                    volumes={name: {"source": str(source), "target": "/mnt/" + name, "read_only": True}
                              for name in ("one", "two")})
             self.assertEqual(status, 1)
             errors = [line for line in stderr.getvalue().splitlines() if line.startswith("[")]
-            self.assertCountEqual(errors, [f"[Local volume setup failed] {name!r} ({tmp!r}): export unavailable"
+            self.assertCountEqual(errors, [f"[Local volume setup failed] {name!r} ({str(source)!r}): export unavailable"
                                            for name in ("one", "two")])
             self.assertNotIn("[cancelled]", stderr.getvalue())
             failures = [line.strip() for line in stderr.getvalue().splitlines() if "✗" in line]

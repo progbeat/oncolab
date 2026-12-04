@@ -74,8 +74,7 @@ def colab_python():
 
 
 def diagnostic_line(message, stream, end):
-    data = (message + end).encode(getattr(stream, "encoding", None) or "utf-8", "replace")
-    return data if len(data) <= 512 else data[:511] + b"\n"
+    return (message + end).encode(getattr(stream, "encoding", None) or "utf-8", "replace")
 
 
 def write_diagnostic(message, *, stream=None, end="\n"):
