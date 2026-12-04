@@ -22,24 +22,39 @@ class OutputTail:
         return self.data.decode(errors="replace").strip()
 
 
-class CommandStreams(asyncio.subprocess.SubprocessStreamProtocol):
+class CommandStreams(asyncio.SubprocessProtocol):
+    def __init__(self, tail):
+        self.tail = tail
+        self.stdout, self.stderr = bytearray(), bytearray()
+        self.closed = asyncio.get_running_loop().create_future()
+        self.pipe_error = None
+        self.transport = None
+
+    def connection_made(self, transport):
+        self.transport = transport
+        # command_result has no input to write to a requested stdin pipe.
+        if (stdin := transport.get_pipe_transport(0)) is not None:
+            stdin.close()
+
+    def pipe_data_received(self, fd, data):
+        if self.tail is not None:
+            self.tail.write(data)
+        else:
+            (self.stdout if fd == 1 else self.stderr).extend(data)
+
+    def pipe_connection_lost(self, fd, exc):
+        if exc is not None:
+            self.pipe_error = exc
+
     def process_exited(self):
         # A failed setup shell can leave children holding its captured output.
-        # Terminate that group at shell exit, while the pipes are still draining.
-        if self._transport.get_returncode():
+        if self.transport.get_returncode():
             with suppress(ProcessLookupError):
-                os.killpg(self._transport.get_pid(), SIGKILL)
-        super().process_exited()
+                os.killpg(self.transport.get_pid(), SIGKILL)
 
-
-async def open_process(*argv, stream_protocol=asyncio.subprocess.SubprocessStreamProtocol, **options):
-    """Return the asyncio process and the transport that owns its pipes."""
-    loop = asyncio.get_running_loop()
-    transport, protocol = await loop.subprocess_exec(
-        lambda: stream_protocol(limit=64 * 1024, loop=loop),
-        *argv, **options,
-    )
-    return transport, asyncio.subprocess.Process(transport, protocol, loop)
+    def connection_lost(self, exc):
+        # Normal completion includes EOF from successful commands' descendants.
+        self.closed.set_result(self.pipe_error or exc)
 
 
 async def finish_spawn(awaitable, own):
@@ -56,43 +71,39 @@ async def finish_spawn(awaitable, own):
 
 
 async def command_result(argv, env=None, stdin=asyncio.subprocess.DEVNULL, *, timeout=None, tail=None):
-    # Own the capture transports so cancellation does not wait for EOF
-    # from an escaped descendant that inherited the command's output.
-    proc = transport = None
-
-    def own(channel):
-        nonlocal transport, proc
-        transport, proc = channel
-
+    streams = CommandStreams(tail)
+    spawn = asyncio.create_task(asyncio.get_running_loop().subprocess_exec(
+        lambda: streams, *argv, env=env, stdin=stdin, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE if tail is None else asyncio.subprocess.STDOUT, start_new_session=True))
     try:
-        await finish_spawn(open_process(
-            *argv, env=env, stdin=stdin, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE if tail is None else asyncio.subprocess.STDOUT, start_new_session=True,
-            stream_protocol=CommandStreams), own)
+        await asyncio.shield(spawn)
         async with asyncio.timeout(timeout):
-            if tail is None:
-                stdout, stderr = await proc.communicate()
-            else:
-                while data := await proc.stdout.read(65536):
-                    tail.write(data)
-                await proc.wait()
-                stdout = stderr = None
-    except (asyncio.CancelledError, OSError):  # Includes TimeoutError.
-        if proc is None:
-            raise
-        for fd in (1, 2):
-            if (pipe := transport.get_pipe_transport(fd)) is not None:
-                pipe.close()
-        for number in (SIGTERM, SIGKILL):
-            try:
-                os.killpg(proc.pid, number)
-            except ProcessLookupError:
-                pass
-            if number == SIGTERM:
-                await asyncio.sleep(.1)
-        await proc.wait()
+            if error := await asyncio.shield(streams.closed):
+                raise error
+    except (asyncio.CancelledError, OSError):
+        # Acquire a concurrently starting child before delivering cancellation.
+        with suppress(OSError):
+            await spawn
+        transport = streams.transport
+        if transport is not None:
+            for fd in (1, 2):
+                if (pipe := transport.get_pipe_transport(fd)) is not None:
+                    pipe.close()
+            for number in (SIGTERM, SIGKILL):
+                try:
+                    os.killpg(transport.get_pid(), number)
+                except ProcessLookupError:
+                    pass
+                if number == SIGTERM:
+                    await asyncio.sleep(.1)
+            await streams.closed
         raise
-    return ProcessResult(argv, proc.returncode, stdout, stderr)
+    finally:
+        if streams.transport is not None:
+            streams.transport.close()
+    status = streams.transport.get_returncode()
+    return ProcessResult(argv, status, None if tail is not None else bytes(streams.stdout),
+                         None if tail is not None else bytes(streams.stderr))
 
 
 async def run_until_signal(work):

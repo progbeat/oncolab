@@ -931,36 +931,55 @@ target = "/mnt/work"
                         stop.assert_not_awaited()
 
     async def test_copy_failure_racing_with_ssh_exit_keeps_remote_shutdown_handoff(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            vm = cli.VMSession(Path(tmp) / "store", False)
-            vm.endpoint = "fixture-vm"
-            ssh = await asyncio.create_subprocess_exec("sh", "-c", "read -r line; exit 7", stdin=asyncio.subprocess.PIPE)
-            wait_for_exit = ssh.wait
+        for ssh_status, at_close in ((0, False), (7, False), (0, True)):
+            with self.subTest(ssh_status=ssh_status, at_close=at_close), tempfile.TemporaryDirectory() as tmp:
+                vm = cli.VMSession(Path(tmp) / "store", False)
+                vm.endpoint = "fixture-vm"
+                source = Path(tmp) / "input"
+                source.touch()
+                config = {"setup": {"service": {"description": "Service", "start": ["cat"], "needs": []}},
+                          "mounts": {}, "workdir": "/"}
+                ssh = await asyncio.create_subprocess_exec(
+                    "sh", "-c", 'read -r line; exit "$1"', "sh", str(ssh_status), stdin=asyncio.subprocess.PIPE)
+                wait_for_exit = ssh.wait
 
-            async def finished_ssh(argv, transfer, **kwargs):
-                await ssh_plan(argv)
-                async def wait():
-                    transfer.set_result("input disappeared")
-                    try:
-                        await wait_for_exit()
-                    finally:
-                        # SSH exits while the launcher releases its wait task.
+                async def finished_ssh(argv, transfer, **kwargs):
+                    await ssh_plan(argv)
+                    if at_close:
                         ssh.stdin.close()
-                        await wait_for_exit()
+                        return await wait_for_exit()
 
-                with patch.object(ssh, "wait", wait):
-                    return await cli.wait_with_upload(ssh, transfer, **kwargs)
+                    async def wait():
+                        transfer.set_result("input disappeared")
+                        try:
+                            await wait_for_exit()
+                        finally:
+                            # SSH exits while the launcher releases its wait task.
+                            ssh.stdin.close()
+                            await wait_for_exit()
 
-            with (patch.object(cli, "call_with_upload", side_effect=finished_ssh),
-                  patch("sys.stderr", new_callable=io.StringIO) as stderr,
-                  patch("oncolab.vm.stop_vm", return_value=0) as stop):
-                status = await cli.run_session("vm", {"setup": {}, "mounts": {}, "workdir": "/"},
-                                               None, None, ["true"], False, False, False, Event(),
-                                               copies=[(Path(tmp) / "input", "/data")], vm=vm)
-                await vm.finish()
-            self.assertEqual(status, 7)
-            self.assertIn("[Copy failed] input disappeared", stderr.getvalue())
-            stop.assert_not_awaited()
+                    with patch.object(ssh, "wait", wait):
+                        return await cli.wait_with_upload(ssh, transfer, **kwargs)
+
+                close = cli.FileTransfers.close
+
+                async def close_transfers(transfers):
+                    if at_close:
+                        transfers.fail(OSError("input disappeared"))
+                    await close(transfers)
+
+                with (patch.object(cli.FileTransfers, "close", close_transfers),
+                      patch.object(cli, "call_with_upload", side_effect=finished_ssh),
+                      patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                      patch.object(vm, "finish", wraps=vm.finish) as finish,
+                      patch("oncolab.vm.stop_vm", return_value=0) as stop):
+                    status = await cli.run_session("vm", config, None, None, ["true"], False, False, False, Event(),
+                                                   task_copies={"service": [(source, "-", None)]}, vm=vm)
+                    finish.assert_called_once_with(ssh_status)
+                    await vm.stopping
+                self.assertEqual(status, ssh_status or 1)
+                self.assertEqual(stderr.getvalue().count("[Copy failed] input disappeared"), 1)
+                stop.assert_not_awaited()
 
     def test_disconnect_stops_original_vm_without_replaying_command(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -11,8 +11,9 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import sys
-from asyncio.subprocess import DEVNULL, PIPE
+from asyncio.subprocess import DEVNULL
 from contextlib import suppress
 from functools import partial
 from importlib.resources import files
@@ -24,7 +25,6 @@ from time import monotonic
 from .diagnostics import diagnostic_bytes, diagnostic_bytes_async, outcome, safe_subprocess_details
 from .allocation_worker import ALLOCATION_FAILED
 from .duration import format_duration
-from .processes import open_process
 from .progress import CHECKING_LOGIN, progress_async
 
 CHECK = "Colab did not confirm the VM ID; no identified VM could be stopped."
@@ -107,27 +107,30 @@ async def write_diagnostics_async(messages):
 
 
 async def launch(argv, label, diagnostics, *, debug, budget):
-    with TemporaryFile() as error_stream:
-        spawn = asyncio.create_task(open_process(
-            *argv, stdin=DEVNULL, stdout=PIPE, stderr=error_stream, start_new_session=True))
+    events, output = socket.socketpair()
+    with events, output, TemporaryFile() as error_stream:
+        events.setblocking(False)
+        read = partial(asyncio.get_running_loop().sock_recv, events, 4096)
+        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+            *argv, stdin=DEVNULL, stdout=output, stderr=error_stream, start_new_session=True))
         interrupted = False
         try:
-            transport, proc = await asyncio.shield(spawn)
+            proc = await asyncio.shield(spawn)
         except asyncio.CancelledError:
             # The worker can already have made a request. Acquire its
             # subprocess before delivering the cooperative cancellation.
-            transport, proc = await spawn
+            proc = await spawn
             interrupted = True
+        output.close()
 
         async def abort():
-            # Closing our pipes cannot wait for EOF from an inherited descriptor.
+            # Reaping the worker is independent of descendants holding its stdout.
             with suppress(ProcessLookupError):
                 os.killpg(proc.pid, SIGKILL)
-            transport.close()
             await proc.wait()
 
         try:
-            return await supervise(proc, label, diagnostics, abort, budget=budget,
+            return await supervise(proc, read, label, diagnostics, abort, budget=budget,
                                    interrupted=interrupted)
         finally:
             if proc.returncode is None:
@@ -135,11 +138,13 @@ async def launch(argv, label, diagnostics, *, debug, budget):
                 with suppress(ProcessLookupError):
                     proc.send_signal(SIGINT)
                 try:
-                    await asyncio.wait_for(proc.communicate(), timeout=CANCEL_GRACE)
+                    async with asyncio.timeout(CANCEL_GRACE):
+                        while await read():
+                            pass
+                        await proc.wait()
                 except TimeoutError:
                     await abort()
                     diagnostics.append(("VM status unconfirmed", CHECK))
-            transport.close()
             if proc.returncode != 0:
                 # Show the worker diagnostic for an expected failure. Other exits may contain third-party tracebacks.
                 end = error_stream.seek(0, os.SEEK_END)
@@ -151,13 +156,13 @@ async def launch(argv, label, diagnostics, *, debug, budget):
                     diagnostics.extend(safe_subprocess_details(text))
 
 
-async def supervise(proc, label, diagnostics, abort, *, budget, interrupted=False):
+async def supervise(proc, read, label, diagnostics, abort, *, budget, interrupted=False):
     loop = asyncio.get_running_loop()
     data = b""
 
     async def read_events(timeout=None):
         nonlocal data
-        while block := await proc.stdout.read(4096):
+        while block := await read():
             data += block
             while b"\n" in data:
                 line, data = data.split(b"\n", 1)

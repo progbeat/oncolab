@@ -131,7 +131,6 @@ async def call_with_upload(argv, transfer=None, *, on_interrupt=None):
 
 
 async def wait_with_upload(process, transfer, on_interrupt=None):
-    copy_failure = None
     try:
         if transfer is None:
             return await process.wait()
@@ -140,7 +139,6 @@ async def wait_with_upload(process, transfer, on_interrupt=None):
             await asyncio.wait((finished, transfer), return_when=asyncio.FIRST_COMPLETED)
             if not transfer.done():
                 return finished.result()
-            copy_failure = transfer.result()
         finally:
             finished.cancel()
             await asyncio.gather(finished, return_exceptions=True)
@@ -151,8 +149,6 @@ async def wait_with_upload(process, transfer, on_interrupt=None):
             if on_interrupt:
                 on_interrupt()
             await stop_process(process, grace=1)
-        if copy_failure is not None:
-            await write_diagnostic_async(outcome("Copy failed", copy_failure))
 
 
 def ssh_outcome(status, log_path, on_final_ssh_exit=None):
@@ -585,7 +581,11 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         if transfers.sources:
             local_socket = f"{tmp}/copies.sock"
             await transfers.start(local_socket)
-            resources.push_async_callback(transfers.close)
+            async def close_transfers():
+                await transfers.close()
+                if transfers.failure.done():
+                    await write_diagnostic_async(outcome("Copy failed", transfers.failure.result()))
+            resources.push_async_callback(close_transfers)
             connect_options.extend(("-R", f"{remote_prefix}-copies.sock:{local_socket}"))
         local_socket = f"{tmp}/plan.sock"
         plan_socket = remote_prefix + "-plan.sock"
@@ -679,7 +679,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     if not session.done() and not attempted.is_set():
                         serving.result()  # SSH is still waiting for the plan.
                 status, log = await session
-                if status is None:  # The launcher stopped SSH for a reported copy failure.
+                if status is None:  # The launcher stopped SSH for a copy failure.
                     run.end_setup(1)
                     return 1
                 if not attempted.is_set():
@@ -703,8 +703,8 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     run.end_setup(status)
                     await run.finish_display()
                     await SSHFailure(status, log).report()
-                elif status:
-                    run.end_setup(status)
+                elif status or transfers.failure.done():
+                    run.end_setup(status or 1)
                 return status
             finally:
                 pending = [session] + ([serving] if serving else [])
@@ -712,7 +712,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
 
-        return await progress_async(launch, bool(channels), color, labels=labels, setup=True, timings=timings)
+        status = await progress_async(launch, bool(channels), color, labels=labels, setup=True, timings=timings)
+    # All local producers have stopped. VM ownership used the original SSH status.
+    return status or int(transfers.failure.done())
 
 
 class SSHFailure(Exception):

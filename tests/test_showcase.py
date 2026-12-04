@@ -10,6 +10,8 @@ from pathlib import Path
 from signal import SIGKILL
 from unittest.mock import patch
 
+from process_fixture import run_command, wait_file
+
 from oncolab import cli, remote
 from oncolab.progress import progress_async
 from oncolab.transfers import FileTransfers
@@ -109,10 +111,9 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
             with patch.object(asyncio.get_running_loop(), "sock_accept", side_effect=OSError("Too many open files")):
                 await transfers.start(Path(tmp) / "copies.sock")
                 self.addAsyncCleanup(transfers.close)
-                with patch.object(cli, "write_diagnostic_async") as diagnostic:
-                    status = await asyncio.wait_for(cli.call_with_upload(["sleep", "30"], transfers.failure), 1)
+                status = await asyncio.wait_for(cli.call_with_upload(["sleep", "30"], transfers.failure), 1)
                 self.assertIsNone(status)
-                self.assertIn("Too many open files", diagnostic.call_args.args[0])
+                self.assertIn("Too many open files", transfers.failure.result())
 
     async def test_session_close_releases_a_pending_file_request(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -337,27 +338,25 @@ pending.write_text(str(child.pid))
 pending.rename(sys.argv[1])
 time.sleep(20)
 """, str(pid_file)]
-            run = asyncio.create_task(remote.command_result(command, os.environ))
-
-            async def started():
-                while not pid_file.exists():
-                    await asyncio.sleep(.01)
-
-            try:
-                await asyncio.wait_for(started(), 2)
-                run.cancel()
-                done, _ = await asyncio.wait((run,), timeout=1)
-                self.assertIn(run, done)
-                self.assertTrue(run.cancelled())
-            finally:
-                if pid_file.exists():
+            for launch in (remote.command_result, run_command):
+                with self.subTest(launch=launch.__name__):
+                    pid_file.unlink(missing_ok=True)
+                    run = asyncio.create_task(launch(command))
                     try:
-                        os.kill(int(pid_file.read_text()), SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                if not run.done():
-                    run.cancel()
-                await asyncio.gather(run, return_exceptions=True)
+                        await wait_file(pid_file, timeout=2)
+                        run.cancel()
+                        done, _ = await asyncio.wait((run,), timeout=1)
+                        self.assertIn(run, done)
+                        self.assertTrue(run.cancelled())
+                    finally:
+                        if pid_file.exists():
+                            try:
+                                os.kill(int(pid_file.read_text()), SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        if not run.done():
+                            run.cancel()
+                        await asyncio.gather(run, return_exceptions=True)
 
 
     async def test_service_launch_failure_reports_actual_exec_error(self):

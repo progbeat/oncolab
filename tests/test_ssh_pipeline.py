@@ -31,6 +31,11 @@ def teardown_plan(directory, hook):
 
 
 class RemoteSSH(unittest.IsolatedAsyncioTestCase):
+    async def test_command_with_empty_stdin_pipe_receives_eof(self):
+        from oncolab.processes import command_result
+        result = await command_result(["cat"], stdin=asyncio.subprocess.PIPE, timeout=2)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+
     async def test_failed_command_releases_output_inherited_by_background_children(self):
         script = "sleep 15 & echo failed >&2; exit 7"
         for path in ("setup", "payload"):

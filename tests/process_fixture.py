@@ -4,6 +4,7 @@ import errno
 import pty
 import select
 import signal
+import socket
 import sys
 import termios
 import time
@@ -11,7 +12,7 @@ import os
 from asyncio.subprocess import PIPE
 from contextlib import asynccontextmanager, contextmanager, suppress
 
-from oncolab.processes import ProcessResult, open_process
+from oncolab.processes import ProcessResult
 
 
 async def wait_file(path, timeout=8):
@@ -69,13 +70,48 @@ def read_pty(fd, marker=None, timeout=3):
 
 
 @asynccontextmanager
+async def capture_output(target):
+    if target != PIPE:
+        yield target, None
+        return
+    reader, child_fd = socket.socketpair()
+    with reader, child_fd:
+        stream, owner = await asyncio.open_connection(sock=reader)
+        try:
+            yield child_fd, stream
+        finally:
+            owner.close()
+            await owner.wait_closed()
+
+
+class FixtureProcess:
+    def __init__(self, process, stdout, stderr):
+        self.process, self.stdout, self.stderr = process, stdout, stderr
+
+    def __getattr__(self, name):
+        return getattr(self.process, name)
+
+    async def communicate(self, input=None):
+        async def read(stream):
+            return await stream.read() if stream is not None else None
+        _, out, err = await asyncio.gather(self.process.communicate(input), read(self.stdout), read(self.stderr))
+        return out, err
+
+
+@asynccontextmanager
 async def running_process(argv, *, stdin=None, stdout=None, stderr=None, **options):
-    transport, child = await open_process(*argv, stdin=stdin, stdout=stdout, stderr=stderr, **options)
-    try:
-        yield child
-    finally:
-        transport.close()
-        await child.wait()
+    async with capture_output(stdout) as (out_fd, out), capture_output(stderr) as (err_fd, err):
+        child = await asyncio.create_subprocess_exec(*argv, stdin=stdin, stdout=out_fd, stderr=err_fd, **options)
+        for fd, stream in ((out_fd, out), (err_fd, err)):
+            if stream is not None:
+                fd.close()
+        try:
+            yield FixtureProcess(child, out, err)
+        finally:
+            if child.returncode is None:
+                with suppress(ProcessLookupError):
+                    child.kill()
+            await child.wait()
 
 
 async def run_command(argv, *, input=None, timeout=None, check=False, text=False,

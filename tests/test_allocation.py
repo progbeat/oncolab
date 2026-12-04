@@ -317,7 +317,7 @@ class Protocol(unittest.TestCase):
             seen = []
             label = allocation.AllocationLabel(lambda: seen.append(label.state[:2]))
             proc = SimpleNamespace(stdout=stream, wait=unittest.mock.AsyncMock(return_value=0))
-            await allocation.supervise(proc, label, [], Mock(), budget=5)
+            await allocation.supervise(proc, stream.read, label, [], Mock(), budget=5)
             self.assertEqual(seen, [("Waiting to retry…", "503 unavailable"), ("Creating Colab VM…", "")])
 
         asyncio.run(run())
@@ -357,7 +357,7 @@ class Protocol(unittest.TestCase):
                 wait=unittest.mock.AsyncMock(return_value=130),
             )
             cleanup = asyncio.create_task(allocation.supervise(
-                proc, allocation.AllocationLabel(), [], Mock(), budget=0,
+                proc, proc.stdout.read, allocation.AllocationLabel(), [], Mock(), budget=0,
             ))
             async with asyncio.timeout(2):
                 await interrupted.wait()

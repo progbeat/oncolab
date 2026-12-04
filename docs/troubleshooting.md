@@ -27,6 +27,23 @@ in your usual SSH configuration works for other hosts. Enter a key passphrase
 in the terminal when prompted. If you pin host keys, verify the VM's key
 independently before updating your known-hosts file.
 
+### VM creation fails or SSH closes before the command starts
+
+Try creating a separate CPU VM and connecting with the official Colab CLI.
+This command stops the test VM when the check finishes.
+
+```sh
+(
+  name="oncolab-check-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')" || exit
+  trap 'colab stop -s "$name"' EXIT
+  colab new -s "$name" && colab ssh -s "$name" -- echo ok
+)
+```
+
+If the official CLI also fails, use its diagnostic before changing your
+Oncolab profile or SSH keys. If it prints `ok`, compare the identity used
+by each launcher.
+
 ### Setup seems slow or an expected command never starts
 
 To time preparation, keep the same profile and setup options and replace
