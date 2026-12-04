@@ -1,6 +1,6 @@
 # In this profile's directory, run rclone --config ./rclone-colab.conf config.
 # Add only the remotes needed on Colab: oncolab sends the entire selected file.
-# Set your Google Drive remote and folder, then run:
+# Set your remote and folder below. From the checkout:
 # oncolab --config examples/work.toml -- ls /mnt/work
 
 [rclone]

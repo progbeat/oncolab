@@ -1,82 +1,59 @@
 # oncolab
 
-[![CI: passing](https://img.shields.io/github/actions/workflow/status/progbeat/oncolab/tests.yml?branch=master&event=push&label=CI)](https://github.com/progbeat/oncolab/actions/workflows/tests.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/progbeat/oncolab/tests.yml?branch=master&event=push&label=CI)](https://github.com/progbeat/oncolab/actions/workflows/tests.yml)
 [![Latest release](https://img.shields.io/github/v/release/progbeat/oncolab)](https://github.com/progbeat/oncolab/releases/latest)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue)](https://github.com/progbeat/oncolab/blob/master/pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/progbeat/oncolab/blob/master/LICENSE)
 
-Run a command on a fresh Google Colab VM from your terminal. No notebook needed.
-Use a GPU for a script, open a remote shell, or preview a remote server on localhost.
-oncolab creates the VM and runs setup before your command. When the remote
-command exits, the VM schedules its own shutdown and SSH returns the exit
-status. If SSH fails or the local launch is interrupted, oncolab requests
-release directly from Colab. Once setup may have started, the launch is
-never replayed.
+Run a terminal command on a fresh Google Colab VM and get its exit status.
+The VM schedules shutdown when the command exits. Save results you need to keep on
+a mounted drive or in a local directory mounted with `-v`.
 
-[Quick start](https://github.com/progbeat/oncolab/blob/master/README.md#quick-start) · [Run a command](https://github.com/progbeat/oncolab/blob/master/README.md#run-a-command) · [Configure the VM](https://github.com/progbeat/oncolab/blob/master/README.md#configure-the-vm)
-
-![Live T4 run: oncolab prepares Git, FUSE, and rclone in parallel, then nvidia-smi reports a Tesla T4.](https://raw.githubusercontent.com/progbeat/oncolab/demo-media/demo.webp)
-
-[Open the terminal demo](https://github.com/progbeat/oncolab/blob/demo-media/demo.webp)
+![Terminal demo of a script running on a Colab T4 GPU](https://raw.githubusercontent.com/progbeat/oncolab/demo-media/demo.webp)
 
 ## Quick start
 
-On macOS or Linux, you need [uv](https://docs.astral.sh/uv/), OpenSSH, and a Colab account.
+On macOS or Linux, install [uv](https://docs.astral.sh/uv/) and OpenSSH.
+You need a Colab account and a [supported SSH key](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#ssh).
 
-1. Install the official Colab CLI if needed: `uv tool install google-colab-cli`.
-2. Run `colab sessions` to sign in. Make sure you have a
-   [supported SSH key](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#ssh).
-3. Run your first command:
+```sh
+uv tool install google-colab-cli
+uv tool install oncolab
+colab sessions                  # sign in before the first run
+oncolab echo hello
+```
 
-   ```sh
-   uv tool install oncolab
-   oncolab echo hello
-   ```
-
-Expect `hello`. No profile or Drive mount is needed. Update with `uv tool upgrade oncolab`.
+A profile is optional. To upgrade, run `uv tool upgrade oncolab`.
 
 ## Run a command
 
 ```sh
 oncolab bash                              # open an interactive shell
-oncolab --gpu T4 nvidia-smi                # request a GPU, subject to availability
+oncolab --gpu T4 nvidia-smi               # request a T4 GPU
 oncolab --copy train.py python3 train.py  # send and run a local script
-oncolab --timings echo hello              # keep a breakdown of startup time
+oncolab --timings echo hello              # see which setup steps delayed launch
 ```
 
-Forward a port to preview a server from your browser:
+To open a VM service at `http://localhost:8000` on your computer, forward its
+port for the duration of the command.
 
 ```sh
 oncolab -p 8000:8000 -- python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
-Open `http://localhost:8000` while the command is running. That port is not public.
-The VM's disk is temporary. Save anything you want to keep before the command exits.
-
 ## Configure the VM
 
-Save a profile in `~/.config/oncolab/config.toml` or select one with `--config`.
+Save defaults in `~/.config/oncolab/config.toml`, or pass a file with `--config`.
 
-- [Set up tools before your command](https://github.com/progbeat/oncolab/blob/master/examples/setup.toml).
-- [Mount a Google Drive folder](https://github.com/progbeat/oncolab/blob/master/examples/work.toml).
-  The example selects a [dedicated rclone config](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#google-drive-mounts).
-  Create it beside the profile with `rclone --config ./rclone-colab.conf config`.
-  oncolab sends the **entire selected file** to the VM, including any other
-  remotes or credentials in it.
-- [Mount a local directory](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#local-volumes) with `-v`.
-- [Browse more profiles](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#examples)
-  for environment variables, multiple mounts, and custom setup.
+- [Run setup jobs in dependency order](https://github.com/progbeat/oncolab/blob/master/examples/setup.toml).
+- [Mount a Google Drive folder](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#google-drive-mounts). The VM receives the entire selected rclone config. Use a dedicated file containing only the remotes it needs.
+- [Mount a local directory](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#local-volumes) for inputs or results.
+- [Choose a sample profile](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#examples) for multiple mounts, environment variables, or a managed service.
 
 ## Troubleshooting
 
-- **Command not found:** run `uv tool update-shell` and reopen your terminal.
-- **Can't sign in:** run `colab sessions` to finish signing in.
-- **SSH authentication failed:** check your [SSH key](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#ssh).
-- **GPU unavailable:** try another model or omit `--gpu` to use a CPU VM.
-- **Setup failed or cleanup was unconfirmed:** see the relevant symptom in the guide below.
-
-[Full troubleshooting guide](https://github.com/progbeat/oncolab/blob/master/docs/troubleshooting.md) ·
+[Troubleshooting guide](https://github.com/progbeat/oncolab/blob/master/docs/troubleshooting.md) ·
 [Configuration reference](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md) ·
 [Development](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#development)
 
-[MIT license](https://github.com/progbeat/oncolab/blob/master/LICENSE) · Unofficial; not affiliated with Google.
+Unofficial project, independent of Google.

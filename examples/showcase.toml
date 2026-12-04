@@ -1,48 +1,20 @@
-# Feature showcase for the proposed oncolab configuration format.
-# The local files referenced here are example fixtures, not bundled inputs.
+# Supply the local input files beside this profile before running it.
 # Setup renders to the VM only. To publish to Drive, use the main command:
 # oncolab --config examples/showcase.toml -- bash -ec '
 #   mkdir -p "$COLAB_DRIVE/oncolab-example"
 #   cp -- .oncolab-example/public/index.html "$COLAB_DRIVE/oncolab-example/"
 # '
-#
-# Setup tasks run concurrently unless ordered by needs.
-# Declaration order has no effect on execution.
-# Within a task, copy completes before run or start,
-# except for files streamed into stdin.
-#
-# Commands specified as strings are executed through Bash (-e -o pipefail).
-# Arrays specify exact executable arguments without shell interpretation.
-# This applies to run, start, ready and teardown.
 
-# Relative VM paths and setup commands use workdir. Local copy sources
-# are relative to this profile; local CLI sources are relative to the caller.
 workdir = "/content"
-# LOCAL_PORT:REMOTE_PORT over SSH; binds to local loopback only.
-# Same as: oncolab -p 8080:8765 -- bash
+# Open http://localhost:8080 while the preview service is running.
 ports = ["8080:8765"]
 
-# Shared by setup and the command passed to oncolab.
 [env]
 COLAB_DRIVE = "/content/work"
 
+# Include only the remotes you want to send to the VM.
 [rclone]
 config = "./rclone-colab.conf"
-
-# -v / --volume LOCAL:TARGET[:ro|rw] is for local bind mounts only.
-# Mount sources use rclone's remote:path syntax:
-# oncolab --mount source=gdrive:work,target=/content/work -- bash
-#
-# If a mount is requested, oncolab automatically adds setup tasks to
-# install FUSE and rclone if needed, transfer the entire rclone config
-# to private RAM-backed storage, and start a managed daemon.
-# Omit rclone.config to use the local rclone default. Use a dedicated
-# file if the default contains credentials you do not want on the VM.
-#
-# Before the main command starts, oncolab redirects rclone's config
-# writes to /dev/null and removes the staged config and control socket.
-# During teardown, mounts are unmounted before stopping the daemon.
-# A failed unmount is reported; oncolab still requests VM release.
 
 [setup.work]
 description = "Mounting Google Drive…"
@@ -72,7 +44,6 @@ mkdir -- .oncolab-example/public
 
 [setup.render]
 description = "Rendering the document…"
-# Dependencies gate the entire task, including copy.
 needs = ["runtime"]
 copy = "source.md:.oncolab-example/source.md"
 run = '''
@@ -83,9 +54,6 @@ test -s .oncolab-example/public/index.html
 [setup.preview]
 description = "Starting the preview server…"
 needs = ["render"]
-# oncolab manages the process until session teardown.
-# ready is retried until it succeeds or times out; it is not an ongoing health check.
-# Dependent tasks and the main command wait for readiness.
 start = [
     "python3", "-m", "http.server", "8765",
     "--bind", "127.0.0.1",
@@ -95,6 +63,4 @@ ready = [
     "curl", "-fsS", "-o", "/dev/null",
     "http://127.0.0.1:8765/index.html",
 ]
-# On orderly exit, teardown runs before stopping the process and releasing
-# dependencies. Ctrl+C during setup does not guarantee teardown.
 teardown = "echo 'Stopping the preview server.' >&2"
