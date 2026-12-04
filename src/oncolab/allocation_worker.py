@@ -31,7 +31,7 @@ LOGIN = "No usable Colab credentials. Run 'colab sessions' in a terminal to sign
 
 
 # The worker runs as a standalone script in the Colab CLI environment.
-# Use fixed exit codes, not its stderr, to transport release diagnostics.
+# Only this worker writes to the private release diagnostic descriptor.
 # Leave 1 and 2 for interpreter and unhandled failures.
 STOP_INVALID, STOP_AUTH, STOP_UNCONFIRMED = 20, 21, 24
 STOP_DETAILS = {
@@ -392,40 +392,47 @@ def save_session(store, name, result, allocation):
     pending.replace(store)
 
 
-def stop_owned_vm(endpoint):
+def stop_owned_vm(endpoint, diagnostic=None):
     release_deadline = monotonic() + 13
     auth_deadline = release_deadline - 10
-    while True:
-        try:
-            session, writer = connect()
-            break
-        except Failure as exc:
-            delay = max(.25, exc.delay)
-            if not exc.retry or delay >= auth_deadline - monotonic():
-                return STOP_AUTH
-            sleep(delay)
-            if monotonic() >= auth_deadline:
-                return STOP_AUTH
-        except (OSError, ValueError):
-            return STOP_AUTH
-    backend = Allocation(session, "NONE", "DEFAULT", False, write_session=writer)
+    status = STOP_AUTH
     try:
+        while True:
+            try:
+                session, writer = connect()
+                break
+            except Failure as exc:
+                delay = max(.25, exc.delay)
+                if not exc.retry or delay >= auth_deadline - monotonic():
+                    raise
+                sleep(delay)
+                if monotonic() >= auth_deadline:
+                    raise
+        status = STOP_UNCONFIRMED
+        backend = Allocation(session, "NONE", "DEFAULT", False, write_session=writer)
         backend.stop(endpoint, timeout=min(10, max(0, release_deadline - monotonic())))
-    except (Failure, OSError):
-        return STOP_UNCONFIRMED
+    except Failure as exc:
+        if diagnostic is not None:
+            print(exc, file=diagnostic)
+        return status
+    except (OSError, ValueError):
+        return status
     return 0
 
 
 def main(diagnostic=None):
-    if len(sys.argv) == 3 and sys.argv[1] == "--stop":
-        endpoint = sys.argv[2]
+    if len(sys.argv) == 4 and sys.argv[1] == "--stop":
+        endpoint, fd = sys.argv[2:]
         if not valid_endpoint(endpoint):
             return STOP_INVALID
-        return stop_owned_vm(endpoint)
+        with os.fdopen(int(fd), "w") as report:
+            os.set_inheritable(report.fileno(), False)
+            return stop_owned_vm(endpoint, report)
     store, name, accelerator, variant, high_mem, attempts, debug, timeout, backoff = sys.argv[1:10]
     use_color = sys.argv[10:] == ["1"]
     backend = None
     status = ALLOCATION_FAILED
+    label = "VM creation failed"
     message = uncertain = None
     details = []
     def debug_error(exc):
@@ -436,8 +443,13 @@ def main(diagnostic=None):
     try:
         backend = Allocation(None, accelerator, variant, high_mem == "1", float(timeout), authenticate=connect)
         result = backend.run(int(attempts), float(backoff))
-        save_session(store, name, result, backend)
-        status = 0
+        label = "Could not save Colab session"
+        try:
+            save_session(store, name, result, backend)
+        except OSError as exc:
+            message = str(exc)
+        else:
+            status = 0
     except KeyboardInterrupt:
         status = 130
     except Failure as exc:
@@ -446,10 +458,10 @@ def main(diagnostic=None):
             message += f"; retry after {format_duration(exc.delay, round_up=True)}"
         debug_error(exc)
     except Exception as exc:
-        message = "Unexpected error while creating a Colab VM. Use --debug for details."
+        message = "Unexpected internal error. Use --debug for details."
         debug_error(exc)
     finally:
-        if backend and status and not Path(store).is_file():
+        if backend and status and not os.path.isfile(store):
             # Until handoff only this worker knows the allocation. Its parent
             # enforces the stop deadline even if Ctrl+C arrives during cleanup.
             previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -457,15 +469,17 @@ def main(diagnostic=None):
                 uncertain = backend.cleanup()
             except Exception as exc:
                 uncertain = f"Colab did not acknowledge the release request for VM {backend.endpoint!r}."
+                if isinstance(exc, Failure):
+                    uncertain += f" {exc}"
                 debug_error(exc)
             finally:
                 signal.signal(signal.SIGINT, previous)
-        if message and uncertain:
+        if uncertain and backend.endpoint:
+            details.insert(0, outcome("VM release unconfirmed", uncertain, color=use_color, terminal=use_color))
+        elif message and uncertain:
             label, message = "VM creation unconfirmed", f"{message.rstrip('.')}. {uncertain}"
         elif uncertain:
             label, message = "VM status unconfirmed", uncertain
-        else:
-            label = "VM creation failed"
         if message:
             print(outcome(label, message, color=use_color, terminal=use_color), file=diagnostic or sys.stderr)
         for line in details:

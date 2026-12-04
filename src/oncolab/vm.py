@@ -9,26 +9,26 @@ from importlib.resources import files
 from .allocation import AllocationError, colab_python, write_diagnostic_async
 from .allocation_worker import STOP_DETAILS, valid_endpoint
 from .diagnostics import outcome
-
-
-def release_command(endpoint):
-    script = str(files("oncolab").joinpath("allocation_worker.py"))
-    return [*colab_python(), "-I", script, "--stop", endpoint]
+from .processes import stderr_tail
 
 
 async def stop_vm(endpoint):
-    proc = await asyncio.create_subprocess_exec(
-        *release_command(endpoint), stdin=DEVNULL,
-        stdout=DEVNULL, stderr=DEVNULL, start_new_session=True,
-    )
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=14)
-    except (TimeoutError, asyncio.CancelledError):
-        with suppress(ProcessLookupError):
-            proc.kill()
-        await proc.wait()
-        raise
-    return proc.returncode
+    script = str(files("oncolab").joinpath("allocation_worker.py"))
+    with stderr_tail() as (fd, read_detail):
+        proc = await asyncio.create_subprocess_exec(
+            *colab_python(), "-I", script, "--stop", endpoint, str(fd), pass_fds=(fd,),
+            stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, start_new_session=True,
+        )
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=14)
+        except (TimeoutError, asyncio.CancelledError):
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+            raise
+        if proc.returncode and (detail := read_detail()):
+            raise AllocationError(detail)
+        return proc.returncode
 
 
 class VMSession:
@@ -47,13 +47,6 @@ class VMSession:
         except (OSError, ValueError, AttributeError, KeyError, TypeError):
             pass
 
-    async def report_unconfirmed(self, endpoint, detail):
-        await write_diagnostic_async(outcome(
-            "VM release unconfirmed", f"Colab did not acknowledge the release request for VM {endpoint!r}.",
-            color=self.color))
-        if self.debug:
-            await write_diagnostic_async(f"  {detail}")
-
     def finish(self, ssh_status=None):
         if self.stopping is None:
             self.stopping = asyncio.create_task(self.stop(ssh_status))
@@ -68,11 +61,19 @@ class VMSession:
             return
         try:
             status = await stop_vm(self.endpoint)
+        except TimeoutError:
+            detail = "Release worker timed out after 14 seconds."
         except (AllocationError, OSError) as exc:
-            detail = f"Could not start or wait for the release worker ({type(exc).__name__})"
+            detail = str(exc) or type(exc).__name__
         else:
             if status == 0:
                 return
-            reason = STOP_DETAILS.get(status, "Could not open the release worker" if status == 2 else "Unexpected worker exit")
-            detail = f"Worker status {status}: {reason}"
-        await self.report_unconfirmed(self.endpoint, detail)
+            detail = ""
+            if self.debug:
+                detail = f"Worker status {status}"
+                if reason := STOP_DETAILS.get(status):
+                    detail += f": {reason}"
+        message = f"Colab did not acknowledge the release request for VM {self.endpoint!r}."
+        if detail:
+            message += f"\n  {detail}"
+        await write_diagnostic_async(outcome("VM release unconfirmed", message, color=self.color))

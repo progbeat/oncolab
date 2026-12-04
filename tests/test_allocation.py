@@ -43,7 +43,7 @@ class Protocol(unittest.TestCase):
             auth = [sys.executable, "-c", f"import sys; print('private detail', file=sys.stderr); sys.exit({worker.STOP_AUTH})"]
             for command, detail in (
                 (auth, f"Worker status {worker.STOP_AUTH}: Could not load Colab credentials"),
-                ([sys.executable], "Worker status 2: Could not open the release worker"),
+                ([sys.executable], "Worker status 2"),
             ):
                 for debug in (False, True):
                     with (self.subTest(worker=detail, debug=debug), patch.object(vm, "files", return_value=Path(tmp)),
@@ -373,6 +373,7 @@ class Protocol(unittest.TestCase):
     def test_interrupt_during_failed_allocation_finishes_the_stop(self):
         backend = Mock(endpoint="own-vm")
         backend.run.return_value = {}  # Missing SSH details after allocation.
+        backend.stop.side_effect = worker.Failure("HTTP 403 Forbidden")
         def stop():
             signal.raise_signal(signal.SIGINT)
             backend.stop(backend.endpoint)
@@ -380,7 +381,9 @@ class Protocol(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             argv = ["worker", str(Path(tmp) / "store"), "vm", "NONE", "DEFAULT", "0", "1", "0", "2", "1"]
             with patch.object(worker, "Allocation", return_value=backend), patch.object(sys, "argv", argv):
-                worker.main(io.StringIO())
+                diagnostic = io.StringIO()
+                worker.main(diagnostic)
+                self.assertIn("HTTP 403 Forbidden", diagnostic.getvalue())
         backend.stop.assert_called_once_with("own-vm")
 
     def test_cancellation_cleanup_releases_only_the_matching_vm(self):
@@ -441,13 +444,23 @@ class Protocol(unittest.TestCase):
                 self.assertEqual([c.args for c in request.call_args_list], calls)
 
     def test_release_rejection_reports_unconfirmed_status(self):
-        backend = Mock()
-        backend.stop.side_effect = worker.Failure("HTTP 403")
-        with (patch.object(worker, "connect", return_value=(None, None)),
-              patch.object(worker, "Allocation", return_value=backend)):
-            self.assertEqual(worker.stop_owned_vm("own-vm"), worker.STOP_UNCONFIRMED)
-        backend.stop.assert_called_once()
-        self.assertEqual(backend.stop.call_args.args, ("own-vm",))
+        script = """
+import sys
+from unittest.mock import patch
+from oncolab import allocation_worker as worker
+sys.argv = sys.argv[2:]
+with patch.object(worker, "connect", return_value=(None, None)), patch.object(worker.Allocation, "stop", side_effect=worker.Failure("HTTP 403 Forbidden")) as stop:
+    status = worker.main()
+    assert stop.call_args.args == ("own-vm",)
+    raise SystemExit(status)
+"""
+        with (patch.object(vm, "colab_python", return_value=[sys.executable, "-c", script]),
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            session = vm.VMSession(None, False)
+            session.endpoint = "own-vm"
+            asyncio.run(session.stop())
+        self.assertIn("own-vm", stderr.getvalue())
+        self.assertIn("HTTP 403 Forbidden", stderr.getvalue())
 
     def test_invalid_oauth_config_reports_release_auth_failure(self):
         for exc in (json.JSONDecodeError("invalid JSON", "", 0),
@@ -487,6 +500,27 @@ class Protocol(unittest.TestCase):
             worker.save_session(store, "only-test-session", {"runtimeProxyInfo": info}, backend)
             self.assertEqual(store.stat().st_mode & 0o777, 0o600)
             self.assertEqual(json.loads(store.read_text())["only-test-session"]["endpoint"], "only-test-vm")
+
+    def test_inaccessible_session_store_preserves_save_error_and_releases_vm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing" / "sessions.json"
+            info = dict(url="https://test.colab.dev/", token="proxy-fixture", tokenExpiresInSeconds=3600)
+            diagnostic = io.StringIO()
+            backend = worker.Allocation(None, "NONE", "DEFAULT", False)
+            backend.endpoint = "own-vm"
+            with (patch.object(sys, "argv", ["worker", str(missing), "name", "NONE", "DEFAULT", "0", "1", "0", "10", "0"]),
+                  patch.object(worker, "Allocation", return_value=backend),
+                  patch.object(backend, "run", return_value={"runtimeProxyInfo": info}),
+                  patch.object(os, "stat", side_effect=PermissionError(13, "Permission denied", str(missing))),
+                  patch.object(backend, "cleanup", side_effect=worker.Failure("HTTP 403 Forbidden")) as cleanup):
+                self.assertEqual(worker.main(diagnostic), worker.ALLOCATION_FAILED)
+            self.assertIn("[Could not save Colab session]", diagnostic.getvalue())
+            self.assertIn("[VM release unconfirmed]", diagnostic.getvalue())
+            self.assertIn("HTTP 403 Forbidden", diagnostic.getvalue())
+            self.assertIn(str(missing.with_suffix(".tmp")), diagnostic.getvalue())
+            self.assertIn("[Errno 2]", diagnostic.getvalue())
+            self.assertNotIn("proxy-fixture", diagnostic.getvalue())
+            cleanup.assert_called_once()
 
     def test_sigint_at_successful_handoff_releases_vm(self):
         with tempfile.TemporaryDirectory() as tmp:

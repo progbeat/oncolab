@@ -256,9 +256,10 @@ mount = { source = "gdrive:b", target = "/mnt/b" }
             with (patch.dict(os.environ, {"HOME": tmp, "PATH": tmp}, clear=True),
                   patch("oncolab.config.which", return_value=str(wrapper))):
                 self.assertEqual(self.parse(mount)[1], selected)
-                wrapper.write_text("#!/bin/sh\nexit 1\n")
-                with self.assertRaisesRegex(ConfigError, "Could not query"):
+                wrapper.write_text("#!/bin/sh\necho 'Authorization: Bearer private-fixture' >&2\nexit 17\n")
+                with self.assertRaisesRegex(ConfigError, r"rc --loopback config/paths.*status 17") as failure:
                     self.parse(mount)
+                self.assertNotIn("private-fixture", str(failure.exception))
 
     def test_no_mount_does_not_resolve_the_default_rclone_config(self):
         with (patch.dict(os.environ, {"RCLONE_CONFIG": ""}),

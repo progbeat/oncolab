@@ -394,13 +394,20 @@ async def default_rclone_config():
     if executable := which("rclone"):
         try:
             result = await command_result([executable, "rc", "--loopback", "config/paths"], timeout=5)
-            if not result.returncode:
-                path = json.loads(result.stdout)["config"]
-                if isinstance(path, str) and Path(path).is_absolute():
-                    return Path(path)
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-        raise ConfigError("Could not query the local rclone config; set [rclone].config or RCLONE_CONFIG")
+        except TimeoutError:
+            raise ConfigError("rclone rc --loopback config/paths timed out after 5 seconds") from None
+        if status := result.returncode:
+            detail = f"terminated by signal {-status}" if status < 0 else f"exited with status {status}"
+            # rclone can print credential values while parsing its environment.
+            raise ConfigError(f"rclone rc --loopback config/paths {detail}. Run it directly to see rclone's stderr.")
+        try:
+            reply = json.loads(result.stdout)
+        except ValueError as exc:
+            raise ConfigError(f"rclone config/paths: invalid JSON: {exc}") from exc
+        path = reply.get("config") if isinstance(reply, dict) else None
+        if isinstance(path, str) and Path(path).is_absolute():
+            return Path(path)
+        raise ConfigError("rclone config/paths returned no absolute config path; set [rclone].config or RCLONE_CONFIG")
 
     candidates = []
     if xdg := os.environ.get("XDG_CONFIG_HOME"):
