@@ -22,9 +22,10 @@ import sys
 args = sys.argv[1:]
 if "-O" in args:
     if "forward" in args:
+        print("control client diagnostic " * 64, file=sys.stderr)
         print("mux_client_forward: forwarding request failed: remote port forwarding failed for listen port 0",
               "muxclient: master forward request failed", sep="\n", file=sys.stderr)
-        raise SystemExit(255)
+        raise SystemExit(23)
     raise SystemExit(0)
 assert args[-2] == "root@colab-runtime", f"unknown SSH destination {args[-2]!r}"
 assert len(os.fsencode(args[-1])) < 128 * 1024, "SSH command exceeds Linux shell-argument limit"
@@ -185,13 +186,16 @@ sys.stdin.buffer.read()
             if large:
                 self.assertEqual((root / "ssh-execs").read_text().splitlines(), ["exec"])
             if export_failure:
-                self.assertEqual(result.returncode, 255 if export_failure == "forward" else 1, result.stderr)
+                self.assertEqual(result.returncode, 23 if export_failure == "forward" else 1, result.stderr)
+                self.assertFalse(released.exists())
                 self.assertRegex(result.stderr, r"✗ Setting up… +\d+\.\ds")
                 self.assertRegex(result.stderr, r"✗ Connecting NFS export for /mnt/vol… +\d+\.\ds")
                 rows = [line for line in result.stderr.splitlines() if line.lstrip().startswith(("✓", "✗"))]
                 self.assertEqual(len({len(line) for line in rows}), 1, rows)
                 reason = "remote port forwarding failed" if export_failure == "forward" else "Could not start local NFS export"
                 self.assertEqual(result.stderr.count(reason), 1)
+                if export_failure == "forward":
+                    self.assertIn("ssh -O forward exited with status 23.", result.stderr)
                 self.assertNotIn("Missing SSH port", result.stderr)
                 return
             if broken_interpreter:

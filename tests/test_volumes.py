@@ -309,17 +309,21 @@ asyncio.run(main())
             self.assertTrue(ready.is_set())
             self.assertIn("setup:two", started)
 
-    def test_reverse_port_never_uses_non_numeric_output(self):
+    async def test_reverse_port_never_uses_non_numeric_output(self):
         with patch.object(cli, "command_result", return_value=Mock(returncode=0, stdout=b"not a port")):
-            with self.assertRaises(cli.SSHBootstrapError) as failure:
-                asyncio.run(cli.reverse_port(["ssh"], "VM", 9998))
-        self.assertFalse(failure.exception.retry)
+            self.assertEqual(await cli.reverse_port_reply(["ssh"], "VM", 9998),
+                             b"1 SSH reverse port forwarding returned an invalid port.")
 
-    async def test_reverse_forward_spawn_failure_is_a_transport_error(self):
-        with patch.object(cli, "command_result", side_effect=OSError(errno.EAGAIN, "unavailable")):
-            with self.assertRaises(cli.SSHBootstrapError) as failure:
-                await cli.reverse_port(["ssh"], "vm", 9000)
-        self.assertEqual(failure.exception.lines, [str(OSError(errno.EAGAIN, "unavailable"))])
+    async def test_reverse_forward_spawn_failure_reports_os_error(self):
+        failure = OSError(errno.EAGAIN, "unavailable")
+        with patch.object(cli, "command_result", side_effect=failure):
+            self.assertEqual(await cli.reverse_port_reply(["ssh"], "vm", 9000), f"1 {failure}".encode())
+
+    async def test_reverse_forward_preserves_signals(self):
+        result = Mock(returncode=-9, stderr=b"last native diagnostic")
+        with patch.object(cli, "command_result", return_value=result):
+            self.assertEqual(await cli.reverse_port_reply(["ssh"], "vm", 9000),
+                             b"137 last native diagnostic\nssh -O forward terminated by signal 9.")
 
     def test_interrupted_shutdown_reaps_the_local_export(self):
         async def check():

@@ -559,18 +559,12 @@ def build_setup(plan, drive, lifecycle):
 
     async def forward_volume(step):
         key, target, mode = step["volume"]
-        async with file_stream(plan, key) as stream:
-            stream.setblocking(False)
-            reply = bytearray()
-            while len(reply) < 1024:
-                chunk = await asyncio.get_running_loop().sock_recv(stream, 1024 - len(reply))
-                if not chunk:
-                    break
-                reply.extend(chunk)
+        async with file_reader(plan, key) as reader:
+            reply = await reader.read()
         # The host replies with a port on success, or an exit status and diagnostic.
         status, separator, reason = reply.partition(b" ")
         if separator and status.isdigit() and len(status) <= 3 and 0 < int(status) <= 255:
-            return ProcessResult(None, int(status), b"", bytes(reason) + b"\n")
+            return ProcessResult(None, int(status), b"", reason + b"\n")
         if not (reply.isdigit() and len(reply) <= 5 and 0 < int(reply) <= 65535):
             raise SetupError(f"Missing SSH port for {target}.")
         hook = ["/usr/bin/python3", "-I", "-c", plan["volume_helper"]]

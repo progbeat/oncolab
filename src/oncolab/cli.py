@@ -475,22 +475,24 @@ def pack_runner(source):
     return f"import base64,zlib;exec(zlib.decompress(base64.b64decode({encoded!r})))"
 
 
-async def reverse_port(ssh, target, port):
+async def reverse_port_reply(ssh, target, port):
+    """Send the runner the assigned port or a setup status followed by its diagnostic."""
     argv = [*ssh, "-o", "ProxyCommand=false", "-O", "forward",
             "-R", f"127.0.0.1:0:127.0.0.1:{port}", target]
     try:
         async with asyncio.timeout(10):
             result = await command_result(argv)
     except TimeoutError:
-        raise SSHBootstrapError(255, b"Connection timed out") from None
+        return b"124 Timed out waiting for SSH reverse port forwarding."
     except OSError as exc:
-        raise SSHBootstrapError(255, str(exc).encode(), retry=False) from exc
-    if result.returncode:
-        raise SSHBootstrapError(255, result.stderr or b"SSH reverse port forwarding failed.", retry=False)
+        return f"1 {display_label(str(exc))}".encode()
+    if status := result.returncode:
+        failure = SSHFailure(status, result.stderr, command="ssh -O forward")
+        return f"{status if status > 0 else 128 - status} {failure}".encode()
     value = result.stdout.strip()
     if not 1 <= len(value) <= 5 or not value.isdigit() or not 1 <= int(value) <= 65535:
-        raise SSHBootstrapError(255, b"SSH reverse port forwarding returned an invalid port.", retry=False)
-    return int(value)
+        return b"1 SSH reverse port forwarding returned an invalid port."
+    return value
 
 
 async def run_session(name, config, rclone_ini, known_hosts, command, forward, terminal, color, attempted, *,
@@ -558,11 +560,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 local_port = await asyncio.shield(volumes.ports[volume_name])
                 if isinstance(local_port, str):
                     return f"1 {local_port}".encode()
-                try:
-                    port = await reverse_port(ssh, ssh_host, local_port)
-                except SSHBootstrapError as exc:
-                    return (f"{exc.status} " + "\n".join(exc.lines)).encode()
-                return str(port).encode()
+                return await reverse_port_reply(ssh, ssh_host, local_port)
             transfers.sources[key] = open_port
             config["setup"][volume_name]["volume"] = [key, volume["target"], "ro" if volume["read_only"] else "rw"]
     tty_stdin = sys.stdin.isatty()
@@ -697,11 +695,11 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                                             and channels and not input_forwarded.is_set()):
                     # A direct authentication prompt can read the caller's tty before LocalCommand.
                     input_safe = not input_forwarded.is_set() if channels else batch_mode or not tty_stdin
-                    raise SSHBootstrapError(status, log, retry=None if input_safe else False)
+                    raise SSHFailure(status, log, retry=None if input_safe else False)
                 if ssh_failed:
                     run.end_setup(status)
                     await run.finish_display()
-                    await SSHBootstrapError(status, log).report()
+                    await SSHFailure(status, log).report()
                 elif status:
                     run.end_setup(status)
                 return status
@@ -714,17 +712,19 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         return await progress_async(launch, bool(channels), color, labels=labels, setup=True, timings=timings)
 
 
-class SSHBootstrapError(Exception):
-    def __init__(self, status, stderr, *, retry=None):
+class SSHFailure(Exception):
+    def __init__(self, status, stderr, *, command="SSH", retry=None):
         self.status = status
-        # -E keeps OpenSSH errors separate from the command's stderr.
-        self.lines = [display_label(line) for line in (stderr or b"").decode(errors="replace").splitlines() if line]
-        self.status_line = f"SSH terminated by signal {-status}." if status < 0 else f"SSH exited with status {status}."
-        self.reason = " · ".join([self.status_line, *self.lines])
+        # -E keeps OpenSSH messages separate from the foreground command’s stderr.
+        lines = [display_label(line) for line in (stderr or b"").decode(errors="replace").splitlines() if line]
+        summary = (f"{command} terminated by signal {-status}." if status < 0
+                   else f"{command} exited with status {status}.")
+        super().__init__("\n".join([*lines, summary]))
+        self.reason = " · ".join([summary, *lines])
         self.retry = (status == 255 or status < 0) if retry is None else retry
 
     async def report(self):
-        await diagnostic_bytes_async(("\n".join([*self.lines, self.status_line]) + "\n").encode())
+        await diagnostic_bytes_async((str(self) + "\n").encode())
 
 
 def debug_details(exc):
@@ -879,7 +879,7 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
                                    connect_label=connection, timings=args.timings, finish_connect=finish_connect,
                                    **({"volumes": volumes} if volumes else {}),
                                    on_connect_end=record_connect_end, vm=vm)
-            except SSHBootstrapError as exc:
+            except SSHFailure as exc:
                 had_ssh_failure = True
                 if attempted.is_set():
                     raise

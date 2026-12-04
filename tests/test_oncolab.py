@@ -840,7 +840,7 @@ target = "/mnt/work"
             self.assertNotIn("SECRET_FIXTURE", stderr.getvalue())
 
     def test_ssh_signal_without_a_diagnostic(self):
-        self.assertEqual(cli.SSHBootstrapError(-15, b"").reason, "SSH terminated by signal 15.")
+        self.assertEqual(cli.SSHFailure(-15, b"").reason, "SSH terminated by signal 15.")
 
     def test_named_copy_and_cli_copy_reject_overlapping_destinations(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -870,15 +870,6 @@ target = "/mnt/work"
                     self.assertEqual(result.exception.code, 2)
                     self.assertIn("Overlapping --copy destination", stderr.getvalue())
                 allocate.assert_not_called()
-
-    def test_host_key_forwarding_refusal_is_permanent(self):
-        refusal = b"Port forwarding is disabled to avoid man-in-the-middle attacks."
-        result = subprocess.CompletedProcess([], 255, b"", refusal)
-        with (patch.object(cli, "command_result", return_value=result),
-              self.assertRaises(cli.SSHBootstrapError) as caught):
-            asyncio.run(cli.reverse_port(["ssh"], "vm", 1234))
-        self.assertFalse(caught.exception.retry)
-        self.assertEqual(caught.exception.lines, [refusal.decode()])
 
     def test_local_launcher_stops_only_on_ssh_failure_and_preserves_status(self):
         with tempfile.TemporaryDirectory() as tmp:
