@@ -143,7 +143,7 @@ class Protocol(unittest.TestCase):
         class CertificateError(ConnectionError):
             pass
         class ProxyError(ConnectionError):
-            pass
+            response = None
         class ConnectTimeout(TimeoutError):
             pass
         requests = SimpleNamespace(ConnectTimeout=ConnectTimeout, Timeout=TimeoutError, ConnectionError=ConnectionError,
@@ -178,17 +178,20 @@ class Protocol(unittest.TestCase):
             self.assertEqual(wire["headers"]["X-Goog-Colab-Token"], "xsrf")
             self.assertFalse(wire["allow_redirects"])
 
+            proxy_auth = ProxyError("arbitrary wording")
+            proxy_auth.response = http(407)
             for response, hint, retry, uncertain in (
-                (http(400), "rejected T4", False, False),
+                (http(400), "HTTP 400 Bad Request", False, False),
                 (TimeoutError(), "timed out", True, True),
                 (TruncatedResponse(), "Could not reach Google Colab", True, True),
                 (CertificateError(), "trusted certificates", False, True),
-                (ProxyError("407 Proxy Authentication Required"), "proxy requires authentication", False, False),
+                (ProxyError("could not reach proxy on port 407"), "network proxy", True, True),
+                (proxy_auth, "HTTP 407", False, False),
                 (RefreshError(), "sign-in service is temporarily unavailable", True, False),
                 (NetworkException(), "Could not reach Google Colab", True, False),
                 (ConnectionError(MaxRetryError(NewConnectionError())), "Could not reach Google Colab", True, False),
-                (ProxyError(MaxRetryError(UrllibProxyError(NewConnectionError()))), "Could not reach Google Colab", True, False),
-                (ProxyError(MaxRetryError(UrllibProxyError(TimeoutError()))), "Could not reach Google Colab", True, True),
+                (ProxyError(MaxRetryError(UrllibProxyError(NewConnectionError()))), "network proxy", True, False),
+                (ProxyError(MaxRetryError(UrllibProxyError(TimeoutError()))), "network proxy", True, True),
             ):
                 with self.subTest(response=type(response).__name__, hint=hint, uncertain=uncertain):
                     session.request.side_effect = [response]
@@ -252,7 +255,7 @@ class Protocol(unittest.TestCase):
                         self.assertEqual(backend.run(3), {"endpoint": "vm"})
                     waits = [c.kwargs for c in emit.call_args_list if c.kwargs["label"] == "Waiting to retry…"]
                     self.assertEqual([(w["detail"], w["deadline"]) for w in waits],
-                                     [(reason, 101), ("HTTP 429: Colab is rate limiting requests", 105)])
+                                     [(reason, 101), ("HTTP 429 Too Many Requests", 105)])
                     calls = session.request.call_args_list
                     self.assertEqual([c.args[0] for c in calls], ["GET", "POST", "GET", "GET", "POST"])
                     self.assertEqual(calls[-1].kwargs["headers"]["X-Goog-Colab-Token"], "renewed")
@@ -537,7 +540,7 @@ class InstalledCLI(unittest.IsolatedAsyncioTestCase):
                 out, err = await asyncio.wait_for(proc.communicate(), 8)
                 self.assertEqual(proc.returncode, 1)
                 self.assertEqual(out, b"")
-                self.assertEqual(err, b"[VM creation unconfirmed] HTTP 503: Colab service unavailable. "
+                self.assertEqual(err, b"[VM creation unconfirmed] HTTP 503 Service Unavailable. "
                                       b"Could not confirm allocation; check 'colab sessions'.\n")
 
     async def test_server_holdoff_uses_compact_duration_in_final_error(self):
@@ -546,7 +549,7 @@ class InstalledCLI(unittest.IsolatedAsyncioTestCase):
                 out, err = await asyncio.wait_for(proc.communicate(), 8)
                 self.assertEqual(proc.returncode, 1)
                 self.assertEqual(out, b"")
-                self.assertEqual(err, b"[VM creation failed] HTTP 429: Colab is rate limiting requests; retry after 1.1d\n")
+                self.assertEqual(err, b"[VM creation failed] HTTP 429 Too Many Requests; retry after 1.1d\n")
 
     def test_cancel_during_allocator_spawn_still_signals_worker(self):
         with tempfile.TemporaryDirectory() as tmp:

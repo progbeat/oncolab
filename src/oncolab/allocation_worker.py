@@ -12,6 +12,7 @@ import signal
 import sys
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from http import HTTPStatus
 from pathlib import Path
 from time import monotonic, sleep
 from urllib.parse import urlsplit
@@ -172,14 +173,18 @@ class Allocation:
             raise Failure("Could not establish secure TLS with Colab; check the trusted certificates.",
                           uncertain=method == "POST") from None
         except (Timeout, ConnectionError, ChunkedEncodingError, ContentDecodingError) as exc:
-            if isinstance(exc, ProxyError) and "407" in str(exc):
-                raise Failure("Your network proxy requires authentication; check its configuration.") from None
+            if isinstance(exc, ProxyError) and getattr(exc.response, "status_code", None) == 407:
+                raise Failure("HTTP 407 Proxy Authentication Required") from None
             cause = exc.args[0] if exc.args else None
             if isinstance(cause, MaxRetryError):
                 cause = cause.reason
             if isinstance(cause, UrllibProxyError):
                 cause = cause.original_error
             timed_out = isinstance(exc, Timeout) or isinstance(cause, ReadTimeoutError)
+            if isinstance(exc, ProxyError):
+                raise Failure("Connection to the network proxy failed", retry=True,
+                              uncertain=method == "POST" and not isinstance(cause, NewConnectionError),
+                              detail="network proxy error") from None
             raise Failure("Colab request timed out" if timed_out else "Could not reach Google Colab",
                           retry=True, uncertain=method == "POST" and not isinstance(cause, NewConnectionError),
                           detail="request timed out" if timed_out else "network error") from None
@@ -188,30 +193,25 @@ class Allocation:
             release_request = path.startswith("/unassign/")
             if release_request and code in (404, 410):
                 raise EndpointGone(f"HTTP {code}")
-            reason = {400: "invalid request or accelerator not available to this account",
-                      401: LOGIN, 403: "Access denied; check the signed-in account",
-                      412: "Allocation refused (session, usage or capacity limit)",
-                      429: "Colab is rate limiting requests", 502: "Colab gateway error",
-                      503: "Colab service unavailable", 504: "Colab gateway timed out"}.get(code, "unexpected response")
-            if code == 400 and path == "/assign" and self.params["variant"] != "DEFAULT":
-                reason = f"Colab rejected {self.params['accelerator']}; try another accelerator or omit --gpu/--tpu"
+            try:
+                status = f"HTTP {code} {HTTPStatus(code).phrase}"
+            except ValueError:
+                status = f"HTTP {code}"
             retry_details = {500: "500 server error", 502: "502 gateway error", 503: "503 unavailable", 504: "504 gateway timeout"}
             delay = retry_after(response.headers.get("Retry-After", ""))
             if path == "/assign" and delay and (code in retry_details or code == 429):
                 self.reconcile_after = max(self.reconcile_after, monotonic() + delay)
             if not math.isfinite(delay):
-                raise Failure(f"HTTP {code}: {reason}; server holdoff is too large to schedule",
+                raise Failure(f"{status}; server holdoff is too large to schedule",
                               uncertain=method == "POST" and code >= 500)
             show_holdoff = code == 429 or delay > 120
-            if show_holdoff and not delay:
-                reason += "; wait before trying again"
             # Respect a long server holdoff without making a normal command
             # wait for hours, and never start another request before it ends.
             # An explicit throttling response refuses this stop; it is not
             # an ambiguous write failure. Retry only inside the release deadline.
             reconciling = method == "GET" and path == "/assign" and self.uncertain
             can_retry = code in retry_details or (code == 429 and (release_request or reconciling))
-            raise Failure(f"HTTP {code}: {reason}", retry=can_retry,
+            raise Failure(status, retry=can_retry,
                           delay=delay, retry_after_hint=show_holdoff and bool(delay),
                           uncertain=method == "POST" and code >= 500, detail=retry_details.get(code),
                           refresh_before_stop=code == 401 and method == "POST" and release_request)

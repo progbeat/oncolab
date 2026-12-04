@@ -108,7 +108,7 @@ if os.environ.get("TEST_RETRY_INPUT"):
     if not first.exists():
         first.touch()
         time.sleep(.65)
-        log_path.write_text("mux_client_request_session: session request failed: Session open refused by peer")
+        log_path.write_text("untranslated SSH diagnostic")
         raise SystemExit(255)
 parts = shlex.split(argv[-1].splitlines()[-1])
 plan_socket = next(arg.split(":")[1] for arg in argv if arg.endswith("/plan.sock"))
@@ -141,7 +141,6 @@ if "-T" in argv:
         log_path.write_text("Connection closed by remote host")
         raise SystemExit(255)
     if command[-1] == "exit-255":
-        Path(argv[argv.index("-E") + 1]).write_text("debug1: Received exit status from master 255")
         print("user output")
         print("mux_client_request_session: this is payload stderr", file=sys.stderr)
         raise SystemExit(255)
@@ -149,7 +148,8 @@ if "-T" in argv:
     raise SystemExit(0)
 assert "-t" in argv and os.isatty(0)
 if os.environ.get("TEST_FULL_TTY"):
-    log_path.write_text("mux_master_session_cleanup_cb: entering for channel 0\nReceived exit status from master 255")
+    sock.sendall(b'["exit",255]\n')
+    assert stream.read(1) == b"1"
     os.write(1, b"Z" * 8192)
     raise SystemExit(255)
 os.environ["SSH_TTY"] = os.ttyname(0)
@@ -295,7 +295,7 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
             ("transient", "0", 3, True, b""),
             ("unknown", "0", 3, True, b""),
             ("transient", "2", 2, False, b"kex_exchange_identification: Connection closed by remote host"),
-            ("auth", "0", 1, False, b'Load key "' + b"/long-path" * 60
+            ("auth", "2", 2, False, b'Load key "' + b"/long-path" * 60
              + b'/id_ed25519": invalid format\nroot@colab-runtime: Permission denied (publickey).'),
             ("gone", "0", 1, False, b"[colab] Error: No active sessions found."),
             ("proxy-auth", "0", 1, False, b"[colab] Server rejected pubkey"),
@@ -321,7 +321,7 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
 
     async def test_retries_stop_once_the_plan_was_sent(self):
         for mode, budget, count, status in (
-            ("before", 2, 2, 0), ("before", 1, 1, 255), ("after", 2, 1, 255), ("read-ahead", 2, 1, 255),
+            ("before", 2, 1, 255), ("after", 2, 1, 255), ("read-ahead", 2, 1, 255),
         ):
             with self.subTest(mode=mode, budget=budget), self.launch_fixture() as (root, oncolab, env):
                 env.update(TEST_SERIAL_RETRY=mode, COLAB_CLI_RETRY_BACKOFF="0",
@@ -422,7 +422,7 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
                     log.write_bytes(b"channel 0 rtype exit-status reply 0\nReceived exit status from master 255" if reason == "disconnect" else b"")
                     cmd = [sys.executable, "-c", script]
                     finish = Mock()
-                    code, _ = await asyncio.wait_for(interactive_ssh(cmd, failure, b"HANDOFF", display, channels, log, finish, asyncio.Event()), 3)
+                    code, _ = await asyncio.wait_for(interactive_ssh(cmd, failure, b"HANDOFF", display, channels, log, finish, asyncio.Event(), asyncio.Event()), 3)
                     self.assertEqual(code, expected)
                     finish.assert_called_once_with(None if reason == "copy" else expected)
 

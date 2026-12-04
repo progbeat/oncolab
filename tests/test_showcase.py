@@ -219,7 +219,7 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
                   patch.object(remote, "stop_group"), patch("sys.stderr", new_callable=io.StringIO) as stderr,
                   patch.object(remote, "start_payload", return_value=7) as payload):
                 status, _ = await asyncio.wait_for(asyncio.gather(
-                    remote.bootstrap(), cli.progress_async(lambda run: cli.serve_plan(listener, plan, asyncio.Event(), asyncio.get_running_loop().create_future(), run),
+                    remote.bootstrap(), cli.progress_async(lambda run: cli.serve_plan(listener, plan, asyncio.Event(), asyncio.get_running_loop().create_future(), run, asyncio.Event()),
                                                            False, False, setup=True, timings=True)), 45)
             self.assertEqual(status, 1)
         self.assertIn("Service exited before the main command", stderr.getvalue())

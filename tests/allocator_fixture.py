@@ -40,10 +40,10 @@ if mode == "login":
     print("[VM creation failed] No usable Colab credentials. Run 'colab sessions' in a terminal to sign in.", file=sys.stderr)
     sys.exit(10)
 if mode == "unconfirmed":
-    print("[VM creation unconfirmed] HTTP 503: Colab service unavailable. Could not confirm allocation; check 'colab sessions'.", file=sys.stderr)
+    print("[VM creation unconfirmed] HTTP 503 Service Unavailable. Could not confirm allocation; check 'colab sessions'.", file=sys.stderr)
     sys.exit(10)
 if mode == "holdoff":
-    print("[VM creation failed] HTTP 429: Colab is rate limiting requests; retry after 1.1d", file=sys.stderr)
+    print("[VM creation failed] HTTP 429 Too Many Requests; retry after 1.1d", file=sys.stderr)
     sys.exit(10)
 if mode == "cancel":
     print(json.dumps({"label": "Waiting to retry…", "detail": "TEST_BACKOFF_STARTED", "deadline": time.monotonic() + 40}), flush=True)

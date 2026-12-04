@@ -156,13 +156,6 @@ async def wait_with_upload(process, transfer, on_interrupt=None):
             await write_diagnostic_async(outcome("Copy failed", copy_failure))
 
 
-def session_refused(log):
-    # A channel-open refusal precedes SSH reading stdin. Other disconnects
-    # after authentication may have already consumed pipe input or typeahead.
-    return re.search(rb"mux_client_request_session(?:\(\))?:.*session request failed: "
-                     rb"Session open refused by peer\s*$", log, re.MULTILINE) is not None
-
-
 def ssh_outcome(status, log_path, on_final_ssh_exit=None):
     log = log_tail(log_path) if status is not None and (status == 255 or status < 0) else b""
     if on_final_ssh_exit:
@@ -206,7 +199,7 @@ def open_progress_terminal(resources):
         return None
 
 
-async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_final_ssh_exit, input_forwarded):
+async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_final_ssh_exit, input_forwarded, reported_exit):
     """Keep the launcher and OpenSSH from drawing on the terminal concurrently."""
     loop = asyncio.get_running_loop()
 
@@ -355,12 +348,9 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
         async def wait_for_ssh():
             status = await wait_with_upload(child, transfer)
             outcome = ssh_outcome(status, log_path, on_final_ssh_exit)
-            _, log = outcome
             # Keep output from an orderly exit available even while the VM is
             # being released. A lost session must not hang on a full terminal.
-            # The exit-status packet can precede both channel close and transport loss.
-            closed = b"mux_master_session_cleanup_cb" in log and b"Received exit status from master 255" in log
-            if status is None or status < 0 or status == 255 and not closed:
+            if status is None or status < 0 or status == 255 and not reported_exit.is_set():
                 disconnected.set_result(None)
             return outcome
 
@@ -435,7 +425,7 @@ def log_tail(path):
         return b""
 
 
-async def serve_plan(listener, plan, attempted, claimed, run):
+async def serve_plan(listener, plan, attempted, claimed, run, reported_exit):
     peer, _ = await asyncio.get_running_loop().sock_accept(listener)
     listener.close()
     stream, replies = await asyncio.open_unix_connection(sock=peer, limit=16 * 1024 * 1024)
@@ -449,8 +439,11 @@ async def serve_plan(listener, plan, attempted, claimed, run):
             return
         while line := await stream.readline():
             event = json.loads(line)
-            if event is None:
-                await run.finish_display()
+            if event is None or event == ["exit", 255]:
+                if event is None:
+                    await run.finish_display()
+                else:
+                    reported_exit.set()
                 replies.write(b"1")
                 await replies.drain()
             else:
@@ -497,10 +490,7 @@ async def reverse_port(ssh, target, port):
     except OSError as exc:
         raise SSHBootstrapError(255, str(exc).encode(), retry=False) from exc
     if result.returncode:
-        stderr = result.stderr or b""
-        refused = b"remote port forwarding failed" in stderr.lower()
-        raise SSHBootstrapError(255, stderr or b"SSH reverse port forwarding failed.",
-                                retry=False if refused else None)
+        raise SSHBootstrapError(255, result.stderr or b"SSH reverse port forwarding failed.", retry=False)
     value = result.stdout.strip()
     if not 1 <= len(value) <= 5 or not value.isdigit() or not 1 <= int(value) <= 65535:
         raise SSHBootstrapError(255, b"SSH reverse port forwarding returned an invalid port.", retry=False)
@@ -665,11 +655,11 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         payload = with_remote_shutdown(payload, vm.endpoint if vm and vm.endpoint else name, remote_prefix,
                                        drive=bool(config.get("mounts")))
         ssh_log = Path(tmp) / "ssh.log"
-        argv = [*ssh, *connect_options, "-o", "IgnoreUnknown=LogVerbose",
-                "-o", "LogVerbose=*:mux_client_request_session():*,*:mux_master_session_cleanup_cb():*", "-E", str(ssh_log), tty, ssh_host, payload]
+        argv = [*ssh, *connect_options, "-E", str(ssh_log), tty, ssh_host, payload]
 
         claimed = loop.create_future()
         input_forwarded = Event()
+        reported_exit = Event()
 
         def finish_ssh(status):
             if vm and attempted.is_set():
@@ -681,7 +671,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         async def launch(run):
             if channels:
                 call = interactive_ssh(argv, transfers.failure, config["terminal_handoff"].encode(), run,
-                                       channels, ssh_log, finish_ssh, input_forwarded)
+                                       channels, ssh_log, finish_ssh, input_forwarded, reported_exit)
             else:
                 call = call_command_ssh(argv, ssh_log, transfers.failure, terminal=tty == "-t",
                                         on_final_ssh_exit=finish_ssh)
@@ -696,7 +686,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     if finish_connect:
                         await finish_connect(True, when)
                     run.begin_setup(when)
-                    serving = asyncio.create_task(serve_plan(listener, config, attempted, claimed, run))
+                    serving = asyncio.create_task(serve_plan(listener, config, attempted, claimed, run, reported_exit))
                     await asyncio.wait((session, serving), return_when=asyncio.FIRST_COMPLETED)
                     if not session.done() and not attempted.is_set():
                         serving.result()  # SSH is still waiting for the plan.
@@ -705,7 +695,10 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     raise KeyboardInterrupt
                 if attempted.is_set() and 0 <= status < 255:
                     await claimed  # Drain the acknowledgement even when SSH exits immediately.
-                if not connected.done() or (status == 255 and not attempted.is_set() and session_refused(log)):
+                # Once authenticated, a direct SSH client may have consumed
+                # stdin. Only the terminal relay knows which bytes it forwarded.
+                if not connected.done() or (status == 255 and not attempted.is_set()
+                                            and channels and not input_forwarded.is_set()):
                     with proxy_log.open("rb") as proxy_stderr:
                         raise SSHBootstrapError(status, log, proxy_stderr=proxy_stderr, debug=debug,
                                                 retry=False if input_forwarded.is_set() else None)
@@ -762,16 +755,8 @@ class SSHBootstrapError(Exception):
     def __init__(self, status, stderr, *, proxy_stderr=None, debug=False, retry=None):
         self.status = status
         # -E keeps OpenSSH errors separate from the command's stderr.
-        # The mux tracing requested by this launcher is only used internally.
-        self.lines = [display_label(line) for line in (stderr or b"").decode(errors="replace").splitlines()
-                      if line and not line.startswith(("debug1:", "debug2:", "debug3:"))]
-        text = "\n".join(self.lines)
-        self.rejected = any(marker in text for marker in (
-            "Host key verification failed", "REMOTE HOST IDENTIFICATION HAS CHANGED",
-            "Port forwarding is disabled to avoid man-in-the-middle attacks", "Address already in use",
-            "Could not request local forwarding", "Bad configuration option:", "Too many authentication failures",
-        )) or bool(re.search(r"(?mi)^(?:\S+: )?Permission denied(?:[.!]?$| \(|, please try again)"
-                             r"|^Unable to negotiate with [^\n]*: no matching (?:host key type|key exchange method|cipher|MAC) found", text))
+        self.lines = [display_label(line) for line in (stderr or b"").decode(errors="replace").splitlines() if line]
+        self.rejected = False
         details = deque(maxlen=32)
         self.reason = " · ".join(self.lines) or (
             f"SSH terminated by signal {-status}." if status < 0 else f"SSH exited with status {status}.")

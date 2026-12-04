@@ -18,9 +18,9 @@ case "$1 $2" in
         printf '%s\\n' "$MOCK_REF";;
     "api repos/progbeat/oncolab/releases/tags/v0.2.0")
         case "$MOCK_STATE" in
-            absent) printf 'gh: Not Found (HTTP 404)\\n' >&2; exit 1;;
-            offline) printf 'gh: network request timed out\\n' >&2; exit 1;;
-            *) printf '%s\\n' "$MOCK_STATE";;
+            absent) printf 'HTTP/2.0 404\\r\\n\\r\\n'; printf 'release missing\\n' >&2; exit 1;;
+            offline) printf 'previous request (HTTP 404)\\n' >&2; exit 1;;
+            *) printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s\\n' "$MOCK_STATE";;
         esac;;
     "release view")
         test "$*" = 'release view v0.2.0 --repo progbeat/oncolab --json isDraft,isImmutable --jq .isImmutable and (.isDraft | not)'

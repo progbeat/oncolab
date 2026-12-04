@@ -851,7 +851,7 @@ target = "/mnt/work"
                 self.assertEqual(failure.lines, [reason])
                 self.assertTrue(failure.retry)
 
-    def test_retry_uses_both_sources_independently_of_display(self):
+    def test_native_ssh_diagnostics_do_not_change_retry_policy(self):
         refused = b"mux_client_request_session: session request failed: Session open refused by peer"
         log = refused + b"\nFailed to connect to new control master\nclient_loop: send disconnect: Broken pipe"
         self.assertIn(refused.decode(), cli.SSHBootstrapError(255, log).reason)
@@ -859,7 +859,7 @@ target = "/mnt/work"
         self.assertTrue(cli.SSHBootstrapError(255, b"", proxy_stderr=io.BytesIO(heading)).retry)
         native = b"Unable to negotiate with vm port 22: no matching host key type found."
         failure = cli.SSHBootstrapError(255, native, proxy_stderr=io.BytesIO(heading.replace(b"400", b"503")))
-        self.assertFalse(failure.retry)
+        self.assertTrue(failure.retry)
         self.assertIn(native.decode(), failure.lines)
 
     def test_definitive_colab_ssh_rejections_are_permanent_and_masked(self):

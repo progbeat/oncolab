@@ -684,7 +684,15 @@ async def bootstrap():
         plan["copy_socket"] = prefix + "-copies.sock"
         plan["drive_directory"] = prefix + "-drive"
         events = (reader, writer) if plan["progress"] else (None, None)
-        return await run_remote(plan, events=events)
+        status = await run_remote(plan, events=events)
+        if status == 255 and plan.get("terminal_handoff"):
+            # SSH uses the same status for a lost connection. On an orderly
+            # exit the terminal can finish delivering already written output.
+            with suppress(OSError, asyncio.IncompleteReadError):
+                writer.write(b'["exit",255]\n')
+                await writer.drain()
+                await reader.readexactly(1)
+        return status
     finally:
         writer.close()
         with suppress(OSError):

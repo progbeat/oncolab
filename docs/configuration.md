@@ -34,10 +34,11 @@ finite budget stops. Wait the requested interval before starting again.
 | `COLAB_CLI_RETRY_BACKOFF` | Initial retry delay in seconds | 1 |
 | `COLAB_CLI_REQUEST_TIMEOUT` | Colab API request timeout in seconds | 120 |
 
-Key and host verification failures end the launch. A refused SSH command
-channel can be retried before input is forwarded. If setup may have started
-or SSH may have consumed input, oncolab ends the launch. Check for side
-effects before running the command again.
+OpenSSH uses the same exit status for authentication and network failures.
+To inspect a persistent key error on the first attempt, use `--attempts 1`.
+Once SSH connects, oncolab can retry only while it controls the terminal
+input and has forwarded neither input nor the setup plan. Check for side
+effects before starting a failed command again.
 
 Use `--timings` to keep preparation times on stderr, including failed steps.
 Setup's indented rows show the chain of dependencies that delayed the command.

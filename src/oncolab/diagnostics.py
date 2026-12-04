@@ -93,10 +93,3 @@ def safe_subprocess_details(text):
         yield f"  {filename}:{number} in {function}"
     for kind in re.findall(r"(?m)^\s*(\w+(?:Error|Exception)):", text):
         yield f"  {kind}"
-    for marker, summary in (
-        ("can't open file", "Python could not open the worker file"),
-        ("No module named", "a Python module could not be imported"),
-        ("Fatal Python error", "Python reported a fatal startup error"),
-    ):
-        if marker in text:
-            yield f"  {summary}"
