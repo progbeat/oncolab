@@ -204,7 +204,7 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
                 service.returncode = 7
 
         async def start(lifecycle, name, step, stdin):
-            lifecycle.services[name] = service
+            lifecycle.services[name] = service, lambda: "service log at exit"
 
         with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as listener:
             path = str(Path(tmp) / "events-plan.sock")
@@ -223,6 +223,7 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
                                                            False, False, setup=True, timings=True)), 45)
             self.assertEqual(status, 1)
         self.assertIn("Service exited before the main command", stderr.getvalue())
+        self.assertIn("service log at exit", stderr.getvalue())
         self.assertIn("✓ Service", summaries[0])
         self.assertIn("✗ Setting up…", summaries[1])
         self.assertIn("✗ Service", summaries[1])
@@ -237,9 +238,9 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
 
         async def step(name, *_):
             if name == "setup:service":
-                lifecycle.services[name] = SimpleNamespace(returncode=None)
+                lifecycle.services[name] = SimpleNamespace(returncode=None), lambda: "service diagnostic"
                 return
-            lifecycle.services["setup:service"].returncode = 19
+            lifecycle.services["setup:service"][0].returncode = 19
             return SimpleNamespace(returncode=7, stdout=b"", stderr=b"hook error")
 
         with (patch.object(lifecycle, "run_step", step),
@@ -248,6 +249,7 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
                 lambda run: lifecycle.prepare(run, {"setup": graph}, None), False, False, setup=True, timings=True)
         self.assertEqual(result, 7)
         self.assertIn("[Setup failed] Hook (exit 7).", stderr.getvalue())
+        self.assertEqual(stderr.getvalue().count("service diagnostic"), 1)
         self.assertIn("✗ Service", stderr.getvalue())
         self.assertIn("✗ Hook", stderr.getvalue())
 
@@ -256,16 +258,72 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
         lifecycle.environment = os.environ.copy()
         graph = {
             "service": {"description": "service", "needs": [],
-                        "start": [sys.executable, "-c", "raise SystemExit(4)"],
+                        "start": ["sh", "-c", "echo 'missing service setting'; echo 'invalid port' >&2; exit 4"],
                         "ready": ["true"]},
             "after": {"description": "after", "needs": ["service"], "argv": ["true"]},
         }
         try:
-            with self.assertRaisesRegex(RuntimeError, "exited before readiness"):
+            with self.assertRaisesRegex(RuntimeError, "exited before readiness") as failure:
                 await lifecycle.prepare(run, {"setup": graph}, None)
+            self.assertIn("missing service setting", str(failure.exception))
+            self.assertIn("invalid port", str(failure.exception))
             self.assertNotIn("setup:after", lifecycle.began)
         finally:
             self.assertTrue(await lifecycle.cleanup(None))
+
+    async def test_parallel_failure_reports_exited_services_still_waiting_for_readiness(self):
+        lifecycle = remote.Lifecycle()
+        started = asyncio.Queue()
+        graph = {name: {"description": name, "needs": [], "start": ["sh", "-c", f"echo {name}-log; exit 23"]}
+                 for name in ("first", "second")}
+        graph["hook"] = {"description": "hook", "needs": [], "argv": ["sh", "-c", "echo independent-hook >&2; exit 7"]}
+
+        async def wait_ready(step, child, read_log):
+            await child.wait()
+            started.put_nowait(step["description"])
+            await asyncio.Event().wait()
+
+        async def run_job(label, command):
+            if label == "hook":
+                await started.get()
+                await started.get()
+            return await command()
+
+        with patch.object(lifecycle, "wait_ready", wait_ready), patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            try:
+                self.assertEqual(await lifecycle.prepare(run_job, {"setup": graph}, None), 7)
+                self.assertIn("independent-hook", stderr.getvalue())
+                for name in ("first", "second"):
+                    self.assertEqual(stderr.getvalue().count(name + "-log"), 1)
+            finally:
+                await lifecycle.cleanup(None)
+
+    async def test_readiness_timeout_preserves_last_probe_diagnostic(self):
+        lifecycle = remote.Lifecycle()
+        with tempfile.TemporaryDirectory() as tmp:
+            step = {"description": "service", "needs": [], "start": ["sleep", "60"],
+                    "ready": ["sh", "-c", 'if mkdir "$1"; then echo "not ready"; exit 4; fi; '
+                              'echo "waiting for socket" >&2; exec sleep 60', "sh", str(Path(tmp) / "first")]}
+            timeout = asyncio.timeout
+            try:
+                with patch.object(asyncio, "timeout", lambda _: timeout(.8)), self.assertRaises(RuntimeError) as failure:
+                    await lifecycle.prepare(run, {"setup": {"service": step}}, None)
+                self.assertIn("waiting for socket", str(failure.exception))
+                self.assertIn("exit 4", str(failure.exception))
+            finally:
+                await lifecycle.cleanup(None)
+
+    async def test_ready_waits_for_a_successful_probe_to_finish_its_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "ready"
+            graph = {"service": {"description": "service", "needs": [], "start": ["sleep", "60"],
+                                 "ready": ["sh", "-c", '(sleep .3; touch "$1") &', "sh", marker]}}
+            lifecycle = remote.Lifecycle()
+            try:
+                self.assertEqual(await lifecycle.prepare(run, {"setup": graph}, None), 0)
+                self.assertTrue(marker.exists())
+            finally:
+                await lifecycle.cleanup(None)
 
     async def test_cancelled_setup_does_not_wait_for_detached_output_writer(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -305,10 +363,31 @@ time.sleep(20)
     async def test_service_launch_failure_reports_actual_exec_error(self):
         lifecycle = remote.Lifecycle()
         lifecycle.environment = os.environ.copy()
+        self.addCleanup(lifecycle.service_logs.close)
         with self.assertRaises(FileNotFoundError) as caught:
             await lifecycle.start("service", {"start": ["/oncolab-missing"]}, remote.DEVNULL)
         self.assertEqual(caught.exception.filename, "/oncolab-missing")
         self.assertFalse(lifecycle.services)
+
+    async def test_parallel_ready_errors_survive_service_cleanup(self):
+        barrier = asyncio.Barrier(2)
+        lifecycle = remote.Lifecycle()
+        graph = {name: {"description": name, "needs": [], "start": ["sleep", "60"]} for name in ("one", "two")}
+
+        async def failed_probe(step, service, read_log):
+            await barrier.wait()
+            raise FileNotFoundError(2, "missing probe", "/ready-" + step["description"])
+
+        with patch.object(lifecycle, "wait_ready", failed_probe), patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            try:
+                with self.assertRaises(FileNotFoundError) as primary:
+                    await lifecycle.prepare(run, {"setup": graph}, None)
+                diagnostics = str(primary.exception) + stderr.getvalue()
+                for name in graph:
+                    self.assertEqual(diagnostics.count("/ready-" + name), 1)
+                self.assertNotIn("exit -9", diagnostics)
+            finally:
+                await lifecycle.cleanup(None)
 
     async def test_service_workers_stop_before_dependency_teardown(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -339,8 +418,9 @@ time.sleep(20)
         try:
             await asyncio.wait_for(lifecycle.start("service", step, remote.DEVNULL), 5)
         finally:
-            if service := lifecycle.services.get("service"):
-                await remote.stop_group(service)
+            if "service" in lifecycle.services:
+                await remote.stop_group(lifecycle.services["service"][0])
+            lifecycle.service_logs.close()
 
     async def test_ready_service_can_read_stdin_after_the_main_command_starts(self):
         with tempfile.TemporaryDirectory() as tmp:

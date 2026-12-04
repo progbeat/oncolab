@@ -432,6 +432,26 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
             self.assertIs(daemon.call_args.args[1], drive.environment)
             self.assertIs(client.await_args.args[1], drive.environment)
 
+    async def test_drive_daemon_exit_reports_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive = remote.DriveMounts(tmp)
+            with (patch.object(remote, "start_group", return_value=SimpleNamespace(returncode=23)),
+                  self.assertRaisesRegex(RuntimeError, "exit 23")):
+                await drive.start()
+
+    async def test_failed_drive_unmount_preserves_the_command_diagnostic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp, "umount")
+            helper.write_text("#!/bin/sh\necho 'cannot release fixture mount' >&2\nexit 19\n")
+            helper.chmod(0o700)
+            target = Path(tmp, "drive")
+            drive = remote.DriveMounts(tmp)
+            drive.attached.append(target)
+            with patch.dict(os.environ, PATH=tmp), patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                self.assertFalse(await drive.detach(target))
+            self.assertIn("cannot release fixture mount", stderr.getvalue())
+            self.assertIn("exit 19", stderr.getvalue())
+
     async def test_copy_only_job_can_finish_before_large_inputs_arrive(self):
         copied = asyncio.Event()
         plan = {"setup": {
@@ -628,7 +648,9 @@ run = "true"
 
     async def test_bad_probe_does_not_run_setup(self):
         for check, diagnostic, copied_workdir in (
-            ([sys.executable, "-c", "raise SystemExit(2)"], "exit 2", True),
+            ([sys.executable, "-c", "import os; os.write(2, b'x' * 8192); "
+                                    "os.write(1, b'manifest unavailable'); raise SystemExit(2)"],
+             "exit 2", True),
             (["/oncolab-fixture-missing-binary"], "could not start", False),
         ):
             setup = {"tool": {"description": "tool", "needs": [], "skip_if": check}}
@@ -645,6 +667,7 @@ run = "true"
                 self.assertEqual(status, 1)
                 self.assertRegex(stderr.getvalue(), r"\[Setup failed\] setup\.tool\.skip_if.*" + diagnostic)
                 self.assertEqual("✓ Copying files…" in stderr.getvalue(), copied_workdir)
+                self.assertIn("manifest unavailable" if copied_workdir else check[0], stderr.getvalue())
                 self.assertRegex(stderr.getvalue(), r"✗ tool +\d+\.\ds")
                 launch.assert_not_called()
 
@@ -654,7 +677,7 @@ run = "true"
         setup = {name: {"description": name, "needs": [], "skip_if": [name]}
                  for name in ("slow", "bad")}
 
-        async def probe(argv, _):
+        async def probe(argv, _, **kwargs):
             if argv == ["slow"]:
                 started.set()
                 try:

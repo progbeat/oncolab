@@ -10,6 +10,18 @@ from signal import SIGKILL, SIGTERM
 ProcessResult = namedtuple("ProcessResult", "args returncode stdout stderr")
 
 
+class OutputTail:
+    def __init__(self):
+        self.data = bytearray()
+
+    def write(self, data):
+        self.data.extend(data)
+        del self.data[:-4096]
+
+    def text(self):
+        return self.data.decode(errors="replace").strip()
+
+
 class CommandStreams(asyncio.subprocess.SubprocessStreamProtocol):
     def process_exited(self):
         # A failed setup shell can leave children holding its captured output.
@@ -43,10 +55,9 @@ async def finish_spawn(awaitable, own):
     return child
 
 
-async def command_result(argv, env=None, stdin=asyncio.subprocess.DEVNULL, *, timeout=None):
+async def command_result(argv, env=None, stdin=asyncio.subprocess.DEVNULL, *, timeout=None, tail=None):
     # Own the capture transports so cancellation does not wait for EOF
     # from an escaped descendant that inherited the command's output.
-    output = asyncio.subprocess.PIPE
     proc = transport = None
 
     def own(channel):
@@ -55,9 +66,17 @@ async def command_result(argv, env=None, stdin=asyncio.subprocess.DEVNULL, *, ti
 
     try:
         await finish_spawn(open_process(
-            *argv, env=env, stdin=stdin, stdout=output, stderr=output, start_new_session=True,
+            *argv, env=env, stdin=stdin, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE if tail is None else asyncio.subprocess.STDOUT, start_new_session=True,
             stream_protocol=CommandStreams), own)
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
+        async with asyncio.timeout(timeout):
+            if tail is None:
+                stdout, stderr = await proc.communicate()
+            else:
+                while data := await proc.stdout.read(65536):
+                    tail.write(data)
+                await proc.wait()
+                stdout = stderr = None
     except (asyncio.CancelledError, OSError):  # Includes TimeoutError.
         if proc is None:
             raise
@@ -113,7 +132,7 @@ def stderr_tail():
     """Capture the last 4 KiB without waiting for EOF from inherited writers."""
     reader, writer = os.pipe()
     os.set_blocking(reader, False)
-    tail = bytearray()
+    tail = OutputTail()
     loop = asyncio.get_running_loop()
 
     def drain():
@@ -121,15 +140,14 @@ def stderr_tail():
             chunk = os.read(reader, 65536)
         except BlockingIOError:
             return False
-        tail.extend(chunk)
-        del tail[:-4096]
+        tail.write(chunk)
         return bool(chunk)
 
     def read_tail():
         for _ in range(16):  # Drain queued bytes without waiting for a surviving writer.
             if not drain():
                 break
-        return tail.decode(errors="replace").strip()
+        return tail.text()
 
     loop.add_reader(reader, drain)
     try:
@@ -140,9 +158,10 @@ def stderr_tail():
         os.close(writer)
 
 
-async def start_group(argv, environment, stdin, *, stderr=asyncio.subprocess.DEVNULL):
+async def start_group(argv, environment, stdin, *, stdout=asyncio.subprocess.DEVNULL,
+                      stderr=asyncio.subprocess.DEVNULL):
     return await asyncio.create_subprocess_exec(
-        *argv, env=environment, stdin=stdin, stdout=asyncio.subprocess.DEVNULL, stderr=stderr, start_new_session=True)
+        *argv, env=environment, stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True)
 
 
 async def stop_process(child, *, grace=5):

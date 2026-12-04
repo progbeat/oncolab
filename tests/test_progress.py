@@ -172,7 +172,8 @@ assert asyncio.run(diagnostic_bytes_async(b'diagnostic\n'))
         from types import SimpleNamespace
         lifecycle = Lifecycle()
         lifecycle.nodes = {name: {"description": name} for name in ("rclone", "mount")}
-        lifecycle.services = {"rclone": SimpleNamespace(returncode=7), "mount": SimpleNamespace(returncode=0)}
+        lifecycle.services = {name: (SimpleNamespace(returncode=status), lambda: "")
+                              for name, status in (("rclone", 7), ("mount", 0))}
         with patch("time.monotonic", return_value=9), self.assertRaisesRegex(RuntimeError, "rclone exited"):
             lifecycle.check_services(event)
         event("setup-finish", 9, 1)

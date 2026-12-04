@@ -13,7 +13,7 @@ import shutil
 import sys
 import time
 from asyncio.subprocess import DEVNULL
-from contextlib import asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
 from functools import partial
 from pathlib import Path
 from signal import SIGTTOU, SIG_BLOCK, SIG_SETMASK, pthread_sigmask
@@ -22,7 +22,7 @@ if __package__:
     from .diagnostics import Diagnostics, diagnostic_bytes_async, outcome, safe_subprocess_details
     from .standard import STANDARD_SETUP
     from .env import expand_profile_env
-    from .processes import ProcessResult, command_result, run_until_signal, start_group, stderr_tail, stop_group
+    from .processes import OutputTail, ProcessResult, command_result, run_until_signal, start_group, stderr_tail, stop_group
 
 
 _ONCOLAB_COLOR = False
@@ -34,6 +34,10 @@ def remote_outcome(label, message):
 
 async def report_async(label, message):
     await diagnostic_bytes_async((remote_outcome(label, message) + "\n").encode())
+
+
+def with_details(message, *details):
+    return "\n".join(filter(None, (message, *details)))
 
 
 async def run_teardown(hook, environment):
@@ -100,9 +104,9 @@ class DriveMounts:
             if self.socket.is_socket():
                 return
             if self.server.returncode is not None:
-                break
+                raise RuntimeError(f"rclone rcd exited before opening its control socket (exit {self.server.returncode}).")
             await asyncio.sleep(.1)
-        raise RuntimeError("rclone did not open its private control socket")
+        raise RuntimeError("Timed out after 15 seconds waiting for the rclone control socket.")
 
     async def attach(self, mount):
         target = Path(mount["target"])
@@ -122,10 +126,9 @@ class DriveMounts:
     async def detach(self, target):
         target = Path(target)
         if target in self.attached:
-            child = await asyncio.create_subprocess_exec(
-                "umount", "--", target, stderr=DEVNULL, start_new_session=True)
-            if await child.wait():
-                await report_async("Cleanup incomplete", f"Could not unmount {target}.")
+            status, tail = await run_teardown(["umount", "--", target], os.environ)
+            if status:
+                await report_async("Cleanup incomplete", with_details(f"umount {target} failed (exit {status}).", tail))
                 return False
             self.attached.remove(target)
         return True
@@ -183,6 +186,7 @@ class Lifecycle:
         self.nodes = {}
         self.began = set()
         self.services = {}
+        self.service_logs = ExitStack()
         self.setup_output = None
         self.diagnostics = Diagnostics()
 
@@ -218,7 +222,8 @@ class Lifecycle:
             try:
                 result = await setup_all(run, plan, drive, self)
             finally:
-                self.check_services(setup_event, required=result == 0)
+                if detail := self.check_services(setup_event, required=result == 0):
+                    await self.write_setup_output(remote_outcome("Service exited", detail))
             status = result
             return status
         except SetupError as exc:
@@ -232,16 +237,30 @@ class Lifecycle:
                 setup_event("setup-finish", time.monotonic(), status)
 
     async def start(self, name, step, stdin):
-        argv = step["start"]
-        service = self.services[name] = await start_group(argv, self.environment, stdin)
+        writer, read_log = self.service_logs.enter_context(stderr_tail())
+        service = await start_group(step["start"], self.environment, stdin, stdout=writer, stderr=writer)
+        self.services[name] = service, read_log
+        try:
+            await self.wait_ready(step, service, read_log)
+        except Exception:
+            # Keep the child for cleanup. The readiness exception owns its diagnostic.
+            self.services[name] = service, None
+            raise
+
+    async def wait_ready(self, step, service, read_log):
         # Give an immediate exit a chance to become observable before admission.
         await asyncio.sleep(.05)
+        last_failure = ""
         if service.returncode is None:
             if not (probe := step.get("ready")):
                 return
 
+            probe_log = OutputTail()
+
             async def readiness():
-                while (await command_result(probe, self.environment)).returncode:
+                nonlocal last_failure
+                while (result := await command_result(probe, self.environment, tail=probe_log)).returncode:
+                    last_failure = f"Last completed readiness probe failed (exit {result.returncode})."
                     await asyncio.sleep(.1)
 
             tasks = asyncio.create_task(readiness()), asyncio.create_task(service.wait())
@@ -251,23 +270,27 @@ class Lifecycle:
                     if service.returncode is None:
                         return tasks[0].result()
             except TimeoutError:
-                raise RuntimeError(f"{step['description']} timed out waiting for readiness") from None
+                raise RuntimeError(with_details(f"{step['description']} timed out waiting for readiness.",
+                                                last_failure, probe_log.text(), read_log())) from None
             finally:
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
-        raise RuntimeError(f"{step['description']} exited before readiness (exit {service.returncode})")
+            last_failure = with_details(last_failure, probe_log.text())
+        raise RuntimeError(with_details(f"{step['description']} exited before readiness (exit {service.returncode}).",
+                                        last_failure, read_log()))
 
     async def skip(self, name, step, explicit_mounts):
         label = f"setup.{name.removeprefix('setup:')}.skip_if"
+        log = OutputTail()
         try:
-            result = await command_result(step["skip_if"], self.environment)
+            result = await command_result(step["skip_if"], self.environment, tail=log)
         except OSError as exc:
-            raise SetupError(f"{label} could not start: {exc.strerror}.") from None
+            raise SetupError(f"{label} could not start: {exc}") from None
         if result.returncode == 1:
             return False
         if result.returncode:
-            raise SetupError(f"{label} failed (exit {result.returncode}).")
+            raise SetupError(with_details(f"{label} failed (exit {result.returncode}).", log.text()))
         mount = step.get("mount")
         if mount and mount in explicit_mounts:
             # The user separately requested this attachment on the CLI. Only
@@ -308,17 +331,20 @@ class Lifecycle:
             raise SetupError("Could not confirm local task input.")
         return result
 
-    def check_services(self, setup_event=None, *, required=True):
-        exited = [(name, child.returncode) for name, child in self.services.items() if child.returncode is not None]
-        if exited:
+    def check_services(self, setup_event=None, *, required=True, before_payload=True):
+        messages = []
+        for name, (child, read_log) in self.services.items():
+            status = child.returncode
+            if read_log is None or status is None or (not before_payload and status == 0):
+                continue
             if setup_event:
-                ended = time.monotonic()
-                for name, status in exited:
-                    setup_event("service-exit", name, ended, status or 1)
-            if not required:
-                return
-            name, _ = exited[0]
-            raise RuntimeError(f"{self.nodes[name]['description']} exited before the main command")
+                setup_event("service-exit", name, time.monotonic(), status or 1)
+            when = " before the main command" if before_payload else ""
+            messages.append(with_details(f"{self.nodes[name]['description']} exited{when} (exit {status}).", read_log()))
+        detail = "\n".join(messages)
+        if required and detail:
+            raise RuntimeError(detail)
+        return detail
 
     async def cleanup(self, drive):
         failures = []
@@ -332,18 +358,20 @@ class Lifecycle:
                     status, tail = await run_teardown(hook, self.environment)
                     if status:
                         message = f"Teardown of {name.removeprefix('setup:')} failed (exit {status})."
-                        failures.append(message + ("\n" + tail if tail else ""))
+                        failures.append(with_details(message, tail))
                 except OSError as exc:
-                    failures.append(f"Teardown of {name.removeprefix('setup:')} failed: {exc.strerror}.")
+                    failures.append(f"Teardown of {name.removeprefix('setup:')} failed: {exc}")
             try:
-                if service := self.services.get(name):
+                if name in self.services:
+                    service, _ = self.services[name]
                     await stop_group(service)
                     del self.services[name]
                 if (target := step.get("mount_target")) and not await drive.detach(target):
                     complete = False
             except OSError as exc:
-                await report_async("Cleanup incomplete", f"Could not release {step['description']}: {exc.strerror}.")
+                await report_async("Cleanup incomplete", f"Could not release {step['description']}: {exc}")
                 complete = False
+        self.service_logs.close()
         if failures:
             await report_async("Cleanup incomplete", "\n".join(failures))
         return complete and not failures
@@ -446,6 +474,9 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
                 schedule(name)
     except ExceptionGroup as errors:
         failure = errors.exceptions[0]
+        for other in errors.exceptions[1:]:
+            if isinstance(other, (OSError, RuntimeError)):
+                report([remote_outcome("Setup failed", str(other))])
         if isinstance(failure, SetupExit):
             return failure.status
         raise failure from None
@@ -709,15 +740,20 @@ async def run_remote(plan, *, events=(None, None)):
         except Exception as exc:
             await internal_error("remote preparation", exc, plan.get("debug"))
             return 1
+        if detail := lifecycle.check_services(required=False, before_payload=False):
+            await report_async("Service exited", detail)
         await lifecycle.cleanup(drive)
         return status
     finally:
-        children = list(lifecycle.services.values())
+        children = [child for child, _ in lifecycle.services.values()]
         if drive:
             drive.seal()
             if drive.server:
                 children.append(drive.server)
-        await asyncio.gather(*(stop_group(child, grace=0) for child in children))
+        try:
+            await asyncio.gather(*(stop_group(child, grace=0) for child in children))
+        finally:
+            lifecycle.service_logs.close()
 
 
 async def start_payload(lifecycle, argv, ssh_path, profile_env, cli_env):
