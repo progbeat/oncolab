@@ -9,7 +9,7 @@ from asyncio.subprocess import DEVNULL
 from importlib.resources import files
 from tempfile import TemporaryFile
 
-from .processes import finish_spawn, stop_group
+from .processes import completed_status, start_group, stop_group
 
 
 class FileTransfers:
@@ -55,7 +55,6 @@ class FileTransfers:
             task.add_done_callback(lambda _, sock=stream: sock.close())
 
     async def send(self, stream):
-        child = None
         try:
             # A request is one source ID and a newline. The rest of
             # the socket is the producer's stdout, with native backpressure.
@@ -83,33 +82,22 @@ class FileTransfers:
             argv = source
             stream.setblocking(True)
 
-            def own(proc):
-                nonlocal child
-                child = proc
-
-            reader, writer = os.pipe()
-            with (os.fdopen(reader, "rb", buffering=0) as lifetime, os.fdopen(writer, "wb") as inherited,
-                  TemporaryFile() as diagnostic):
+            with TemporaryFile() as diagnostic:
+                spawn = asyncio.create_task(start_group(argv, None, DEVNULL, stdout=stream, stderr=diagnostic))
                 try:
-                    await finish_spawn(asyncio.create_subprocess_exec(
-                        *argv, stdin=DEVNULL, stdout=stream, stderr=diagnostic,
-                        pass_fds=(writer,), start_new_session=True), own)
+                    child = await asyncio.shield(spawn)
                     await child.wait()
                 finally:
-                    expected = {0, -signal.SIGPIPE}
-                    inherited.close()
-                    if child is not None and child.returncode is None:
-                        # EOF means the producer already exited, even before asyncio reports its status.
-                        os.set_blocking(reader, False)
-                        if lifetime.read(1) == b"":
-                            await child.wait()
-                        else:
-                            await stop_group(child, grace=0)
-                            expected.add(-signal.SIGKILL)
-                    if child is not None and child.returncode not in expected:
+                    child = await spawn
+                    status = await completed_status(child)
+                    if status is None:
+                        await stop_group(child, grace=0)
+                        if child.returncode != -signal.SIGKILL:
+                            status = child.returncode
+                    if status not in (None, 0, -signal.SIGPIPE):
                         diagnostic.seek(0)
                         self.fail(diagnostic.read(4096).decode(errors="replace").strip()
-                                  or f"Local copy exited with status {child.returncode}.")
+                                  or f"Local copy exited with status {status}.")
         except (BrokenPipeError, ConnectionResetError):
             pass  # A setup command may intentionally close its stdin early.
         except (OSError, KeyError, ValueError) as exc:

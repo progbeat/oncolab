@@ -106,6 +106,28 @@ async def run(_, command):
 
 class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
 
+    async def test_cancel_at_failed_producer_exec_keeps_os_error(self):
+        transfers = FileTransfers()
+        spawn = asyncio.create_subprocess_exec
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = str(Path(tmp) / "missing")
+            transfers.sources["input"] = [missing]
+
+            async def start(*args, **kwargs):
+                try:
+                    return await spawn(*args, **kwargs)
+                finally:
+                    sender.cancel()
+
+            stream, peer = socket.socketpair()
+            with stream, peer, patch.object(asyncio, "create_subprocess_exec", start):
+                stream.setblocking(False)
+                peer.sendall(b"input\n")
+                sender = asyncio.create_task(transfers.send(stream))
+                await asyncio.gather(sender, return_exceptions=True)
+            self.assertTrue(transfers.failure.done())
+            self.assertIn(missing, transfers.failure.result())
+
     @unittest.skipUnless(hasattr(os, "waitid") and hasattr(os, "WNOWAIT"), "requires waitid(WNOWAIT)")
     async def test_transfer_close_preserves_producer_exit_status(self):
         for action, failed in (("exit 3", True), ("kill -KILL $$", True), ("exit 0", False), ("kill -PIPE $$", False)):

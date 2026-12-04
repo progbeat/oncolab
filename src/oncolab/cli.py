@@ -37,7 +37,7 @@ from .config import default_rclone_config, parse_plan, read_rclone_config
 from .copy import copy_plan
 from .transfers import FileTransfers
 from .diagnostics import diagnostic_bytes_async, outcome
-from .processes import command_result, run_until_signal, stop_process
+from .processes import command_result, completed_status, run_until_signal, stop_process
 from .env import expand_profile_env, parse_env
 from .volumes import LocalVolumeError, exporting_volumes, private_directory
 from .progress import (
@@ -142,8 +142,7 @@ async def wait_with_upload(process, transfer, on_interrupt=None):
         finally:
             finished.cancel()
             await asyncio.gather(finished, return_exceptions=True)
-        # Sample immediately before the decision to stop SSH.
-        return process.returncode
+        return await completed_status(process)
     finally:
         if process.returncode is None:
             if on_interrupt:

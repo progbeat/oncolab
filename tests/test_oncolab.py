@@ -946,17 +946,18 @@ target = "/mnt/work"
                         ssh.stdin.close()
                         return await wait_for_exit()
 
+                    ssh.stdin.close()
+                    actual = await wait_for_exit()
+                    # The OS child has exited but its watcher has yet to publish returncode.
                     async def wait():
-                        transfer.set_result("input disappeared")
-                        try:
-                            await wait_for_exit()
-                        finally:
-                            # SSH exits while the launcher releases its wait task.
-                            ssh.stdin.close()
-                            await wait_for_exit()
+                        if not transfer.done():
+                            transfer.set_result("input disappeared")
+                            await asyncio.Future()
+                        delayed.returncode = actual
+                        return actual
 
-                    with patch.object(ssh, "wait", wait):
-                        return await cli.wait_with_upload(ssh, transfer, **kwargs)
+                    delayed = SimpleNamespace(pid=ssh.pid, returncode=None, wait=wait, terminate=lambda: None)
+                    return await cli.wait_with_upload(delayed, transfer, **kwargs)
 
                 close = cli.FileTransfers.close
 

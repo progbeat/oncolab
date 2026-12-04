@@ -175,6 +175,22 @@ async def start_group(argv, environment, stdin, *, stdout=asyncio.subprocess.DEV
         *argv, env=environment, stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True)
 
 
+async def completed_status(child):
+    """Read an already-exited child's status without racing asyncio to reap it."""
+    if child.returncode is not None:
+        return child.returncode
+    try:
+        if hasattr(os, "waitid"):
+            if os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+                return None
+        else:  # Darwin's getpgid returns ESRCH for zombies, including before waitpid.
+            os.getpgid(child.pid)
+            return None
+    except (ChildProcessError, ProcessLookupError):
+        pass  # The watcher reaped the child before publishing its result.
+    return await child.wait()
+
+
 async def stop_process(child, *, grace=5):
     if child.returncode is not None:
         return
