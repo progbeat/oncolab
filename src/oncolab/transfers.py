@@ -6,11 +6,10 @@ import signal
 import socket
 import sys
 from asyncio.subprocess import DEVNULL
-from contextlib import suppress
 from importlib.resources import files
 from tempfile import TemporaryFile
 
-from .processes import finish_spawn
+from .processes import finish_spawn, stop_group
 
 
 class FileTransfers:
@@ -88,22 +87,33 @@ class FileTransfers:
                 nonlocal child
                 child = proc
 
-            with TemporaryFile() as diagnostic:
-                await finish_spawn(asyncio.create_subprocess_exec(*argv, stdin=DEVNULL, stdout=stream,
-                                                                  stderr=diagnostic), own)
-                status = await child.wait()
-                if status not in (0, -signal.SIGPIPE):
-                    diagnostic.seek(0)
-                    raise OSError(diagnostic.read(4096).decode(errors="replace").strip() or "Local copy failed")
+            reader, writer = os.pipe()
+            with (os.fdopen(reader, "rb", buffering=0) as lifetime, os.fdopen(writer, "wb") as inherited,
+                  TemporaryFile() as diagnostic):
+                try:
+                    await finish_spawn(asyncio.create_subprocess_exec(
+                        *argv, stdin=DEVNULL, stdout=stream, stderr=diagnostic,
+                        pass_fds=(writer,), start_new_session=True), own)
+                    await child.wait()
+                finally:
+                    expected = {0, -signal.SIGPIPE}
+                    inherited.close()
+                    if child is not None and child.returncode is None:
+                        # EOF means the producer already exited, even before asyncio reports its status.
+                        os.set_blocking(reader, False)
+                        if lifetime.read(1) == b"":
+                            await child.wait()
+                        else:
+                            await stop_group(child, grace=0)
+                            expected.add(-signal.SIGKILL)
+                    if child is not None and child.returncode not in expected:
+                        diagnostic.seek(0)
+                        self.fail(diagnostic.read(4096).decode(errors="replace").strip()
+                                  or f"Local copy exited with status {child.returncode}.")
         except (BrokenPipeError, ConnectionResetError):
             pass  # A setup command may intentionally close its stdin early.
         except (OSError, KeyError, ValueError) as exc:
             self.fail(exc)
-        finally:
-            if child is not None and child.returncode is None:
-                with suppress(ProcessLookupError):
-                    child.kill()
-                await child.wait()
 
     def fail(self, exc):
         if not self.failure.done():

@@ -41,19 +41,14 @@ This command stops the test VM when the check finishes.
 )
 ```
 
-If the official CLI also fails, use its diagnostic before changing your
-Oncolab profile or SSH keys. If it prints `ok`, compare the identity used
-by each launcher.
+If this succeeds, compare the SSH identity used by each launcher.
 
 ### Setup seems slow or an expected command never starts
 
-To time preparation, keep the same profile and setup options and replace
-the payload with `true`, as in `oncolab --timings -- true`. Setup jobs
-will run again. The rows under setup identify the dependency chain to
-investigate. If a setup job fails, use its captured
-output to diagnose the command in that job. For an internal launcher failure,
-rerun with `--debug`. Remove credentials from profiles and command output
-before sharing a log.
+Keep your profile and setup options and replace the payload with `true`,
+as in `oncolab --timings -- true`. This reruns setup and shows which
+dependencies delayed launch. Use `--debug` for an internal launcher failure.
+Remove credentials before sharing command output or a profile.
 
 ### A VM service doesn't open on localhost
 

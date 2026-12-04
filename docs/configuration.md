@@ -40,11 +40,9 @@ redirected), a failed attempt ends the launch. Load the key into `ssh-agent`
 to allow retries without a passphrase prompt. Check for side effects before
 rerunning a command after a disconnect.
 
-Use `--timings` to keep preparation times on stderr, including failed steps.
-Setup's indented rows show the chain of dependencies that delayed the command.
-Start with those steps when optimizing a profile. Setup time begins at SSH
-connection and includes runner startup and delivery of the plan. A conditional
-Drive mount can show its `skip_if` as a separate step before installation.
+Use `--timings` to find what delayed command startup. It keeps the setup
+critical path on stderr, including failed steps. Setup time starts at SSH
+connection and includes runner startup and delivery of the plan.
 
 ## Local volumes
 
@@ -93,8 +91,7 @@ Oncolab loads `$XDG_CONFIG_HOME/oncolab/config.toml` (usually
 `~/.config/oncolab/config.toml`). Pass `--config FILE` to use a project file.
 Use only trusted profiles and scripts, since setup can execute code.
 
-`--profile NAME` selects one named launch profile within the file. Without
-it, the base configuration applies. Supply the command on the CLI.
+`--profile NAME` selects a named profile. Omit it to use the base configuration.
 
 ### Choosing setup jobs
 
@@ -243,10 +240,10 @@ Task `copy` accepts a short path, a table with `source`, optional `target`
 and optional `chmod`, or a list of either. Local sources resolve relative to the
 profile. Selected tasks need their local sources to exist before allocation,
 even when a VM-side `skip_if` would skip the upload. Relative VM targets use
-`workdir`. A job can consist solely of copies, or copy files before `run` or `start`. Target `-` streams one file into the
-task's stdin, leaving the main command's stdin available. A ready service
-can continue reading that stream after the command starts. A local read
-failure aborts the session.
+`workdir`. Omit `run` and `start` for a copy-only job. Target `-` streams
+one file into the task's stdin, leaving the main command's stdin available.
+A ready service can continue reading that stream after the command starts.
+A local read failure can interrupt the running command.
 
 On orderly exit, each started task's `teardown` runs before its service stops
 and its dependencies are released. Set a timeout in the hook if you need one.
@@ -276,10 +273,9 @@ run = "./install-git"
 Exit 0 skips the job and its teardown and allows dependents to proceed.
 Exit 1 runs the job. Any other exit or failure to start the check fails setup.
 To avoid an expensive prerequisite, put a `skip_if` on that prerequisite too.
-If all selected Drive mounts are skipped, they require no credentials or
-installers. Explicitly
-selected installers can still run. A local volume export can start before
-its `skip_if` is checked.
+Skipping every Drive mount skips credential transfer and implicit installers.
+Explicitly selected installers still run. A local volume export can start
+before its `skip_if` is checked.
 
 ### Google Drive mounts
 
@@ -374,9 +370,10 @@ entrypoint that changes users may lose access to root-owned FUSE mounts.
 
 ## Security and cleanup
 
-The VM schedules shutdown on command exit, including a nonzero exit, and
-oncolab returns the SSH process's status. A normal return can precede VM
-release. Reserve status 255 for SSH failures. If your command exits 255,
+The VM schedules shutdown when the command exits and can still appear in
+Colab briefly afterward. A failed local copy turns a successful command into
+exit 1. A nonzero SSH status takes precedence.
+Reserve status 255 for SSH failures. If your command exits 255,
 SSH drops, or the local launch is interrupted, oncolab requests release
 directly from Colab. If release is unconfirmed, [check the VM in Colab](troubleshooting.md#oncolab-could-not-confirm-vm-release).
 

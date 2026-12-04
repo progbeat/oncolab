@@ -6,8 +6,9 @@ import socket
 import sys
 import tempfile
 import unittest
+from contextlib import suppress
 from pathlib import Path
-from signal import SIGKILL
+from signal import SIGCONT, SIGKILL
 from unittest.mock import patch
 
 from process_fixture import run_command, wait_file
@@ -104,6 +105,31 @@ async def run(_, command):
 
 
 class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
+
+    @unittest.skipUnless(hasattr(os, "waitid") and hasattr(os, "WNOWAIT"), "requires waitid(WNOWAIT)")
+    async def test_transfer_close_preserves_producer_exit_status(self):
+        for action, failed in (("exit 3", True), ("kill -KILL $$", True), ("exit 0", False), ("kill -PIPE $$", False)):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                transfers = FileTransfers()
+                path = str(Path(tmp) / "copies.sock")
+                transfers.sources["input"] = ["sh", "-c", f"echo $$; kill -STOP $$; echo input-error >&2; {action}"]
+                await transfers.start(path)
+                reader, writer = await asyncio.open_unix_connection(path)
+                try:
+                    writer.write(b"input\n")
+                    pid = int(await asyncio.wait_for(reader.readline(), 3))
+                    os.waitid(os.P_PID, pid, os.WSTOPPED)
+                    os.kill(pid, SIGCONT)
+                    # Observe exit without reaping or yielding to the asyncio sender.
+                    with suppress(ChildProcessError):  # A threaded watcher can reap first.
+                        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                finally:
+                    await transfers.close()
+                    writer.close()
+                    await writer.wait_closed()
+                self.assertEqual(transfers.failure.done(), failed)
+                if failed:
+                    self.assertEqual(transfers.failure.result(), "input-error")
 
     async def test_accept_error_interrupts_idle_ssh(self):
         with tempfile.TemporaryDirectory() as tmp:

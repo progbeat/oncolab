@@ -753,20 +753,17 @@ class CLI(unittest.IsolatedAsyncioTestCase):
             await cli.retry_ssh("vm", options, {}, None, None, ["true"], (), {}, False, False, None, Event())
         self.assertRegex(stderr.getvalue(), r"✗ Connecting via SSH… +7\.0s")
 
-    async def test_managed_install_failure_hides_raw_traceback(self):
-
-        fault = b'Traceback (most recent call last):\n  File "/fixture/install.py", line 9, in build\nRuntimeError: private fixture'
-        for debug in (False, True):
-            drive = Mock(receive_config=AsyncMock(return_value=None))
-            drive.socket.exists.return_value = False
-            with (patch.object(remote, "command_result", new=AsyncMock(return_value=subprocess.CompletedProcess(
-                       [], 23, b"", fault))), patch("sys.stderr", new_callable=io.StringIO) as stderr):
-                status = await progress_async(lambda run: remote.setup_all(run, {"setup": {}, "mounts": {"mounts.test": {"target": "/mnt/test"}}, "debug": debug}, drive),
-                                  False, False)
-            self.assertEqual(status, 23)
-            self.assertIn("Preparing FUSE", stderr.getvalue())
-            self.assertNotIn("private fixture", stderr.getvalue())
-            self.assertEqual("install.py:9 in build" in stderr.getvalue(), debug)
+    async def test_standard_installer_reports_its_own_error(self):
+        proxy = "http://user:password@proxy.test:bad"
+        fault = f"curl: (5) Unsupported proxy syntax in '{proxy}': invalid port\n"
+        plan = {"setup": {"std:rclone": {}}, "mounts": {}}
+        with (patch.dict(os.environ, {"http_proxy": "http://word@other.test", "https_proxy": proxy}),
+              patch.object(remote, "command_result", return_value=subprocess.CompletedProcess([], 5, b"", fault.encode())),
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            status = await progress_async(lambda run: remote.setup_all(run, plan, None), False, False)
+        self.assertEqual(status, 5)
+        self.assertIn(fault.replace("user:password@", "[redacted]@"), stderr.getvalue())
+        self.assertNotIn("password", stderr.getvalue())
 
     def test_legacy_mount_profile_never_reads_or_forwards_shared_config(self):
         with tempfile.TemporaryDirectory() as tmp:

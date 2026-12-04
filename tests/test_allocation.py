@@ -582,7 +582,8 @@ class InstalledCLI(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(b"The Colab allocator exited unexpectedly", err)
                     self.assertNotIn(b"Traceback", err)
                     self.assertNotIn(b"secret-token", err)
-                    self.assertEqual(b"auth.py:12 in open_session" in err, debug)
+                    self.assertIn(b"status 2", err)
+                    self.assertNotIn(b"auth.py:12 in open_session", err)
 
     async def test_unconfirmed_vm_reports_one_actionable_outcome_without_color_to_pipe(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -628,7 +629,7 @@ time.sleep(4)
                 with patch.object(loop, "subprocess_exec", side_effect=delayed_spawn):
                     worker_task = asyncio.create_task(allocation.launch(
                         [sys.executable, "-c", script, str(started), str(cancelled)],
-                        allocation.AllocationLabel(), [], debug=False, budget=5,
+                        allocation.AllocationLabel(), [], budget=5,
                     ))
                     async with asyncio.timeout(3):
                         while not started.exists():
@@ -655,7 +656,7 @@ time.sleep(4)
             async def exercise():
                 launch = asyncio.create_task(allocation.launch(
                     [sys.executable, "-c", worker_script, str(ready)], allocation.AllocationLabel(),
-                    [], debug=False, budget=15,
+                    [], budget=15,
                 ))
                 try:
                     async with asyncio.timeout(4):

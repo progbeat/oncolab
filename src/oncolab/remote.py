@@ -19,7 +19,7 @@ from pathlib import Path
 from signal import SIGTTOU, SIG_BLOCK, SIG_SETMASK, pthread_sigmask
 
 if __package__:
-    from .diagnostics import Diagnostics, diagnostic_bytes_async, outcome, safe_subprocess_details
+    from .diagnostics import Diagnostics, diagnostic_bytes_async, outcome
     from .standard import STANDARD_SETUP
     from .env import expand_profile_env
     from .processes import OutputTail, ProcessResult, command_result, run_until_signal, start_group, stderr_tail, stop_group
@@ -440,15 +440,7 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
             if setup_event:
                 setup_event("setup-done", name, time.monotonic(), status)
         if status:
-            transcript = []
-            if name in STANDARD_SETUP:
-                # Built-in installers are managed commands, not profile
-                # hooks. Their free-form output may contain internal traces.
-                if plan.get("debug"):
-                    text = b"\n".join((result.stdout or b"", result.stderr or b"")).decode(errors="replace")
-                    transcript.extend(safe_subprocess_details(text))
-            else:
-                transcript.extend(data for data in (result.stdout, result.stderr) if data)
+            transcript = [data for data in (result.stdout, result.stderr) if data]
             transcript.append(remote_outcome("Setup failed", f"{description} (exit {result.returncode})."))
             # Publishing the result to its dependents never waits for
             # this or another job's diagnostic output.
@@ -538,8 +530,17 @@ def build_setup(plan, drive, lifecycle):
         return drive_environment(env)
 
     async def install(script, executable=None):
-        result = await command_result([*bash, script], installer_env())
-        if executable and not result.returncode and not shutil.which(executable, path=(lifecycle.environment or os.environ).get("PATH", os.defpath)):
+        env = installer_env()
+        result = await command_result([*bash, script], env)
+        if result.returncode:
+            output = (result.stdout or b"") + (result.stderr or b"")
+            # curl can echo the proxy address verbatim, including its credentials.
+            userinfo = {value.split("://", 1)[-1].rsplit("@", 1)[0] for key, value in env.items()
+                        if key.lower().endswith("_proxy") and "@" in value}
+            for credentials in sorted(userinfo - {""}, key=len, reverse=True):
+                output = output.replace(os.fsencode(credentials + "@"), b"[redacted]@")
+            return ProcessResult(result.args, result.returncode, None, output)
+        if executable and not shutil.which(executable, path=(lifecycle.environment or os.environ).get("PATH", os.defpath)):
             raise RuntimeError(f"{executable} is not on the setup PATH; include ~/.local/bin and the system paths.")
         return result
 

@@ -22,7 +22,7 @@ from signal import SIGINT, SIGKILL
 from tempfile import TemporaryFile
 from time import monotonic
 
-from .diagnostics import diagnostic_bytes, diagnostic_bytes_async, outcome, safe_subprocess_details
+from .diagnostics import diagnostic_bytes, diagnostic_bytes_async, outcome
 from .allocation_worker import ALLOCATION_FAILED
 from .duration import format_duration
 from .progress import CHECKING_LOGIN, progress_async
@@ -106,7 +106,7 @@ async def write_diagnostics_async(messages):
     await diagnostic_bytes_async(diagnostic_batch(messages))
 
 
-async def launch(argv, label, diagnostics, *, debug, budget):
+async def launch(argv, label, diagnostics, *, budget):
     events, output = socket.socketpair()
     with events, output, TemporaryFile() as error_stream:
         events.setblocking(False)
@@ -145,15 +145,11 @@ async def launch(argv, label, diagnostics, *, debug, budget):
                 except TimeoutError:
                     await abort()
                     diagnostics.append(("VM status unconfirmed", CHECK))
-            if proc.returncode != 0:
-                # Show the worker diagnostic for an expected failure. Other exits may contain third-party tracebacks.
+            # Only these exits carry diagnostics written by the allocator itself.
+            if proc.returncode in (ALLOCATION_FAILED, 130):
                 end = error_stream.seek(0, os.SEEK_END)
                 error_stream.seek(max(0, end - DIAGNOSTIC_LIMIT))
-                text = error_stream.read(DIAGNOSTIC_LIMIT).decode(errors="replace")
-                if proc.returncode in (ALLOCATION_FAILED, 130) and text:
-                    diagnostics.extend(text.splitlines())
-                elif debug:
-                    diagnostics.extend(safe_subprocess_details(text))
+                diagnostics.extend(error_stream.read(DIAGNOSTIC_LIMIT).decode(errors="replace").splitlines())
 
 
 async def supervise(proc, read, label, diagnostics, abort, *, budget, interrupted=False):
@@ -238,7 +234,7 @@ async def run_allocator(args, store, name, terminal, color, labels):
     diagnostics = []
     async def allocate(run):
         label = AllocationLabel(run.invalidate)
-        return await run(label, partial(launch, argv, label, diagnostics, debug=args.debug, budget=budget))
+        return await run(label, partial(launch, argv, label, diagnostics, budget=budget))
 
     try:
         status = await progress_async(allocate, terminal, color, labels=labels)
