@@ -714,6 +714,21 @@ async def ssh_plan(argv, *, acknowledge=True):
 
 
 class CLI(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_connection_timing_includes_last_ssh_attempt(self):
+        elapsed = 0
+        async def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+        async def fail(*args, **kwargs):
+            await advance(3)
+            raise cli.SSHFailure(255, b"")
+
+        options = SimpleNamespace(attempts=2, retry_backoff=1, timings=True, forward_agent=False, debug=False)
+        with (patch.object(cli, "monotonic", lambda: elapsed), patch.object(cli, "run_session", fail),
+              patch.object(asyncio, "sleep", advance), patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            await cli.retry_ssh("vm", options, {}, None, None, ["true"], (), {}, False, False, None, Event())
+        self.assertRegex(stderr.getvalue(), r"✗ Connecting via SSH… +7\.0s")
+
     async def test_managed_install_failure_hides_raw_traceback(self):
 
         fault = b'Traceback (most recent call last):\n  File "/fixture/install.py", line 9, in build\nRuntimeError: private fixture'
@@ -976,8 +991,8 @@ target = "/mnt/work"
 
     async def test_failed_export_before_dispatch_reports_only_its_cause(self):
         from types import SimpleNamespace
-        args = SimpleNamespace(debug=False, timings=True, attempts=1, forward_agent=False)
-        for phase in ("allocation", "ssh"):
+        for phase, timings in (("allocation", False), ("allocation", True), ("ssh", True)):
+            args = SimpleNamespace(debug=False, timings=timings, attempts=1, forward_agent=False)
             entered = asyncio.Event()
             async def wait(*_args, **_kw):
                 entered.set()
@@ -998,10 +1013,12 @@ target = "/mnt/work"
                     volumes={name: {"source": tmp, "target": "/mnt/" + name, "read_only": True}
                              for name in ("one", "two")})
             self.assertEqual(status, 1)
-            self.assertEqual(stderr.getvalue().splitlines()[-1], "[Local volume setup failed] export unavailable")
+            errors = [line for line in stderr.getvalue().splitlines() if line.startswith("[")]
+            self.assertCountEqual(errors, [f"[Local volume setup failed] {name!r} ({tmp!r}): export unavailable"
+                                           for name in ("one", "two")])
             self.assertNotIn("[cancelled]", stderr.getvalue())
             failures = [line.strip() for line in stderr.getvalue().splitlines() if "✗" in line]
-            self.assertEqual(len(failures), 2)
+            self.assertEqual(len(failures), 2 if timings else 0)
             for name, row in zip(("one", "two"), sorted(failures)):
                 self.assertRegex(row, rf"^✗ Starting local NFS export {name}…\s+\d+\.\d+s$")
 

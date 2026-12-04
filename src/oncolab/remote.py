@@ -22,7 +22,7 @@ if __package__:
     from .diagnostics import Diagnostics, diagnostic_bytes_async, outcome, safe_subprocess_details
     from .standard import STANDARD_SETUP
     from .env import expand_profile_env
-    from .processes import ProcessResult, command_result, run_until_signal, start_group, stop_group
+    from .processes import ProcessResult, command_result, run_until_signal, start_group, stderr_tail, stop_group
 
 
 _ONCOLAB_COLOR = False
@@ -37,37 +37,13 @@ async def report_async(label, message):
 
 
 async def run_teardown(hook, environment):
-    # Wait for the hook itself. A detached descendant can keep stderr open.
-    reader, writer = os.pipe()
-    os.set_blocking(reader, False)
-    tail = bytearray()
-    loop = asyncio.get_running_loop()
-
-    def drain():
-        try:
-            chunk = os.read(reader, 65536)
-        except BlockingIOError:
-            return False
-        tail.extend(chunk)
-        del tail[:-4096]
-        return bool(chunk)
-
-    loop.add_reader(reader, drain)
-    try:
+    with stderr_tail() as (writer, read_tail):
         child = await start_group(hook, environment, DEVNULL, stderr=writer)
         try:
             status = await child.wait()
         finally:
             await stop_group(child)
-        if status:
-            for _ in range(16):  # Only drain queued bytes, even with a surviving writer.
-                if not drain():
-                    break
-        return status, tail.decode(errors="replace").strip()
-    finally:
-        loop.remove_reader(reader)
-        os.close(reader)
-        os.close(writer)
+        return status, read_tail() if status else ""
 
 
 def drive_environment(profile):

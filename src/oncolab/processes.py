@@ -3,7 +3,7 @@ import asyncio
 import os
 import signal
 from collections import namedtuple
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from signal import SIGKILL, SIGTERM
 
 
@@ -106,6 +106,38 @@ async def run_until_signal(work):
         for number, handler in previous.items():
             loop.remove_signal_handler(number)
             signal.signal(number, handler)
+
+
+@contextmanager
+def stderr_tail():
+    """Capture the last 4 KiB without waiting for EOF from inherited writers."""
+    reader, writer = os.pipe()
+    os.set_blocking(reader, False)
+    tail = bytearray()
+    loop = asyncio.get_running_loop()
+
+    def drain():
+        try:
+            chunk = os.read(reader, 65536)
+        except BlockingIOError:
+            return False
+        tail.extend(chunk)
+        del tail[:-4096]
+        return bool(chunk)
+
+    def read_tail():
+        for _ in range(16):  # Drain queued bytes without waiting for a surviving writer.
+            if not drain():
+                break
+        return tail.decode(errors="replace").strip()
+
+    loop.add_reader(reader, drain)
+    try:
+        yield writer, read_tail
+    finally:
+        loop.remove_reader(reader)
+        os.close(reader)
+        os.close(writer)
 
 
 async def start_group(argv, environment, stdin, *, stderr=asyncio.subprocess.DEVNULL):

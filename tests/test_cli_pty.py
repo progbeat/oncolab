@@ -245,17 +245,33 @@ raise SystemExit(asyncio.run(run()))
     async def test_plan_accept_failure_stops_ssh_and_releases_vm(self):
         launcher = """
 import asyncio, errno, os
+from pathlib import Path
 from unittest.mock import patch
 from oncolab.cli import main
-with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(errno.EMFILE, os.strerror(errno.EMFILE))):
+original = asyncio.SelectorEventLoop.sock_accept
+async def accept(loop, sock):
+    retrying = os.environ.get("TEST_SSH_RETRY")
+    if not retrying or (sock.getsockname().endswith("copies.sock") and
+                        Path(os.environ["XDG_CONFIG_HOME"], "bootstrap-stores").exists()):
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+    return await original(loop, sock)
+with patch.object(asyncio.SelectorEventLoop, "sock_accept", accept):
     raise SystemExit(main())
 """
-        with self.launch_fixture() as (root, _, env):
-            env["TEST_RELEASE_MARKER"] = str(root / "released")
-            result = await run_command([sys.executable, "-c", launcher, "--", "true"], env=env, timeout=5)
-            self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertIn(os.strerror(errno.EMFILE).encode(), result.stderr)
-            self.assertTrue((root / "released").exists())
+        copy = ["--copy", __file__, "--timings"]
+        for options, retry, label in (([], False, "Could not start session"), (copy, False, "Copy failed"), (copy, True, "Copy failed")):
+            with self.subTest(label=label), self.launch_fixture() as (root, _, env):
+                env["TEST_RELEASE_MARKER"] = str(root / "released")
+                if retry:
+                    env.update(TEST_SSH_RETRY="transient", COLAB_CLI_RETRY_BACKOFF="0")
+                result = await run_command([sys.executable, "-c", launcher, "--attempts", "0", *options, "--", "true"],
+                                           env=env, timeout=5)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                errors = [line for line in result.stderr.decode().splitlines() if not line.startswith("✓")]
+                if retry:
+                    self.assertRegex(errors.pop(), r"^✗ Connecting via SSH… +\d+\.\ds$")
+                self.assertEqual(errors, [f"[{label}] [Errno {errno.EMFILE}] {os.strerror(errno.EMFILE)}"])
+                self.assertTrue((root / "released").exists())
 
     async def test_installed_cli_preserves_piped_stdin(self):
         with self.launch_fixture() as (_, oncolab, env):
@@ -421,7 +437,7 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
         from unittest.mock import AsyncMock, Mock, patch
         from oncolab.cli import interactive_ssh, open_progress_terminal
 
-        for reason, expected in (("copy", 1), ("disconnect", 255), ("hangup", 37)):
+        for reason, expected in (("copy", None), ("disconnect", 255), ("hangup", 37)):
             with self.subTest(reason=reason), ExitStack() as resources:
                 master, slave = pty.openpty()
                 outer = resources.enter_context(os.fdopen(master, "rb", buffering=0))
@@ -454,7 +470,7 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
                     finish = Mock()
                     code, _ = await asyncio.wait_for(interactive_ssh(cmd, failure, b"HANDOFF", display, channels, log, finish, asyncio.Event(), asyncio.Event()), 3)
                     self.assertEqual(code, expected)
-                    finish.assert_called_once_with(None if reason == "copy" else expected)
+                    finish.assert_called_once_with(expected)
 
     async def test_vm_release_precedes_drain_of_completed_ssh_output(self):
         for close_terminal in (False, True):

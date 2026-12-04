@@ -92,6 +92,54 @@ teardown = ["true"]
 
 
 class VolumeLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_write_queue_reports_the_source_error(self):
+        requests = []
+        async def malformed(reader, writer):
+            requests.append(await reader.readuntil(b"\r\n\r\n"))
+            writer.write(response)
+            await writer.drain()
+            writer.close()
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            control = str(Path(directory) / "rc")
+            async with await asyncio.start_unix_server(malformed, control):
+                for response, detail, retry in (
+                    (b"HTTP/1.0 200 OK\r\n\r\n{", b"invalid JSON", False),
+                    (b'HTTP/1.0 500 Error\r\n\r\n{"error":"multiple VFS active"}', b"HTTP 500: multiple VFS active", True),
+                ):
+                    requests.clear()
+                    with (patch("oncolab.volumes.RC_TIMEOUT", .65),
+                          patch("oncolab.volumes.diagnostic_bytes_async") as warn):
+                        async with running_process(["cat"], stdin=asyncio.subprocess.PIPE) as child:
+                            await LocalVolumes({}, False).finish_writes("volume", child, control)
+                    self.assertEqual(len(requests) > 1, retry)
+                    warn.assert_awaited_once()
+                    self.assertIn(detail, warn.await_args.args[0])
+
+    async def test_exporter_startup_preserves_its_stderr(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rclone = Path(directory) / "rclone"
+            rclone.write_text("#!/bin/sh\necho 'cannot bind export socket' >&2\nexit 17\n")
+            rclone.chmod(0o755)
+            dispatched = asyncio.Event()
+            async def slow_probe(*_):
+                dispatched.set()
+                await asyncio.sleep(0)
+                return True
+            plans = dict.fromkeys(("one", "two"), {"source": directory, "read_only": True})
+            with (patch("shutil.which", return_value=str(rclone)),
+                  patch("oncolab.volumes.lacks_nfs", side_effect=slow_probe) as probe):
+                with self.assertRaisesRegex(OSError, "cannot bind export socket") as failed:
+                    async with exporting_volumes(plans, False, dispatched):
+                        await dispatched.wait()
+                        self.fail("diagnosing a failed export allowed the launch to continue")
+                self.assertIn("Install rclone", await failed.exception.diagnostic())
+                probe.reset_mock()
+                async with exporting_volumes(plans, False, dispatched) as exports:
+                    reports = await asyncio.gather(*exports.ports.values())
+            self.assertTrue(all("cannot bind export socket" in report for report in reports))
+            probe.assert_awaited_once()
+
     async def test_stalled_write_queues_do_not_stop_a_responsive_export(self):
         async def empty_queue(reader, writer):
             await reader.readuntil(b"\r\n\r\n")

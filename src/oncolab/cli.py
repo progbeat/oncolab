@@ -160,7 +160,7 @@ def ssh_outcome(status, log_path, on_final_ssh_exit=None):
     log = log_tail(log_path) if status is not None and (status == 255 or status < 0) else b""
     if on_final_ssh_exit:
         on_final_ssh_exit(status)
-    return 1 if status is None else status, log
+    return status, log
 
 
 
@@ -368,7 +368,7 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
                 await session
             outcome = session.result()
             if not active:
-                run.end_setup(outcome[0])
+                run.end_setup(1 if outcome[0] is None else outcome[0])
                 await run.finish_display()
             return outcome
         finally:
@@ -684,6 +684,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     if not session.done() and not attempted.is_set():
                         serving.result()  # SSH is still waiting for the plan.
                 status, log = await session
+                if status is None:  # The launcher stopped SSH for a reported copy failure.
+                    run.end_setup(1)
+                    return 1
                 if not attempted.is_set() and status in (-SIGINT, 130):
                     raise KeyboardInterrupt
                 if attempted.is_set() and 0 <= status < 255:
@@ -844,7 +847,7 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
     connection = AllocationLabel()
     wait = AllocationLabel()
     number = 0
-    had_ssh_failure = False
+    retain_failed_connect = False
     started = monotonic()
     timing_output = None
     connect_end = None
@@ -880,7 +883,8 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
                                    **({"volumes": volumes} if volumes else {}),
                                    on_connect_end=record_connect_end, vm=vm)
             except SSHFailure as exc:
-                had_ssh_failure = True
+                retain_failed_connect = True
+                record_connect_end(monotonic())
                 if attempted.is_set():
                     raise
                 if not exc.retry or (args.attempts and number >= args.attempts):
@@ -898,15 +902,14 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
                             record_connect_end(monotonic())
 
                     await run_step(wait, backoff, terminal, color, labels=labels)
-    except asyncio.CancelledError:
-        # A sibling may cancel a healthy first attempt. Only retain an SSH
-        # outcome already observed (including a failed attempt in backoff).
-        if had_ssh_failure or timing_output is not None:
+    except BaseException as exc:
+        if not isinstance(exc, asyncio.CancelledError):
+            retain_failed_connect = True
+        raise
+    finally:
+        # A sibling may cancel a healthy attempt. Retain any earlier SSH failure and its backoff.
+        if retain_failed_connect or timing_output is not None:
             await finish_connect(False)
-        raise
-    except BaseException:
-        await finish_connect(False)
-        raise
 
 
 def execute(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *,
@@ -945,11 +948,11 @@ async def execute_async(args, command, config, ini, known_hosts, copies, task_gr
         await write_diagnostic_async(cancel_footer(echo, color))
         raise
     except LocalVolumeError as exc:
-        for name, (reason, started, ended) in exc.failures.items():
+        for failure in (exc, *exc.siblings):
             if args.timings:
-                label = f"Starting local NFS export {name}…" if name else "Starting local NFS exports…"
-                await diagnostic_bytes_async(completed_rows([(0, label, started, ended, 1)], labels, color))
-            await write_diagnostic_async(outcome("Local volume setup failed", reason, color=color))
+                label = f"Starting local NFS export {failure.name}…" if failure.name else "Starting local NFS exports…"
+                await diagnostic_bytes_async(completed_rows([(0, label, failure.started, failure.ended, 1)], labels, color))
+            await write_diagnostic_async(outcome("Local volume setup failed", await failure.diagnostic(), color=color))
     except (AllocationError, OSError) as exc:
         await write_diagnostic_async(outcome("Could not start session", str(exc), color=color))
     except Exception as exc:

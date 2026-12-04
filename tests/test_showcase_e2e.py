@@ -77,7 +77,7 @@ class Showcase(unittest.IsolatedAsyncioTestCase):
         await self.run_case(streamed=False, runner_killed=True)
 
     async def test_failed_export_during_remote_setup_retains_forward_timing(self):
-        for failure in ("export", "forward"):
+        for failure in ("export", "rc-error", "forward"):
             with self.subTest(failure=failure):
                 await self.run_case(streamed=False, export_failure=failure)
 
@@ -169,9 +169,12 @@ with socket.socket(socket.AF_UNIX) as listener:
             request.read(int(headers["Content-Length"]))
         while not Path(sys.argv[0]).with_name("vm").joinpath("prepared").exists():
             time.sleep(.02)
-        body = b'{"addr":"127.0.0.1:9100"}'
-        peer.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode())
-        peer.sendall(body if os.environ["TEST_NFS_FAILURE"] == "forward" else body[:1])
+        failed = os.environ["TEST_NFS_FAILURE"] == "rc-error"
+        if os.environ["TEST_NFS_FAILURE"] == "export":
+            print("export response interrupted", file=sys.stderr, flush=True)
+        body = b'{"error":"is a file not a directory"}' if failed else b'{"addr":"127.0.0.1:9100"}'
+        peer.sendall(f"HTTP/1.1 {500 if failed else 200} Status\r\nContent-Length: {len(body)}\r\n\r\n".encode())
+        peer.sendall(body[:1] if os.environ["TEST_NFS_FAILURE"] == "export" else body)
 sys.stdin.buffer.read()
 ''')
                 rclone.chmod(0o755)
@@ -192,8 +195,11 @@ sys.stdin.buffer.read()
                 self.assertRegex(result.stderr, r"✗ Connecting NFS export for /mnt/vol… +\d+\.\ds")
                 rows = [line for line in result.stderr.splitlines() if line.lstrip().startswith(("✓", "✗"))]
                 self.assertEqual(len({len(line) for line in rows}), 1, rows)
-                reason = "remote port forwarding failed" if export_failure == "forward" else "Could not start local NFS export"
+                reason = {"forward": "remote port forwarding failed", "export": "rclone serve/start: invalid JSON",
+                          "rc-error": "rclone serve/start: HTTP 500: is a file not a directory"}[export_failure]
                 self.assertEqual(result.stderr.count(reason), 1)
+                if export_failure == "export":
+                    self.assertIn("export response interrupted", result.stderr)
                 if export_failure == "forward":
                     self.assertIn("ssh -O forward exited with status 23.", result.stderr)
                 self.assertNotIn("Missing SSH port", result.stderr)
