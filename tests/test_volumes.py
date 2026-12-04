@@ -195,6 +195,11 @@ class VolumeLifecycleTests(unittest.IsolatedAsyncioTestCase):
                         await volumes.ports["fixture"]
         exclusions = [args[args.index("--exclude") + 1] for args, _ in spawn.call_args_list]
         self.assertEqual(exclusions, [f"/{PRIVATE_ROOT.name}/**"] * 2)
+        with (tempfile.TemporaryDirectory() as project, patch.object(tempfile, "tempdir", project),
+              patch.object(cli, "allocate", return_value=(None, 1)) as allocate):
+            await cli.execute_async(Mock(debug=False), ["true"], {}, None, None, (), {}, False, False, None)
+        store = allocate.await_args.args[3]
+        self.assertTrue(store.is_relative_to(Path("/tmp") / PRIVATE_ROOT.name), store)
 
     def test_mount_hook_respects_the_current_mount_at_the_target(self):
         with tempfile.TemporaryDirectory(prefix="volume target \r\v") as target:

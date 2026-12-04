@@ -27,7 +27,6 @@ from importlib.resources import files
 from pathlib import Path
 from signal import SIGINT, SIGWINCH, SIGTTOU, SIG_BLOCK, SIG_SETMASK, getsignal, pthread_sigmask, signal
 from subprocess import SubprocessError
-from tempfile import TemporaryDirectory
 from asyncio import Event
 from time import monotonic
 
@@ -40,7 +39,7 @@ from .transfers import FileTransfers
 from .diagnostics import diagnostic_bytes_async, outcome
 from .processes import command_result, run_until_signal, stop_process
 from .env import expand_profile_env, parse_env
-from .volumes import LocalVolumeError, exporting_volumes
+from .volumes import LocalVolumeError, exporting_volumes, private_directory
 from .progress import (
     ALLOCATING, CONNECTING, WAITING, completed_rows, display_label, preparation_labels,
     progress_async, run_step,
@@ -567,7 +566,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
     trust = (["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}"]
              if known_hosts else ["-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={os.devnull}"])
     async with AsyncExitStack() as resources:
-        tmp = resources.enter_context(TemporaryDirectory(prefix="oc-", dir="/tmp"))
+        tmp = resources.enter_context(private_directory())
         ssh = ["ssh", "-F", os.devnull, "-S", f"{tmp}/ssh", "-A" if forward else "-a"]
         # The proxy can write credentials in HTTP response bodies to stderr.
         proxy_command = f"{shlex.join(proxy)} 2>/dev/null"
@@ -928,7 +927,7 @@ async def execute_async(args, command, config, ini, known_hosts, copies, task_gr
     try:
         async with exporting_volumes(volumes, color, attempted) as exports, AsyncExitStack() as resources:
             if store is None:
-                directory = resources.enter_context(TemporaryDirectory(prefix="oncolab-session-"))
+                directory = resources.enter_context(private_directory())
                 store = Path(directory) / "sessions.json"
             vm = VMSession(store, color, debug=args.debug)
             try:

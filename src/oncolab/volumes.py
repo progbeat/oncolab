@@ -15,8 +15,18 @@ from .diagnostics import diagnostic_bytes_async, outcome
 from .processes import command_result, finish_spawn, stderr_tail, stop_process
 from .progress import display_label
 
-PRIVATE_ROOT = Path("/tmp").resolve() / f"oc-volumes-{os.geteuid()}"
+# Unix sockets need the short /tmp spelling even where it is a symlink.
+PRIVATE_ROOT = Path("/tmp") / f"oc-volumes-{os.geteuid()}"
 RC_TIMEOUT = 8
+
+
+def private_directory():
+    """Create launcher state under the directory excluded from local exports."""
+    PRIVATE_ROOT.mkdir(mode=0o700, exist_ok=True)
+    info = PRIVATE_ROOT.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise OSError(f"Oncolab state directory {PRIVATE_ROOT} must be private to the current user.")
+    return TemporaryDirectory(dir=PRIVATE_ROOT)
 
 
 class RcloneError(OSError):
@@ -96,11 +106,8 @@ class LocalVolumes:
     def start(self, jobs, dispatched):
         if not (rclone := shutil.which("rclone")):
             raise OSError("Local volumes require rclone on this computer. Install rclone and try again.")
-        PRIVATE_ROOT.mkdir(mode=0o700, exist_ok=True)
-        info = PRIVATE_ROOT.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise OSError("Local volume state directory is not private.")
-        temporary = Path(self.resources.enter_context(TemporaryDirectory(dir=PRIVATE_ROOT)))
+        temporary = Path(self.resources.enter_context(private_directory()))
+        private_tree = PRIVATE_ROOT.resolve()
         environment = {k: v for k, v in os.environ.items() if not k.startswith("RCLONE_")}
         unsupported = None
         checking = asyncio.Lock()
@@ -119,11 +126,11 @@ class LocalVolumes:
             args = [rclone, "hashsum", "CRC32", "--rc", "--config", os.devnull, "--rc-no-auth",
                     "--rc-addr", f"unix://{control}", "--cache-dir", str(temporary / str(number))]
             source = Path(volume["source"])
-            if any(entry.samefile(PRIVATE_ROOT) for entry in (source, *source.parents)):
+            if any(entry.samefile(private_tree) for entry in (source, *source.parents)):
                 raise OSError("A local volume cannot export private volume state.")
-            for parent in PRIVATE_ROOT.parents:
+            for parent in private_tree.parents:
                 if source.samefile(parent):
-                    args.extend(["--exclude", f"/{PRIVATE_ROOT.relative_to(parent)}/**"])
+                    args.extend(["--exclude", f"/{private_tree.relative_to(parent)}/**"])
                     break
             child = await finish_spawn(asyncio.create_subprocess_exec(
                 *args, stdin=PIPE, stdout=DEVNULL, stderr=writer,
