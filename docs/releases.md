@@ -23,8 +23,8 @@ Merging triggers publication to GitHub Releases and PyPI. Enable GitHub
 Immutable Releases before merging and protect version tags. The workflow can
 detect disabled immutability only after publication.
 
-If a release fails, inspect the existing release and tag before retrying at
-the same commit. Never move a published tag or replace a published asset. If
+Before retrying a failed release, verify that any existing tag points to the
+exact commit that passed tests. Never move a published tag or replace a published asset. If
 PyPI upload fails after GitHub publication, fix the cause and rerun **only the
 failed job** on the original workflow run. It needs the manifest digest from
 the successful release job. Investigate a digest mismatch before retrying.

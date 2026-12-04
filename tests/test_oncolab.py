@@ -14,7 +14,7 @@ from threading import Event
 from unittest.mock import AsyncMock, Mock, patch
 
 from oncolab.progress import progress_async
-from oncolab import cli, remote
+from oncolab import cli, remote, standard
 from oncolab.config import ConfigError, plan
 
 from process_fixture import run_command
@@ -223,9 +223,11 @@ mount = { source = "gdrive:b", target = "/mnt/b" }
                 path.touch()
             with (patch.dict(os.environ, {"HOME": tmp, "XDG_CONFIG_HOME": str(root / "xdg")}, clear=True),
                   patch("oncolab.config.which", return_value=None)):
-                for expected in paths:
-                    self.assertEqual(plan(profile)[1], expected)
-                    expected.unlink()
+                with self.assertRaisesRegex(ConfigError, "RCLONE_CONFIG"):
+                    plan(profile)
+                for unused in paths[:-1]:
+                    unused.unlink()
+                self.assertEqual(plan(profile)[1], paths[-1])
                 with patch.dict(os.environ, {"RCLONE_CONFIG": str(root / "custom.conf")}):
                     self.assertEqual(plan(profile)[1], root / "custom.conf")
                     profile.write_text(mount + '[rclone]\nconfig = "override.conf"\n')
@@ -245,8 +247,8 @@ mount = { source = "gdrive:b", target = "/mnt/b" }
             root = Path(tmp)
             wrapper = root / "rclone"
             selected = root / "portable config.conf"
-            wrapper.write_text('#!/bin/sh\n[ "$*" = "config file" ] || exit 2\n'
-                               + f"printf 'Configuration file is stored at:\\n%s\\n' {shlex.quote(str(selected))}\n")
+            reply = shlex.quote(json.dumps({"config": str(selected)}))
+            wrapper.write_text(f'#!/bin/sh\n[ "$*" = "rc --loopback config/paths" ] || exit 2\necho {reply}\n')
             wrapper.chmod(0o700)
             selected.touch()
             (root / ".rclone.conf").touch()
@@ -384,7 +386,7 @@ class RemoteMounts(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(("setup-job", "drive-config", "Receiving Drive config…", ()), events)
             self.assertEqual(status, 0)
             self.assertCountEqual([call.args[0][-1] for call in install.await_args_list],
-                                  [remote.FUSE, remote.RCLONE])
+                                  [standard.FUSE, standard.RCLONE])
             for call in install.await_args_list:
                 self.assertEqual(call.args[1], drive.environment)
             self.assertEqual(drive.environment, expected)
@@ -581,7 +583,7 @@ run = "true"
         real_command = remote.command_result
 
         async def command(argv, env, *args, **kwargs):
-            if argv[-1] in (remote.FUSE, remote.RCLONE):
+            if argv[-1] in (standard.FUSE, standard.RCLONE):
                 return subprocess.CompletedProcess([], 0)
             return await real_command(argv, env, *args, **kwargs)
 
@@ -692,7 +694,7 @@ run = "true"
                 install.return_value = subprocess.CompletedProcess([], 0)
                 self.assertEqual(await remote.setup_all(run, fixture, drive), 0)
                 self.assertCountEqual([call.args[0][-1] for call in install.await_args_list],
-                                      [remote.FUSE, remote.RCLONE])
+                                      [standard.FUSE, standard.RCLONE])
                 if drive:
                     drive.start.assert_awaited_once()
                     drive.attach.assert_awaited_once()
@@ -837,47 +839,8 @@ target = "/mnt/work"
                 self.assertEqual(cli.main(), 0, stderr.getvalue())
             self.assertNotIn("SECRET_FIXTURE", stderr.getvalue())
 
-    def test_ssh_failure_reports_the_observed_status_without_replaying_proxy_output(self):
-        for status, diagnostic, reason in (
-            (255, b"[colab] WebSocket upgrade rejected (HTTP 503): private token\nConnection closed by remote host",
-             "[colab] WebSocket upgrade rejected (HTTP 503)"),
-            (255, b"unknown upstream diagnostic with a private token", "SSH exited with status 255."),
-            (255, b'[colab] private-tenant-token (HTTP 503): details\n  File "/private/secret.py", line 9, in connect'
-                  b'\n[colab] Forbidden (HTTP 403): body', "HTTP 503"),
-            (-15, b"", "SSH terminated by signal 15."),
-        ):
-            with self.subTest(status=status):
-                failure = cli.SSHBootstrapError(status, b"", proxy_stderr=io.BytesIO(diagnostic), debug=True)
-                self.assertEqual(failure.lines, [reason])
-                self.assertTrue(failure.retry)
-
-    def test_native_ssh_diagnostics_do_not_change_retry_policy(self):
-        refused = b"mux_client_request_session: session request failed: Session open refused by peer"
-        log = refused + b"\nFailed to connect to new control master\nclient_loop: send disconnect: Broken pipe"
-        self.assertIn(refused.decode(), cli.SSHBootstrapError(255, log).reason)
-        heading = b"[colab] WebSocket upgrade rejected (HTTP 400): private body"
-        self.assertTrue(cli.SSHBootstrapError(255, b"", proxy_stderr=io.BytesIO(heading)).retry)
-        native = b"Unable to negotiate with vm port 22: no matching host key type found."
-        failure = cli.SSHBootstrapError(255, native, proxy_stderr=io.BytesIO(heading.replace(b"400", b"503")))
-        self.assertTrue(failure.retry)
-        self.assertIn(native.decode(), failure.lines)
-
-    def test_definitive_colab_ssh_rejections_are_permanent_and_masked(self):
-        for diagnostic in (
-            b"[colab] Server rejected pubkey: unsupported key type. fixture-secret",
-            b"[colab] Server rejected pubkey (HTTP 400): fixture-secret",
-            b"[colab] Server rejected request: missing pubkey header. fixture-secret",
-            b"[colab] Endpoint not found (HTTP 404): fixture-secret",
-            b"[colab] --identity /fixture-secret: file not found.",
-            b"[colab] ssh-keygen produced no key for fixture-secret.",
-            b"To authorize colab-cli, visit this URL in any browser:\nhttps://fixture-secret",
-            b"No valid default credentials found. fixture-secret",
-        ):
-            with self.subTest(diagnostic=diagnostic):
-                failure = cli.SSHBootstrapError(255, b"", proxy_stderr=io.BytesIO(diagnostic))
-                self.assertFalse(failure.retry)
-                self.assertTrue(failure.rejected)
-                self.assertNotIn("fixture-secret", failure.reason)
+    def test_ssh_signal_without_a_diagnostic(self):
+        self.assertEqual(cli.SSHBootstrapError(-15, b"").reason, "SSH terminated by signal 15.")
 
     def test_named_copy_and_cli_copy_reject_overlapping_destinations(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -915,7 +878,7 @@ target = "/mnt/work"
               self.assertRaises(cli.SSHBootstrapError) as caught):
             asyncio.run(cli.reverse_port(["ssh"], "vm", 1234))
         self.assertFalse(caught.exception.retry)
-        self.assertEqual(caught.exception.reason, refusal.decode())
+        self.assertEqual(caught.exception.lines, [refusal.decode()])
 
     def test_local_launcher_stops_only_on_ssh_failure_and_preserves_status(self):
         with tempfile.TemporaryDirectory() as tmp:

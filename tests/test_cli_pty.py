@@ -66,18 +66,12 @@ if mode := os.environ.get("TEST_SSH_RETRY"):
         key = "/long-path" * 60 + "/id_ed25519"
         log_path.write_text(f'Load key "{key}": invalid format\nroot@colab-runtime: Permission denied (publickey).')
         raise SystemExit(255)
-    if mode == "gone":
-        Path(proxy[-1]).write_text("[colab] Error: No active sessions found.")
-        raise SystemExit(255)
-    if mode in ("proxy-auth", "proxy-403", "proxy-503"):
-        assert proxy[-2] == "2>"
-        log_path = Path(proxy[-1])
-        assert log_path.stat().st_mode & 0o777 == 0o600
-        heading = {"proxy-auth": "Server rejected pubkey", "proxy-403": "Forbidden (HTTP 403)",
-                   "proxy-503": "WebSocket upgrade rejected (HTTP 503)"}[mode]
-        body = "x" * 20000 + '\n  File "/private/fixture-secret.py", line 1, in connect'
-        log_path.write_text("x" * 50000 + f"\n[colab] {heading}: {body}\n")
-
+    if mode in ("proxy-auth", "proxy-renamed"):
+        async def run_proxy():
+            command = next(arg.removeprefix("ProxyCommand=") for arg in argv if arg.startswith("ProxyCommand="))
+            proxy = await asyncio.create_subprocess_shell(command)
+            assert await proxy.wait() == 1
+        asyncio.run(run_proxy())
         raise SystemExit(255)
 if os.environ.get("TEST_SSH_FAILURE"):
     raise SystemExit(255)
@@ -97,6 +91,9 @@ if mode:
     attempts = root / "serial-attempts"
     count = int(attempts.read_text()) if attempts.exists() else 0
     attempts.write_text(str(count + 1))
+    if mode == "signal":
+        log_path.write_text("last SSH diagnostic")
+        os.kill(os.getpid(), signal.SIGTERM)
     if count == 0 and mode in ("before", "read-ahead"):
         if mode == "before":
             log_path.write_text("mux_client_request_session: session request failed: Session open refused by peer")
@@ -141,6 +138,7 @@ if "-T" in argv:
         log_path.write_text("Connection closed by remote host")
         raise SystemExit(255)
     if command[-1] == "exit-255":
+        log_path.write_text("an OpenSSH notice from before the command")
         print("user output")
         print("mux_client_request_session: this is payload stderr", file=sys.stderr)
         raise SystemExit(255)
@@ -150,7 +148,7 @@ assert "-t" in argv and os.isatty(0)
 if os.environ.get("TEST_FULL_TTY"):
     sock.sendall(b'["exit",255]\n')
     assert stream.read(1) == b"1"
-    os.write(1, b"Z" * 8192)
+    os.write(1, b"COMPLETED_OUTPUT")
     raise SystemExit(255)
 os.environ["SSH_TTY"] = os.ttyname(0)
 root = Path(os.environ["XDG_CONFIG_HOME"])
@@ -234,7 +232,7 @@ async def run():
 raise SystemExit(asyncio.run(run()))
 ''')
         ssh.chmod(0o755)
-        env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", NO_COLOR="1",
+        env = dict(os.environ, HOME=str(root), PATH=f"{root}:{os.environ['PATH']}", NO_COLOR="1",
                    TERM="xterm-256color", XDG_CONFIG_HOME=str(root), **fake_runtime(root))
         return oncolab, env
 
@@ -290,17 +288,15 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
             self.assertEqual(result.returncode, 255)
             self.assertTrue(released.is_file())
 
-    async def test_ssh_retry_uses_same_vm_and_auth_errors_stop(self):
+    async def test_ssh_retry_uses_status_and_same_vm(self):
         for mode, attempts, expected_calls, succeeded, message in (
             ("transient", "0", 3, True, b""),
             ("unknown", "0", 3, True, b""),
             ("transient", "2", 2, False, b"kex_exchange_identification: Connection closed by remote host"),
             ("auth", "2", 2, False, b'Load key "' + b"/long-path" * 60
              + b'/id_ed25519": invalid format\nroot@colab-runtime: Permission denied (publickey).'),
-            ("gone", "0", 1, False, b"[colab] Error: No active sessions found."),
-            ("proxy-auth", "0", 1, False, b"[colab] Server rejected pubkey"),
-            ("proxy-403", "0", 1, False, b"[colab] Forbidden (HTTP 403)"),
-            ("proxy-503", "2", 2, False, b"[colab] WebSocket upgrade rejected (HTTP 503)"),
+            ("proxy-auth", "2", 2, False, b""),
+            ("proxy-renamed", "2", 2, False, b""),
         ):
             with self.subTest(mode=mode, attempts=attempts), self.launch_fixture() as (root, oncolab, env):
                 released = root / "released"
@@ -316,12 +312,22 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
                 if succeeded:
                     self.assertEqual(result.stderr, b"")
                 else:
-                    self.assertEqual(result.stderr, message + b"\n")
+                    self.assertEqual(result.stderr.splitlines(), [*message.splitlines(), b"SSH exited with status 255."])
                 self.assertNotIn(b"fixture-secret", result.stderr)
+
+    async def test_proxy_closure_keeps_native_ssh_diagnostic(self):
+        with self.launch_fixture() as (root, oncolab, env):
+            (root / "ssh").unlink()
+            env["TEST_SSH_RETRY"] = "proxy-auth"
+            native = await run_command(["ssh", "-F", os.devnull, "-T", "-o", "ProxyCommand=false",
+                                        "root@colab-runtime", "true"], env=env)
+            result = await run_command([oncolab, "--debug", "--attempts", "1", "--", "true"], env=env)
+            self.assertEqual((native.returncode, result.returncode), (255, 255))
+            self.assertEqual(result.stderr.splitlines(), [*native.stderr.splitlines(), b"SSH exited with status 255."])
 
     async def test_retries_stop_once_the_plan_was_sent(self):
         for mode, budget, count, status in (
-            ("before", 2, 1, 255), ("after", 2, 1, 255), ("read-ahead", 2, 1, 255),
+            ("before", 2, 1, 255), ("after", 2, 1, 255), ("read-ahead", 2, 1, 255), ("signal", 2, 1, 143),
         ):
             with self.subTest(mode=mode, budget=budget), self.launch_fixture() as (root, oncolab, env):
                 env.update(TEST_SERIAL_RETRY=mode, COLAB_CLI_RETRY_BACKOFF="0",
@@ -333,7 +339,9 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
                 self.assertEqual(result.stderr.count("✓ Connecting via SSH".encode()), 1, result.stderr)
                 self.assertEqual(result.stderr.count("Connecting via SSH…".encode()), 1, result.stderr)
                 self.assertEqual(result.stdout, b"done\n" if not status else b"")
-                self.assertEqual((root / "released").is_file(), status == 255)
+                self.assertTrue((root / "released").is_file())
+                if mode == "signal":
+                    self.assertIn(b"last SSH diagnostic\nSSH terminated by signal 15.", result.stderr)
 
     async def test_runner_lost_before_first_event_retains_failed_timings(self):
         with self.launch_fixture() as (_, oncolab, env):
@@ -343,17 +351,20 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
             self.assertRegex(result.stderr.decode(), r"✗ Setting up… +\d+\.\ds\n  ✗ Starting remote setup… +\d+\.\ds")
 
     async def test_interactive_ssh_timing_reports_refused_and_unconfirmed_entry(self):
-        for mode in ("before", "after"):
+        for mode, budget, status in (("before", 1, 255), ("after", 1, 255), ("signal", 2, 143)):
             with self.subTest(mode=mode), self.launch_fixture() as (root, oncolab, env):
                 env.update(TEST_SERIAL_RETRY=mode, COLAB_CLI_RETRY_BACKOFF="0")
                 master, slave = pty.openpty()
                 try:
-                    result = await run_command([oncolab, "--timings", "--attempts", "1", "--", "true"], env=env,
+                    result = await run_command([oncolab, "--timings", "--attempts", str(budget), "--", "true"], env=env,
                                             stdin=slave, stdout=slave, stderr=subprocess.PIPE, timeout=12)
                 finally:
                     os.close(slave)
                     os.close(master)
-                self.assertEqual(result.returncode, 255, result.stderr)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual((root / "serial-attempts").read_text(), str(budget))
+                if mode == "signal":
+                    self.assertIn(b"last SSH diagnostic\nSSH terminated by signal 15.", result.stderr)
                 self.assertEqual(result.stderr.count("Connecting via SSH…".encode()), 1)
                 self.assertIn("✓ Connecting via SSH…".encode(), result.stderr)
                 self.assertIn("✗ Starting remote setup…".encode(), result.stderr)
@@ -406,7 +417,9 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
                         os.write(channels[0], b"x" * 4096)
                 failure = None
                 display = Mock(finish_display=AsyncMock())
-                script = "import time; print('B' * 8192, flush=True); "
+                # Only the outer terminal is full. The child must be able to
+                # finish its write and exit even with a small private PTY queue.
+                script = "import time; print('output', flush=True); "
                 if reason == "copy":
                     failure = asyncio.get_running_loop().create_future()
                     display.pause_display.side_effect = lambda: failure.done() or failure.set_result("input disappeared")
@@ -434,6 +447,13 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
                 master, slave = pty.openpty()
                 try:
                     termios.tcflow(slave, termios.TCOOFF)
+                    # Some PTYs accept writes while output is paused.
+                    with open(os.ttyname(slave), "wb", buffering=0) as filler:
+                        os.set_blocking(filler.fileno(), False)
+                        for data in (b"x" * 4096, b"x"):
+                            with self.assertRaises(BlockingIOError):
+                                while True:
+                                    os.write(filler.fileno(), data)
                     async with running_process([oncolab, "--", "true"], env=env, stdin=slave, stdout=slave,
                                                stderr=subprocess.DEVNULL) as proc:
                         try:
@@ -444,15 +464,16 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
                                 master = None
                             else:
                                 termios.tcflow(slave, termios.TCOON)
+                        if not close_terminal:
+                            os.set_blocking(master, False)
+                            output = bytearray()
+                            async with asyncio.timeout(6):
+                                while b"COMPLETED_OUTPUT" not in output:
+                                    try:
+                                        output.extend(os.read(master, 65536))
+                                    except BlockingIOError:
+                                        await asyncio.sleep(.01)
                         self.assertEqual(await asyncio.wait_for(proc.wait(), 6), 255)
-                        if close_terminal:
-                            continue
-                        os.set_blocking(master, False)
-                        output = bytearray()
-                        with self.assertRaises(BlockingIOError):
-                            while True:
-                                output.extend(os.read(master, 65536))
-                        self.assertIn(b"Z" * 8192, output)
                 finally:
                     os.close(slave)
                     if master is not None:
@@ -620,7 +641,7 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
                 result = await run_command([oncolab, "--attempts", "0", "--", name], env=env,
                                         stdin=subprocess.DEVNULL, timeout=12)
                 self.assertEqual((result.returncode, result.stdout), (255, b""))
-                self.assertEqual(result.stderr, f"{explanation}\n".encode())
+                self.assertEqual(result.stderr.splitlines(), [explanation.encode(), b"SSH exited with status 255."])
 
     def test_delayed_ssh_handoff(self):
         for outcome, expected, flag in (
@@ -642,7 +663,7 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
                 if outcome in ("retry-input", "auth-refusal"):
                     env["COLAB_CLI_RETRY_BACKOFF"] = "0"
                 if outcome == "success":
-                    env.update(HOME=str(root), PYTHONIOENCODING="ascii")
+                    env["PYTHONIOENCODING"] = "ascii"
                 if outcome == "timings":
                     (root / "oncolab").mkdir(exist_ok=True)
                     (root / "oncolab/config.toml").write_text('[env]\nSAVED_TTY = "${SSH_TTY}"\n')

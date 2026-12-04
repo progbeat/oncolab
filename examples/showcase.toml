@@ -1,12 +1,13 @@
 # Supply the local input files beside this profile before running it.
-# Setup renders to the VM only. To publish to Drive, use the main command:
+# Preview at http://localhost:8080 while this shell is open:
+# oncolab --config examples/showcase.toml -- bash
+# To publish to Drive and exit:
 # oncolab --config examples/showcase.toml -- bash -ec '
 #   mkdir -p "$COLAB_DRIVE/oncolab-example"
 #   cp -- .oncolab-example/public/index.html "$COLAB_DRIVE/oncolab-example/"
 # '
 
 workdir = "/content"
-# Open http://localhost:8080 while the preview service is running.
 ports = ["8080:8765"]
 
 [env]

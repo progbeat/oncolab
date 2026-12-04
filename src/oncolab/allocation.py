@@ -58,14 +58,15 @@ def colab_python():
     colab = shutil.which("colab")
     if not colab:
         raise AllocationError("Colab CLI not found. Run 'uv tool install google-colab-cli'.")
+    bin_dir = Path(colab).resolve().parent
+    python = bin_dir / "python"
+    if (bin_dir.parent / "pyvenv.cfg").is_file() and os.access(python, os.X_OK):
+        return [str(python)]
     with open(colab, "rb") as script:
-        lines = [script.readline(4096).decode("utf-8", "replace").strip() for _ in range(3)]
-    if lines[0].startswith("#!"):
-        command = shlex.split(lines[0][2:])
-        if command in (["/bin/sh"], ["/bin/bash"]) and lines[1].startswith("'''exec' "):
-            # uv uses a shell trampoline for interpreter paths containing spaces.
-            command = shlex.split(lines[1][len("'''exec' "):].split(' "$0" "$@"', 1)[0])
-        elif command[:2] == ["/usr/bin/env", "-S"]:
+        first = script.readline(4096).decode("utf-8", "replace").strip()
+    if first.startswith("#!"):
+        command = shlex.split(first[2:])
+        if command[:2] == ["/usr/bin/env", "-S"]:
             command = [command[0], *command[2:]]
         if command and re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)?t?)?", Path(command[-1]).name):
             return command

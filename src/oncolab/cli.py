@@ -13,7 +13,6 @@ import fcntl
 import inspect
 import json
 import os
-import re
 import secrets
 import shlex
 import socket
@@ -21,7 +20,6 @@ import sys
 import termios
 import tty
 import zlib
-from collections import deque
 from contextlib import AsyncExitStack, ExitStack, closing, contextmanager, suppress
 from importlib.metadata import version
 from importlib.resources import files
@@ -31,13 +29,13 @@ from tempfile import TemporaryDirectory
 from asyncio import Event
 from time import monotonic
 
-from . import diagnostics, processes
+from . import diagnostics, processes, standard
 from .allocation import (AllocationError, AllocationLabel, run_allocator, write_diagnostic, write_diagnostic_async,
                          write_diagnostics, write_diagnostics_async)
 from .config import default_rclone_config, parse_plan, read_rclone_config
 from .copy import copy_plan
 from .transfers import FileTransfers
-from .diagnostics import diagnostic_bytes_async, outcome, safe_subprocess_details
+from .diagnostics import diagnostic_bytes_async, outcome
 from .processes import command_result, run_until_signal, stop_process
 from .env import expand_profile_env, parse_env
 from .volumes import LocalVolumeError, exporting_volumes
@@ -503,7 +501,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
     proxy, identity, public = ssh_options(name, store)
     ssh_host = "root@colab-runtime"
     remote_prefix = "/dev/shm/oncolab-" + secrets.token_hex(12)
-    remote = "\n".join((f"_ONCOLAB_DEBUG = {debug!r}", inspect.getsource(diagnostics), inspect.getsource(processes),
+    remote = "\n".join((f"_ONCOLAB_DEBUG = {debug!r}", inspect.getsource(diagnostics), inspect.getsource(processes), inspect.getsource(standard),
                         inspect.getsource(expand_profile_env), files("oncolab").joinpath("remote.py").read_text()))
     labels = preparation_labels(config, bool(copies), volumes.plans if volumes else None)
     config = dict(config)
@@ -577,11 +575,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
              if known_hosts else ["-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={os.devnull}"])
     async with AsyncExitStack() as resources:
         tmp = resources.enter_context(TemporaryDirectory(prefix="oc-", dir="/tmp"))
-        ssh = ["ssh", "-F", os.devnull, "-S", f"{tmp}/ssh", "-o", "LogLevel=ERROR", "-A" if forward else "-a"]
-        # Keep proxy diagnostics out of the user command’s stderr.
-        proxy_log = Path(tmp) / "proxy-ssh.log"
-        proxy_log.touch(mode=0o600)
-        proxy_command = f"{shlex.join(proxy)} 2> {shlex.quote(str(proxy_log))}"
+        ssh = ["ssh", "-F", os.devnull, "-S", f"{tmp}/ssh", "-A" if forward else "-a"]
+        # The proxy can write credentials in HTTP response bodies to stderr.
+        proxy_command = f"{shlex.join(proxy)} 2>/dev/null"
         # Let the command client exit even if a forwarded TCP connection is
         # still open. Its local master owns the forwards until launch cleanup.
         async def close_forwards():
@@ -697,12 +693,11 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     await claimed  # Drain the acknowledgement even when SSH exits immediately.
                 # Once authenticated, a direct SSH client may have consumed
                 # stdin. Only the terminal relay knows which bytes it forwarded.
-                if not connected.done() or (status == 255 and not attempted.is_set()
+                ssh_failed = status < 0 or status == 255
+                if not connected.done() or (ssh_failed and not attempted.is_set()
                                             and channels and not input_forwarded.is_set()):
-                    with proxy_log.open("rb") as proxy_stderr:
-                        raise SSHBootstrapError(status, log, proxy_stderr=proxy_stderr, debug=debug,
-                                                retry=False if input_forwarded.is_set() else None)
-                if status == 255:
+                    raise SSHBootstrapError(status, log, retry=False if input_forwarded.is_set() else None)
+                if ssh_failed:
                     run.end_setup(status)
                     await run.finish_display()
                     await SSHBootstrapError(status, log).report()
@@ -718,70 +713,17 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         return await progress_async(launch, bool(channels), color, labels=labels, setup=True, timings=timings)
 
 
-def colab_ssh_error(line):
-    # HTTP bodies, URLs and tracebacks in the proxy log can contain credentials.
-    # Keep the CLI's own error heading, including its HTTP status.
-    if line.startswith("[colab] "):
-        heading = line.partition(":")[0]
-        if heading in ("[colab] Server rejected pubkey (HTTP 400)", "[colab] Authentication failed (HTTP 401)",
-                       "[colab] Forbidden (HTTP 403)", "[colab] Endpoint not found (HTTP 404)"):
-            return heading, True
-        for prefix in (
-            "[colab] Server rejected request: missing pubkey header",
-            "[colab] Server rejected pubkey: unsupported key type", "[colab] Server rejected pubkey",
-            "[colab] Error: No active sessions found.", "[colab] no SSH public key found",
-            "[colab] failed to derive public key", "[colab] ssh-keygen produced no key",
-        ):
-            if line.startswith(prefix):
-                return prefix, True
-        if re.fullmatch(r"\[colab\] --identity .+: file not found\.", line):
-            return "[colab] --identity …: file not found.", True
-        if re.match(r"\[colab\] session '[^']+' not found\.", line, re.I):
-            return "[colab] session '…' not found.", True
-        if heading in ("[colab] WebSocket connection failed", "[colab] WebSocket upgrade failed without an HTTP status",
-                       "[colab] Bad gateway (HTTP 502)", "[colab] SSH session limit reached (HTTP 429)",
-                       "[colab] Already-active SSH session (HTTP 429)") or re.fullmatch(
-                           r"\[colab\] WebSocket upgrade rejected \(HTTP [0-9]{3}\)", heading):
-            return heading, False
-        if status := re.search(r"\((HTTP [0-9]{3})\)$", heading):
-            return status[1], False
-    for prefix in ("No valid default credentials found.", "To authorize colab-cli, visit this URL in any browser:"):
-        if line.startswith(prefix):
-            return prefix, True
-    return None, False
-
-
 class SSHBootstrapError(Exception):
-    def __init__(self, status, stderr, *, proxy_stderr=None, debug=False, retry=None):
+    def __init__(self, status, stderr, *, retry=None):
         self.status = status
         # -E keeps OpenSSH errors separate from the command's stderr.
         self.lines = [display_label(line) for line in (stderr or b"").decode(errors="replace").splitlines() if line]
-        self.rejected = False
-        details = deque(maxlen=32)
-        self.reason = " · ".join(self.lines) or (
-            f"SSH terminated by signal {-status}." if status < 0 else f"SSH exited with status {status}.")
-        start_of_line = True
-        while proxy_stderr is not None and (raw := proxy_stderr.readline(4096)):
-            first, start_of_line = start_of_line, raw.endswith(b"\n")
-            if not first:
-                continue
-            line = raw.decode(errors="replace").rstrip("\r\n")
-            heading, rejected = colab_ssh_error(line)
-            if heading:
-                self.lines.insert(0, heading)
-                self.reason = heading
-                self.rejected |= rejected
-                details.clear()
-                break  # Never parse the response body, even for --debug.
-            if debug:
-                details.extend(safe_subprocess_details(line))
-        if not self.lines:
-            self.lines.append(self.reason)
-        self.lines.extend(details)
-        self.retry = (status == 255 or status < 0) and not self.rejected if retry is None else retry
+        self.status_line = f"SSH terminated by signal {-status}." if status < 0 else f"SSH exited with status {status}."
+        self.reason = " · ".join([self.status_line, *self.lines])
+        self.retry = (status == 255 or status < 0) if retry is None else retry
 
     async def report(self):
-        await diagnostic_bytes_async(("\n".join(self.lines) + "\n").encode())
+        await diagnostic_bytes_async(("\n".join([*self.lines, self.status_line]) + "\n").encode())
 
 
 def debug_details(exc):

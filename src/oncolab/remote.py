@@ -20,6 +20,7 @@ from signal import SIGTTOU, SIG_BLOCK, SIG_SETMASK, pthread_sigmask
 
 if __package__:
     from .diagnostics import Diagnostics, diagnostic_bytes_async, outcome, safe_subprocess_details
+    from .standard import STANDARD_SETUP
     from .env import expand_profile_env
     from .processes import ProcessResult, command_result, run_until_signal, start_group, stop_group
 
@@ -68,46 +69,6 @@ async def run_teardown(hook, environment):
         os.close(reader)
         os.close(writer)
 
-
-# On Ubuntu 24.04 x86-64, rclone only needs the mount helper, not an apt upgrade.
-FUSE = r'''
-command -v fusermount3 >/dev/null && exit 0
-. /etc/os-release
-if [ "$ID:$VERSION_ID:$(uname -m)" = "ubuntu:24.04:x86_64" ]; then
-    tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
-    if curl -fsSL --max-time 12 https://archive.ubuntu.com/ubuntu/pool/main/f/fuse3/fuse3_3.14.0-5build1_amd64.deb -o "$tmp/fuse.deb" &&
-       printf '%s  %s\n' 1e5580eeb72e830f0b242254b2438669a94c9912abf1e2f188b2992f188cc995 "$tmp/fuse.deb" | sha256sum -c --status &&
-       dpkg-deb -x "$tmp/fuse.deb" "$tmp/root"; then
-        helper=$(find "$tmp/root" -type f -name fusermount3 -print -quit)
-        if [ -n "$helper" ] && "$helper" --version >/dev/null; then
-            install -D -m 755 "$helper" "$HOME/.local/bin/fusermount3"
-            exit 0
-        fi
-    fi
-fi
-apt-get update -qq && apt-get install -y -qq fuse3
-'''
-RCLONE = r'''
-rclone rc --help 2>/dev/null | grep -q -- --unix-socket && exit 0
-case "$(uname -m)" in
-    x86_64) arch=amd64 ;;
-    aarch64) arch=arm64 ;;
-    *) echo "Unsupported rclone architecture" >&2; exit 1 ;;
-esac
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-version=v1.76.0
-case "$arch" in
-    amd64) sha=b00f00b3266c3764413afe599d3ec316f6f43b3e0ea8a0bc1d186d2133e46df7 ;;
-    arm64) sha=ee169016675e23a69d77240565133ff7dbc9b33d16fa8f7053d4af39f1eaeb78 ;;
-esac
-archive="rclone-$version-linux-$arch"
-curl -fsSL "https://downloads.rclone.org/$version/$archive.zip" -o "$tmp/rclone.zip"
-printf '%s  %s\n' "$sha" "$tmp/rclone.zip" | sha256sum -c --status
-unzip -p "$tmp/rclone.zip" "$archive/rclone" > "$tmp/rclone"
-install -D -m 755 "$tmp/rclone" "$HOME/.local/bin/rclone"
-'''
 
 def drive_environment(profile):
     # Backend settings are useful, but the control socket belongs to the runner.
@@ -476,7 +437,7 @@ async def run_setup_jobs(run, plan, drive, lifecycle, report):
                 setup_event("setup-done", name, time.monotonic(), status)
         if status:
             transcript = []
-            if name in ("fuse", "rclone"):
+            if name in STANDARD_SETUP:
                 # Built-in installers are managed commands, not profile
                 # hooks. Their free-form output may contain internal traces.
                 if plan.get("debug"):
@@ -575,23 +536,20 @@ def build_setup(plan, drive, lifecycle):
             raise RuntimeError(f"{executable} is not on the setup PATH; include ~/.local/bin and the system paths.")
         return result
 
-    standards = {"std:fusermount3": ("fuse", "Preparing FUSE…", FUSE),
-                 "std:rclone": ("rclone", "Preparing rclone…", RCLONE)}
-
     def setup_key(name):
-        return standards[name][0] if name in standards else f"setup:{name}"
+        return name if name in STANDARD_SETUP else f"setup:{name}"
 
-    for name, (key, description, script) in standards.items():
+    for name, (description, script) in STANDARD_SETUP.items():
         if use_drive or name in setup:
             executable = name.removeprefix("std:") if name in setup else None
-            add(key, description, partial(install, script, executable), *workdir_ready, *env_ready, implicit=name not in setup)
+            add(name, description, partial(install, script, executable), *workdir_ready, *env_ready, implicit=name not in setup)
 
     if use_drive:
         async def start_drive():
             drive.environment = installer_env()
             await drive.start()
         add("drive-config", "Receiving Drive config…", partial(drive.receive_config, plan), *root, implicit=True)
-        add("rcd", "Starting Drive mounts…", start_drive, "fuse", "rclone", "drive-config", implicit=True)
+        add("rcd", "Starting Drive mounts…", start_drive, *STANDARD_SETUP, "drive-config", implicit=True)
         for name in cli_mounts:
             mount = plan["mounts"][name]
 
@@ -620,7 +578,7 @@ def build_setup(plan, drive, lifecycle):
         step.update(argv=[*hook, "mount", *args], teardown=[*hook, "unmount", *args])
 
     for name, step in setup.items():
-        if name in standards:
+        if name in STANDARD_SETUP:
             continue
         dependencies = [setup_key(dep) for dep in step["needs"]]
         if copy_supplies_workdir:

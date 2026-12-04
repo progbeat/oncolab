@@ -183,8 +183,8 @@ class Protocol(unittest.TestCase):
             for response, hint, retry, uncertain in (
                 (http(400), "HTTP 400 Bad Request", False, False),
                 (TimeoutError(), "timed out", True, True),
-                (TruncatedResponse(), "Could not reach Google Colab", True, True),
-                (CertificateError(), "trusted certificates", False, True),
+                (TruncatedResponse(), "Colab response transfer failed", True, True),
+                (CertificateError(), "^TLS connection to Colab failed$", False, True),
                 (ProxyError("could not reach proxy on port 407"), "network proxy", True, True),
                 (proxy_auth, "HTTP 407", False, False),
                 (RefreshError(), "sign-in service is temporarily unavailable", True, False),

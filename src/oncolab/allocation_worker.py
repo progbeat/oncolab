@@ -170,9 +170,11 @@ class Allocation:
         except ConnectTimeout:
             raise Failure("Colab connection timed out", retry=True, detail="connection timed out") from None
         except SSLError:
-            raise Failure("Could not establish secure TLS with Colab; check the trusted certificates.",
+            raise Failure("TLS connection to Colab failed", uncertain=method == "POST") from None
+        except (ChunkedEncodingError, ContentDecodingError) as exc:
+            raise Failure(f"Colab response transfer failed ({type(exc).__name__})", retry=True,
                           uncertain=method == "POST") from None
-        except (Timeout, ConnectionError, ChunkedEncodingError, ContentDecodingError) as exc:
+        except (Timeout, ConnectionError) as exc:
             if isinstance(exc, ProxyError) and getattr(exc.response, "status_code", None) == 407:
                 raise Failure("HTTP 407 Proxy Authentication Required") from None
             cause = exc.args[0] if exc.args else None

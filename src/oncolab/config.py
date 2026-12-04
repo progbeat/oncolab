@@ -7,6 +7,7 @@ Do not allocate a VM, start SSH, or execute setup here.
 
 import asyncio
 import graphlib
+import json
 import os
 import re
 import tomllib
@@ -15,9 +16,7 @@ from pathlib import Path, PurePosixPath
 from shutil import which
 
 from .processes import command_result
-
-
-STANDARD_SETUP = {"std:fusermount3": "Preparing FUSE…", "std:rclone": "Preparing rclone…"}
+from .standard import STANDARD_SETUP
 
 
 class ConfigError(ValueError):
@@ -320,7 +319,7 @@ def parse_plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=Non
     jobs = selected_setup(entries, command, cli_needs, volume_specs)
     for name, needs in jobs.items():
         if name in STANDARD_SETUP:
-            setup[name] = {"description": STANDARD_SETUP[name], "needs": []}
+            setup[name] = {"description": STANDARD_SETUP[name][0], "needs": []}
             continue
         if name in volume_specs:
             continue
@@ -394,16 +393,14 @@ async def default_rclone_config():
 
     if executable := which("rclone"):
         try:
-            result = await command_result([executable, "config", "file"], timeout=5)
-            if result.returncode:
-                raise OSError("rclone config file failed")
-            output = result.stdout
-        except OSError:
-            raise ConfigError("Could not query the local rclone config; set [rclone].config for mounts") from None
-        header = b"Configuration file is stored at:\n"
-        if output.startswith(header) and (path := output[len(header):].removesuffix(b"\n")):
-            return Path(os.fsdecode(path))
-        raise ConfigError("No local rclone config path reported by rclone; set [rclone].config for mounts")
+            result = await command_result([executable, "rc", "--loopback", "config/paths"], timeout=5)
+            if not result.returncode:
+                path = json.loads(result.stdout)["config"]
+                if isinstance(path, str) and Path(path).is_absolute():
+                    return Path(path)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        raise ConfigError("Could not query the local rclone config; set [rclone].config or RCLONE_CONFIG")
 
     candidates = []
     if xdg := os.environ.get("XDG_CONFIG_HOME"):
@@ -414,9 +411,11 @@ async def default_rclone_config():
         pass
     else:
         candidates.extend((home / ".config/rclone/rclone.conf", home / ".rclone.conf"))
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
+    found = {path.resolve() for path in candidates if path.is_file()}
+    if len(found) == 1:
+        return found.pop()
+    if found:
+        raise ConfigError("Multiple local rclone configs found; select one with [rclone].config or RCLONE_CONFIG")
     raise ConfigError("No local rclone config found; create one with rclone config or set [rclone].config")
 
 

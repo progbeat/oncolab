@@ -17,6 +17,7 @@ from wcwidth import clip, width, wrap
 
 from .diagnostics import diagnostic_bytes_async
 from .duration import format_duration
+from .standard import STANDARD_SETUP
 
 ALLOCATING = "Creating Colab VM…"
 CHECKING_LOGIN = "Checking Colab sign-in…"
@@ -25,7 +26,6 @@ CONNECTING = "Connecting via SSH…"
 SETTING_UP = "Setting up…"
 STARTING_SETUP = "Starting remote setup…"
 COPYING = "Copying files…"
-DRIVE_PREPARATION = ("Preparing FUSE…", "Preparing rclone…", "Starting Drive mounts…")
 
 
 def display_label(label):
@@ -41,7 +41,8 @@ def preparation_labels(plan, has_copy=False, volumes=None):
     setup = plan.get("setup", {})
     labels.extend("  " + display_label(step["description"]) for step in setup.values())
     if mounts := plan.get("mounts"):
-        labels.extend("  " + label for label in (*DRIVE_PREPARATION, "Receiving Drive config…", "Removing temporary Drive config…"))
+        labels.extend("  " + label for label, _ in STANDARD_SETUP.values())
+        labels.extend(("  Starting Drive mounts…", "  Receiving Drive config…", "  Removing temporary Drive config…"))
         claimed = {step.get("mount") for step in setup.values()}
         labels.extend(display_label(f"  Mounting {name.removeprefix('mounts.')}…") for name in mounts if name not in claimed)
     for name, volume in (volumes or {}).items():

@@ -11,7 +11,10 @@ def fake_runtime(root):
 
 def fake_colab(root):
     """Use a fake Python launcher so the installed CLI is exercised offline."""
-    launcher = root / "python"
+    tools = root / "colab tool"
+    tools.joinpath("bin").mkdir(parents=True)
+    tools.joinpath("pyvenv.cfg").touch()
+    launcher = tools / "bin/python"
     launcher.write_text(
         f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(root / 'allocator.py'))} \"$@\"\n"
     )
@@ -21,6 +24,10 @@ import json, os, sys, time
 from pathlib import Path
 if Path(sys.argv[1]).name == "colab":
     del sys.argv[1]
+    if "--proxy-mode" in sys.argv:
+        heading = "Forbidden (HTTP 403)" if os.environ["TEST_SSH_RETRY"] == "proxy-auth" else "new wording"
+        print(f"[colab] {heading}: https://private/fixture-secret", file=sys.stderr)
+        sys.exit(1)
 assert sys.argv[1] == "-I" and sys.argv[2].endswith("/allocation_worker.py")
 if sys.argv[3:4] == ["--stop"]:
     assert sys.argv[4] == "fixture-vm"
@@ -56,6 +63,7 @@ if mode == "cancel":
 store, name = sys.argv[3:5]
 Path(store).write_text(json.dumps({name: {"endpoint": "fixture-vm"}}))
 """)
-    colab = root / "colab"
+    colab = tools / "bin/colab"
+    (root / "colab").symlink_to(colab)
     colab.write_text("#!/bin/sh\n" + "'''exec' " + shlex.quote(str(launcher)) + ' "$0" "$@"\n' + "' '''\n")
     colab.chmod(0o755)

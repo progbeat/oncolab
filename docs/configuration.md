@@ -34,8 +34,6 @@ finite budget stops. Wait the requested interval before starting again.
 | `COLAB_CLI_RETRY_BACKOFF` | Initial retry delay in seconds | 1 |
 | `COLAB_CLI_REQUEST_TIMEOUT` | Colab API request timeout in seconds | 120 |
 
-OpenSSH uses the same exit status for authentication and network failures.
-To inspect a persistent key error on the first attempt, use `--attempts 1`.
 Once SSH connects, oncolab can retry only while it controls the terminal
 input and has forwarded neither input nor the setup plan. Check for side
 effects before starting a failed command again.
@@ -43,9 +41,8 @@ effects before starting a failed command again.
 Use `--timings` to keep preparation times on stderr, including failed steps.
 Setup's indented rows show the chain of dependencies that delayed the command.
 Start with those steps when optimizing a profile. Setup time begins at SSH
-connection and includes runner startup and delivery of the plan. A job's
-duration includes its `skip_if` check. Network delay and rounding can cause
-the displayed durations to differ slightly from the total.
+connection and includes runner startup and delivery of the plan. A conditional
+Drive mount can show its `skip_if` as a separate step before installation.
 
 ## Local volumes
 
@@ -85,8 +82,8 @@ replacement in place.
 Exports last for the lifetime of the launcher. Writes are cached locally and
 may take time to reach the source directory. On orderly exit, oncolab waits
 for rclone's write queue to drain while rclone responds. An interruption or
-an unresponsive rclone can leave writes unconfirmed. Verify important
-results in the local directory before ending the session.
+an unresponsive rclone can leave writes unconfirmed. Even after a VM-side
+`fsync`, verify important results in the local source directory.
 
 ## Profiles
 
@@ -227,7 +224,8 @@ if dependents must wait until the service can accept work. The probe has
 
 For `run`, `start`, `ready` and `teardown`, a string runs in Bash with
 `-e -o pipefail`. Use an array for exact arguments without shell expansion.
-To share environment values across commands, use `[env]`.
+Each hook has its own process. Put shared values in `[env]` so later
+hooks and the command see them.
 
 ```toml
 [setup.install]
@@ -241,8 +239,9 @@ copy = { source = "input.txt", target = "data/input.txt", chmod = 0o644 }
 
 Task `copy` accepts a short path, a table with `source`, optional `target`
 and optional `chmod`, or a list of either. Local sources resolve relative to the
-profile. Relative VM targets use `workdir`. A job can consist solely of copies,
-or copy files before `run` or `start`. Target `-` streams one file into the
+profile. Selected tasks need their local sources to exist before allocation,
+even when a VM-side `skip_if` would skip the upload. Relative VM targets use
+`workdir`. A job can consist solely of copies, or copy files before `run` or `start`. Target `-` streams one file into the
 task's stdin, leaving the main command's stdin available. A ready service
 can continue reading that stream after the command starts. A local read
 failure aborts the session.
@@ -250,7 +249,8 @@ failure aborts the session.
 On orderly exit, each started task's `teardown` runs before its service stops
 and its dependencies are released. Set a timeout in the hook if you need one.
 If a hook fails, the remaining hooks still run and the command keeps its exit
-status. Save critical results before teardown because an interruption can skip hooks.
+status. Hooks are skipped if setup fails or the main command cannot start.
+Ctrl+C can also interrupt cleanup. Save critical results before teardown.
 
 For older profiles, rename `depends` to `needs`. Migrate a local `script`
 using the `copy` and Bash options in the install task above.
@@ -273,8 +273,9 @@ run = "./install-git"
 
 Exit 0 skips the job and its teardown and allows dependents to proceed.
 Exit 1 runs the job. Any other exit or failure to start the check fails setup.
-Skipping a job still runs its selected prerequisites. If all selected Drive
-mounts are skipped, they require no credentials or installers. Explicitly
+To avoid an expensive prerequisite, put a `skip_if` on that prerequisite too.
+If all selected Drive mounts are skipped, they require no credentials or
+installers. Explicitly
 selected installers can still run. A local volume export can start before
 its `skip_if` is checked.
 
@@ -317,9 +318,11 @@ All Drive mounts use one rclone config. Oncolab looks for it in this order.
 1. `[rclone].config` accepts `~` and resolves relative paths beside the profile.
 2. `RCLONE_CONFIG` resolves relative paths from the invocation directory
    and treats a quoted `~` literally.
-3. If rclone is installed locally, oncolab uses the result of `rclone config file`.
-4. Otherwise it looks for `$XDG_CONFIG_HOME/rclone/rclone.conf`,
-   `~/.config/rclone/rclone.conf`, then `~/.rclone.conf`.
+3. With local rclone 1.66 or newer, oncolab asks rclone for its active path.
+   For older versions, set the path explicitly.
+4. Without local rclone, oncolab can use a single existing config among
+   `$XDG_CONFIG_HOME/rclone/rclone.conf`, `~/.config/rclone/rclone.conf`
+   and `~/.rclone.conf`. If several exist, select the one the VM should receive.
 
 A preconfigured Drive mount can run without rclone installed locally.
 Oncolab installs the VM tools it needs. An encrypted config must unlock
