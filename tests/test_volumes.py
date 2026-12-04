@@ -318,7 +318,7 @@ asyncio.run(main())
         with patch.object(cli, "command_result", side_effect=OSError(errno.EAGAIN, "unavailable")):
             with self.assertRaises(cli.SSHBootstrapError) as failure:
                 await cli.reverse_port(["ssh"], "vm", 9000)
-        self.assertEqual(failure.exception.reason, "SSH could not open a reverse port.")
+        self.assertEqual(failure.exception.reason, str(OSError(errno.EAGAIN, "unavailable")))
 
     def test_interrupted_shutdown_reaps_the_local_export(self):
         async def check():

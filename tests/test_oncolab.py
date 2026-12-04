@@ -840,13 +840,27 @@ target = "/mnt/work"
     def test_ssh_failure_reports_the_observed_status_without_replaying_proxy_output(self):
         for status, diagnostic, reason in (
             (255, b"[colab] WebSocket upgrade rejected (HTTP 503): private token\nConnection closed by remote host",
-             "Colab SSH bridge returned HTTP 503."),
-            (255, b"unknown upstream diagnostic with a private token", "OpenSSH exited with status 255."),
-            (-15, b"", "OpenSSH terminated by signal 15."),
+             "[colab] WebSocket upgrade rejected (HTTP 503)"),
+            (255, b"unknown upstream diagnostic with a private token", "SSH exited with status 255."),
+            (255, b'[colab] private-tenant-token (HTTP 503): details\n  File "/private/secret.py", line 9, in connect'
+                  b'\n[colab] Forbidden (HTTP 403): body', "HTTP 503"),
+            (-15, b"", "SSH terminated by signal 15."),
         ):
             with self.subTest(status=status):
-                failure = cli.SSHBootstrapError(status, diagnostic)
-                self.assertEqual(failure.reason, reason)
+                failure = cli.SSHBootstrapError(status, b"", proxy_stderr=io.BytesIO(diagnostic), debug=True)
+                self.assertEqual(failure.lines, [reason])
+                self.assertTrue(failure.retry)
+
+    def test_retry_uses_both_sources_independently_of_display(self):
+        refused = b"mux_client_request_session: session request failed: Session open refused by peer"
+        log = refused + b"\nFailed to connect to new control master\nclient_loop: send disconnect: Broken pipe"
+        self.assertIn(refused.decode(), cli.SSHBootstrapError(255, log).reason)
+        heading = b"[colab] WebSocket upgrade rejected (HTTP 400): private body"
+        self.assertTrue(cli.SSHBootstrapError(255, b"", proxy_stderr=io.BytesIO(heading)).retry)
+        native = b"Unable to negotiate with vm port 22: no matching host key type found."
+        failure = cli.SSHBootstrapError(255, native, proxy_stderr=io.BytesIO(heading.replace(b"400", b"503")))
+        self.assertFalse(failure.retry)
+        self.assertIn(native.decode(), failure.lines)
 
     def test_definitive_colab_ssh_rejections_are_permanent_and_masked(self):
         for diagnostic in (
@@ -856,12 +870,11 @@ target = "/mnt/work"
             b"[colab] Endpoint not found (HTTP 404): fixture-secret",
             b"[colab] --identity /fixture-secret: file not found.",
             b"[colab] ssh-keygen produced no key for fixture-secret.",
-            b"Unable to negotiate with fixture-secret port 22: no matching host key type found.",
             b"To authorize colab-cli, visit this URL in any browser:\nhttps://fixture-secret",
             b"No valid default credentials found. fixture-secret",
         ):
             with self.subTest(diagnostic=diagnostic):
-                failure = cli.SSHBootstrapError(255, diagnostic)
+                failure = cli.SSHBootstrapError(255, b"", proxy_stderr=io.BytesIO(diagnostic))
                 self.assertFalse(failure.retry)
                 self.assertTrue(failure.rejected)
                 self.assertNotIn("fixture-secret", failure.reason)
@@ -902,7 +915,7 @@ target = "/mnt/work"
               self.assertRaises(cli.SSHBootstrapError) as caught):
             asyncio.run(cli.reverse_port(["ssh"], "vm", 1234))
         self.assertFalse(caught.exception.retry)
-        self.assertIn("host key", caught.exception.reason)
+        self.assertEqual(caught.exception.reason, refusal.decode())
 
     def test_local_launcher_stops_only_on_ssh_failure_and_preserves_status(self):
         with tempfile.TemporaryDirectory() as tmp:

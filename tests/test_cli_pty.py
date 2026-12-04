@@ -63,16 +63,20 @@ if mode := os.environ.get("TEST_SSH_RETRY"):
         log_path.write_text(diagnosis)
         raise SystemExit(255)
     if mode == "auth":
-        log_path.write_text("root@colab-runtime: Permission denied (publickey).")
+        key = "/long-path" * 60 + "/id_ed25519"
+        log_path.write_text(f'Load key "{key}": invalid format\nroot@colab-runtime: Permission denied (publickey).')
         raise SystemExit(255)
     if mode == "gone":
-        log_path.write_text("[colab] Error: No active sessions found.")
+        Path(proxy[-1]).write_text("[colab] Error: No active sessions found.")
         raise SystemExit(255)
-    if mode == "proxy-auth":
+    if mode in ("proxy-auth", "proxy-403", "proxy-503"):
         assert proxy[-2] == "2>"
         log_path = Path(proxy[-1])
         assert log_path.stat().st_mode & 0o777 == 0o600
-        log_path.write_text("x" * 50000 + "\n[colab] Server rejected pubkey: fixture-secret\n")
+        heading = {"proxy-auth": "Server rejected pubkey", "proxy-403": "Forbidden (HTTP 403)",
+                   "proxy-503": "WebSocket upgrade rejected (HTTP 503)"}[mode]
+        body = "x" * 20000 + '\n  File "/private/fixture-secret.py", line 1, in connect'
+        log_path.write_text("x" * 50000 + f"\n[colab] {heading}: {body}\n")
 
         raise SystemExit(255)
 if os.environ.get("TEST_SSH_FAILURE"):
@@ -290,15 +294,18 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
         for mode, attempts, expected_calls, succeeded, message in (
             ("transient", "0", 3, True, b""),
             ("unknown", "0", 3, True, b""),
-            ("transient", "2", 2, False, b"The SSH connection closed."),
-            ("auth", "0", 1, False, b"check your SSH key"),
-            ("gone", "0", 1, False, b"Colab no longer has an active session"),
-            ("proxy-auth", "0", 1, False, b"Colab rejected your public key"),
+            ("transient", "2", 2, False, b"kex_exchange_identification: Connection closed by remote host"),
+            ("auth", "0", 1, False, b'Load key "' + b"/long-path" * 60
+             + b'/id_ed25519": invalid format\nroot@colab-runtime: Permission denied (publickey).'),
+            ("gone", "0", 1, False, b"[colab] Error: No active sessions found."),
+            ("proxy-auth", "0", 1, False, b"[colab] Server rejected pubkey"),
+            ("proxy-403", "0", 1, False, b"[colab] Forbidden (HTTP 403)"),
+            ("proxy-503", "2", 2, False, b"[colab] WebSocket upgrade rejected (HTTP 503)"),
         ):
             with self.subTest(mode=mode, attempts=attempts), self.launch_fixture() as (root, oncolab, env):
                 released = root / "released"
                 env.update(TEST_SSH_RETRY=mode, COLAB_CLI_RETRY_BACKOFF="0", TEST_RELEASE_MARKER=str(released))
-                result = await run_command([oncolab, "--attempts", attempts, "--", "cat"], env=env, input=b"hello\n",
+                result = await run_command([oncolab, "--debug", "--attempts", attempts, "--", "cat"], env=env, input=b"hello\n",
                                         timeout=20)
                 self.assertEqual(result.returncode, 0 if succeeded else 255, result.stderr)
                 self.assertEqual(result.stdout, b"hello\n" if succeeded else b"")
@@ -309,7 +316,7 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
                 if succeeded:
                     self.assertEqual(result.stderr, b"")
                 else:
-                    self.assertIn(message, result.stderr)
+                    self.assertEqual(result.stderr, message + b"\n")
                 self.assertNotIn(b"fixture-secret", result.stderr)
 
     async def test_retries_stop_once_the_plan_was_sent(self):
@@ -602,18 +609,18 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
                                     stdin=subprocess.DEVNULL, timeout=12)
             self.assertEqual((result.returncode, result.stdout), (255, b"user output\n"))
             self.assertIn(b"mux_client_request_session: this is payload stderr\n", result.stderr)
-            self.assertIn(b"[SSH connection failed]", result.stderr)
+            self.assertIn(b"SSH exited with status 255.", result.stderr)
 
     async def test_ssh_exit_255_with_native_error_reports_recovery(self):
         for name, explanation in (
-            ("transport-255", "The SSH connection was reset."),
-            ("transport-lost", "The SSH connection closed."),
+            ("transport-255", "Connection reset by peer"),
+            ("transport-lost", "Connection closed by remote host"),
         ):
             with self.subTest(name=name), self.launch_fixture() as (_, oncolab, env):
                 result = await run_command([oncolab, "--attempts", "0", "--", name], env=env,
                                         stdin=subprocess.DEVNULL, timeout=12)
                 self.assertEqual((result.returncode, result.stdout), (255, b""))
-                self.assertEqual(result.stderr, f"[SSH connection failed] {explanation}\n".encode())
+                self.assertEqual(result.stderr, f"{explanation}\n".encode())
 
     def test_delayed_ssh_handoff(self):
         for outcome, expected, flag in (

@@ -21,6 +21,7 @@ import sys
 import termios
 import tty
 import zlib
+from collections import deque
 from contextlib import AsyncExitStack, ExitStack, closing, contextmanager, suppress
 from importlib.metadata import version
 from importlib.resources import files
@@ -41,7 +42,7 @@ from .processes import command_result, run_until_signal, stop_process
 from .env import expand_profile_env, parse_env
 from .volumes import LocalVolumeError, exporting_volumes
 from .progress import (
-    ALLOCATING, CONNECTING, WAITING, completed_rows, preparation_labels,
+    ALLOCATING, CONNECTING, WAITING, completed_rows, display_label, preparation_labels,
     progress_async, run_step,
 )
 from .vm import VMSession
@@ -425,7 +426,10 @@ def prepare_copies(config, specs, explicit):
 def log_tail(path):
     try:
         with path.open("rb") as log:
-            log.seek(max(0, path.stat().st_size - 16_384))
+            start = max(0, path.stat().st_size - 16_384)
+            if start:
+                log.seek(start - 1)
+                log.readline(16_385)  # Discard a partial line, which may be a verbose trace.
             return log.read(16_384)
     except OSError:
         return b""
@@ -491,11 +495,11 @@ async def reverse_port(ssh, target, port):
     except TimeoutError:
         raise SSHBootstrapError(255, b"Connection timed out") from None
     except OSError as exc:
-        raise SSHBootstrapError(255, b"SSH reverse port forwarding failed.", retry=False) from exc
+        raise SSHBootstrapError(255, str(exc).encode(), retry=False) from exc
     if result.returncode:
         stderr = result.stderr or b""
         refused = b"remote port forwarding failed" in stderr.lower()
-        raise SSHBootstrapError(255, b"SSH reverse port forwarding failed.\n" + stderr,
+        raise SSHBootstrapError(255, stderr or b"SSH reverse port forwarding failed.",
                                 retry=False if refused else None)
     value = result.stdout.strip()
     if not 1 <= len(value) <= 5 or not value.isdigit() or not 1 <= int(value) <= 65535:
@@ -571,7 +575,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 try:
                     port = await reverse_port(ssh, ssh_host, local_port)
                 except SSHBootstrapError as exc:
-                    return f"{exc.status} {exc.reason}".encode()
+                    return (f"{exc.status} " + "\n".join(exc.lines)).encode()
                 return str(port).encode()
             transfers.sources[key] = open_port
             config["setup"][volume_name]["volume"] = [key, volume["target"], "ro" if volume["read_only"] else "rw"]
@@ -702,12 +706,13 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 if attempted.is_set() and 0 <= status < 255:
                     await claimed  # Drain the acknowledgement even when SSH exits immediately.
                 if not connected.done() or (status == 255 and not attempted.is_set() and session_refused(log)):
-                    raise SSHBootstrapError(status, log + b"\n" + log_tail(proxy_log),
-                                            retry=False if input_forwarded.is_set() else None)
+                    with proxy_log.open("rb") as proxy_stderr:
+                        raise SSHBootstrapError(status, log, proxy_stderr=proxy_stderr, debug=debug,
+                                                retry=False if input_forwarded.is_set() else None)
                 if status == 255:
                     run.end_setup(status)
                     await run.finish_display()
-                    await show_ssh_error(log, debug)
+                    await SSHBootstrapError(status, log).report()
                 elif status:
                     run.end_setup(status)
                 return status
@@ -720,81 +725,78 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         return await progress_async(launch, bool(channels), color, labels=labels, setup=True, timings=timings)
 
 
-def ssh_failure_reason(text, status):
-    permanent = (
-        ("no SSH public key found", "No SSH public key was found; create one with ssh-keygen -t ed25519."),
-        ("[colab] failed to derive public key", "Colab could not read the SSH public key; check your SSH key."),
-        ("[colab] ssh-keygen produced no key for ", "Colab could not read the SSH public key; check your SSH key."),
-        ("[colab] Server rejected request: missing pubkey header", "Colab did not receive an SSH public key."),
-        ("[colab] Server rejected pubkey: unsupported key type", "Colab rejected your SSH key type; use Ed25519 or ECDSA."),
-        ("[colab] Server rejected pubkey:", "Colab rejected your public key; check your SSH key."),
-        ("[colab] Server rejected pubkey (HTTP 400)", "Colab rejected your public key; check your SSH key."),
-        ("[colab] Authentication failed (HTTP 401)", "Colab rejected the connection credentials for this VM."),
-        ("To authorize colab-cli, visit this URL in any browser:", "Sign in to Colab with 'colab sessions' and try again."),
-        ("No valid default credentials found.", "Sign in to Colab with 'colab sessions' and try again."),
-        ("[colab] Forbidden (HTTP 403)", "Colab did not authorize SSH access to this VM."),
-        ("[colab] Endpoint not found (HTTP 404)", "This Colab runtime does not expose an SSH endpoint."),
-        ("[colab] Error: No active sessions found.", "Colab no longer has an active session for this VM."),
-        ("Host key verification failed", "SSH host key verification failed; check the trusted host key."),
-        ("REMOTE HOST IDENTIFICATION HAS CHANGED", "SSH host key changed; verify it before reconnecting."),
-        ("Port forwarding is disabled to avoid man-in-the-middle attacks",
-         "SSH host key checks disabled port forwarding; verify the trusted host key."),
-        ("Address already in use", "A local port is already in use; choose a different port with -p."),
-        ("Could not request local forwarding", "SSH could not set up local port forwarding."),
-        ("Bad configuration option:", "OpenSSH rejected a local connection option."),
-        ("Too many authentication failures", "SSH permission denied; check your SSH key."),
-    )
-    for marker, message in permanent:
-        if marker in text:
-            return message, True
-    if re.search(r"(?m)^\[colab\] --identity [^\n]+: file not found\.", text):
-        return "Colab could not find the configured SSH key.", True
-    if re.search(r"(?mi)^Unable to negotiate with [^\n]*: no matching (?:host key type|key exchange method|cipher|MAC) found", text):
-        return "OpenSSH and the VM could not agree on an SSH algorithm.", True
-    if re.search(r"(?mi)^\[colab\] session '[^'\n]+' not found\.", text):
-        return "Colab no longer has an active session for this VM.", True
-    # A ProxyCommand may itself report a generic permission error; only
-    # recognize a positive OpenSSH authentication rejection here.
-    if re.search(r"(?m)^(?:[^\s]+: )?Permission denied(?:[.!]?$| \(|, please try again)", text):
-        return "SSH permission denied; check your SSH key.", True
-    if bridge := re.search(r"(?m)^\[colab\] WebSocket upgrade rejected \(HTTP (\d{3})\):", text):
-        return f"Colab SSH bridge returned HTTP {bridge[1]}.", False
-    transient = (
-        ("Already-active SSH session", "Colab already has an active SSH connection to this VM."),
-        ("SSH session limit reached", "This VM has reached the Colab SSH session limit."),
-        ("Bad gateway (HTTP 502)", "Colab could not reach the VM's SSH server."),
-        ("Connection timed out", "SSH connection timed out."),
-        ("SSH reverse port forwarding failed.", "SSH could not open a reverse port."),
-        ("SSH reverse port forwarding returned an invalid port.", "OpenSSH did not report a valid reverse port."),
-        ("Connection refused", "SSH connection was refused."),
-        ("Connection reset", "The SSH connection was reset."),
-        ("Connection closed", "The SSH connection closed."),
-        ("Session open refused by peer", "The VM refused to open the SSH command channel."),
-    )
-    fallback = (f"OpenSSH terminated by signal {-status}." if status < 0 else f"OpenSSH exited with status {status}.")
-    return next((message for marker, message in transient if marker in text), fallback), False
+def colab_ssh_error(line):
+    # HTTP bodies, URLs and tracebacks in the proxy log can contain credentials.
+    # Keep the CLI's own error heading, including its HTTP status.
+    if line.startswith("[colab] "):
+        heading = line.partition(":")[0]
+        if heading in ("[colab] Server rejected pubkey (HTTP 400)", "[colab] Authentication failed (HTTP 401)",
+                       "[colab] Forbidden (HTTP 403)", "[colab] Endpoint not found (HTTP 404)"):
+            return heading, True
+        for prefix in (
+            "[colab] Server rejected request: missing pubkey header",
+            "[colab] Server rejected pubkey: unsupported key type", "[colab] Server rejected pubkey",
+            "[colab] Error: No active sessions found.", "[colab] no SSH public key found",
+            "[colab] failed to derive public key", "[colab] ssh-keygen produced no key",
+        ):
+            if line.startswith(prefix):
+                return prefix, True
+        if re.fullmatch(r"\[colab\] --identity .+: file not found\.", line):
+            return "[colab] --identity …: file not found.", True
+        if re.match(r"\[colab\] session '[^']+' not found\.", line, re.I):
+            return "[colab] session '…' not found.", True
+        if heading in ("[colab] WebSocket connection failed", "[colab] WebSocket upgrade failed without an HTTP status",
+                       "[colab] Bad gateway (HTTP 502)", "[colab] SSH session limit reached (HTTP 429)",
+                       "[colab] Already-active SSH session (HTTP 429)") or re.fullmatch(
+                           r"\[colab\] WebSocket upgrade rejected \(HTTP [0-9]{3}\)", heading):
+            return heading, False
+        if status := re.search(r"\((HTTP [0-9]{3})\)$", heading):
+            return status[1], False
+    for prefix in ("No valid default credentials found.", "To authorize colab-cli, visit this URL in any browser:"):
+        if line.startswith(prefix):
+            return prefix, True
+    return None, False
 
 
 class SSHBootstrapError(Exception):
-    def __init__(self, status, stderr, *, retry=None):
+    def __init__(self, status, stderr, *, proxy_stderr=None, debug=False, retry=None):
         self.status = status
-        self.stderr = stderr
-        text = (stderr or b"").decode(errors="replace")
-        self.reason, self.rejected = ssh_failure_reason(text, status)
-        # Non-255 positive exits report a remote stage failure. A generic
-        # 255 gives no such evidence; reconnect to the same allocated VM.
-        self.retry = ((status == 255 or status < 0) and not self.rejected
-                      if retry is None else retry)
+        # -E keeps OpenSSH errors separate from the command's stderr.
+        # The mux tracing requested by this launcher is only used internally.
+        self.lines = [display_label(line) for line in (stderr or b"").decode(errors="replace").splitlines()
+                      if line and not line.startswith(("debug1:", "debug2:", "debug3:"))]
+        text = "\n".join(self.lines)
+        self.rejected = any(marker in text for marker in (
+            "Host key verification failed", "REMOTE HOST IDENTIFICATION HAS CHANGED",
+            "Port forwarding is disabled to avoid man-in-the-middle attacks", "Address already in use",
+            "Could not request local forwarding", "Bad configuration option:", "Too many authentication failures",
+        )) or bool(re.search(r"(?mi)^(?:\S+: )?Permission denied(?:[.!]?$| \(|, please try again)"
+                             r"|^Unable to negotiate with [^\n]*: no matching (?:host key type|key exchange method|cipher|MAC) found", text))
+        details = deque(maxlen=32)
+        self.reason = " · ".join(self.lines) or (
+            f"SSH terminated by signal {-status}." if status < 0 else f"SSH exited with status {status}.")
+        start_of_line = True
+        while proxy_stderr is not None and (raw := proxy_stderr.readline(4096)):
+            first, start_of_line = start_of_line, raw.endswith(b"\n")
+            if not first:
+                continue
+            line = raw.decode(errors="replace").rstrip("\r\n")
+            heading, rejected = colab_ssh_error(line)
+            if heading:
+                self.lines.insert(0, heading)
+                self.reason = heading
+                self.rejected |= rejected
+                details.clear()
+                break  # Never parse the response body, even for --debug.
+            if debug:
+                details.extend(safe_subprocess_details(line))
+        if not self.lines:
+            self.lines.append(self.reason)
+        self.lines.extend(details)
+        self.retry = (status == 255 or status < 0) and not self.rejected if retry is None else retry
 
-
-async def show_ssh_error(stderr, debug, *, status=255):
-    text = (stderr or b"").decode(errors="replace")
-    message, _ = ssh_failure_reason(text, status)
-    await write_diagnostic_async(outcome("SSH connection failed", message))
-    if debug:
-        # Standard Python frame locations are useful without dumping source,
-        # rich traceback locals, or a remote request's headers.
-        await write_diagnostics_async(safe_subprocess_details(text))
+    async def report(self):
+        await diagnostic_bytes_async(("\n".join(self.lines) + "\n").encode())
 
 
 def debug_details(exc):
@@ -955,7 +957,7 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
                     raise
                 if not exc.retry or (args.attempts and number >= args.attempts):
                     await finish_connect(False)
-                    await show_ssh_error(exc.stderr, args.debug, status=exc.status)
+                    await exc.report()
                     return exc.status
                 delay = min(120, args.retry_backoff * 2 ** min(number - 1, 16))
                 if delay:

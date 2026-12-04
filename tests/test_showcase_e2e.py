@@ -22,7 +22,8 @@ import sys
 args = sys.argv[1:]
 if "-O" in args:
     if "forward" in args:
-        print("remote port forwarding failed", file=sys.stderr)
+        print("mux_client_forward: forwarding request failed: remote port forwarding failed for listen port 0",
+              "muxclient: master forward request failed", sep="\n", file=sys.stderr)
         raise SystemExit(255)
     raise SystemExit(0)
 assert args[-2] == "root@colab-runtime", f"unknown SSH destination {args[-2]!r}"
@@ -189,7 +190,7 @@ sys.stdin.buffer.read()
                 self.assertRegex(result.stderr, r"✗ Connecting NFS export for /mnt/vol… +\d+\.\ds")
                 rows = [line for line in result.stderr.splitlines() if line.lstrip().startswith(("✓", "✗"))]
                 self.assertEqual(len({len(line) for line in rows}), 1, rows)
-                reason = "SSH could not open a reverse port" if export_failure == "forward" else "Could not start local NFS export"
+                reason = "remote port forwarding failed" if export_failure == "forward" else "Could not start local NFS export"
                 self.assertEqual(result.stderr.count(reason), 1)
                 self.assertNotIn("Missing SSH port", result.stderr)
                 return

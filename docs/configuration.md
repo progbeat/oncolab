@@ -31,7 +31,8 @@ Once the VM has been allocated, retryable SSH failures receive a fresh
 attempt budget on that VM. After authentication, a refused command channel can
 be retried while SSH still has the original input. Once the launcher has
 forwarded terminal input to an SSH attempt, it preserves that attempt’s failure.
-An ambiguous disconnect
+SSH failures on stderr and in the retry countdown use the original OpenSSH error or Colab CLI error heading.
+Oncolab omits private proxy response bodies. An ambiguous disconnect
 ends the launch because SSH may already have consumed stdin. Key and host verification failures are not retried.
 
 During preparation, the terminal keeps its normal echo and line editing, as
