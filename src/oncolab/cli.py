@@ -21,10 +21,12 @@ import termios
 import tty
 import zlib
 from contextlib import AsyncExitStack, ExitStack, closing, contextmanager, suppress
+from functools import partial
 from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
 from signal import SIGINT, SIGWINCH, SIGTTOU, SIG_BLOCK, SIG_SETMASK, getsignal, pthread_sigmask, signal
+from subprocess import SubprocessError
 from tempfile import TemporaryDirectory
 from asyncio import Event
 from time import monotonic
@@ -257,15 +259,11 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
             copy_window_size()
             shared_stderr = sys.stderr is not None and sys.stderr.isatty() and os.path.samestat(os.fstat(1), os.fstat(2))
             # Make this the SSH client's controlling tty as well as its stdin.
-            attach = ("import fcntl, os, sys, termios\n"
-                      "try:\n"
-                      "    fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
-                      "    os.execvp(sys.argv[1], sys.argv[1:])\n"
-                      "except OSError:\n"
-                      "    sys.exit(255)")
-            child = await asyncio.create_subprocess_exec(sys.executable, "-I", "-S", "-c", attach, *argv,
-                                                         stdin=slave, stdout=slave, stderr=slave if shared_stderr else None,
-                                                         start_new_session=True)
+            child = await asyncio.create_subprocess_exec(
+                *argv, stdin=slave, stdout=slave, stderr=slave if shared_stderr else None,
+                start_new_session=True, preexec_fn=partial(fcntl.ioctl, 0, termios.TIOCSCTTY, 0))
+        except SubprocessError as exc:
+            raise OSError("Could not attach the controlling terminal for SSH.") from exc
         finally:
             slave.close()
 

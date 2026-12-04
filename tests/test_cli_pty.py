@@ -272,12 +272,13 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
             (root / "ssh").unlink()
             master, slave = pty.openpty()
             try:
-                result = await run_command([oncolab, "--attempts", "1", "--", "true"], env=env,
+                result = await run_command([oncolab, "--attempts", "0", "--", "true"], env=env,
                                            stdin=slave, stdout=slave, stderr=subprocess.PIPE, timeout=8)
             finally:
                 os.close(master)
                 os.close(slave)
-            self.assertEqual(result.returncode, 255, result.stderr)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(f"{os.strerror(errno.ENOENT)}: 'ssh'".encode(), result.stderr)
             self.assertTrue(released.exists())
 
     async def test_failed_ssh_releases_vm_even_when_stderr_is_closed(self):
