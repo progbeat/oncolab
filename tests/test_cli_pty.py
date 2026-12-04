@@ -19,7 +19,7 @@ from pathlib import Path
 
 from allocator_fixture import fake_colab, fake_runtime
 
-from process_fixture import wait_file, run_command, running_process, wait_pty_exit
+from process_fixture import forked_pty, read_pty, wait_file, run_command, running_process, wait_pty_exit
 
 
 class Terminal(unittest.IsolatedAsyncioTestCase):
@@ -61,6 +61,12 @@ if mode := os.environ.get("TEST_SSH_RETRY"):
         diagnosis = ("kex_exchange_identification: Connection closed by remote host"
                      if mode == "transient" else "redact me: token=secret-fixture")
         log_path.write_text(diagnosis)
+        raise SystemExit(255)
+    if mode == "direct-prompt":
+        if count == 0:
+            with open("/dev/tty") as terminal:
+                print("passphrase: ", file=sys.stderr, end="", flush=True)
+                assert terminal.readline() == "fixture phrase\n"
         raise SystemExit(255)
     if mode == "auth":
         key = "/long-path" * 60 + "/id_ed25519"
@@ -314,6 +320,16 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", side_effect=OSError(
                 else:
                     self.assertEqual(result.stderr.splitlines(), [*message.splitlines(), b"SSH exited with status 255."])
                 self.assertNotIn(b"fixture-secret", result.stderr)
+
+    def test_direct_ssh_prompt_can_consume_terminal_stdin_with_redirected_stdout(self):
+        with self.launch_fixture() as (root, oncolab, env):
+            env.update(TEST_SSH_RETRY="direct-prompt", COLAB_CLI_RETRY_BACKOFF="0")
+            redirect = "import os, sys; os.dup2(os.open(os.devnull, os.O_WRONLY), 1); os.execv(sys.argv[1], sys.argv[1:])"
+            with forked_pty(["-c", redirect, oncolab, "--attempts", "2", "--", "true"], env=env) as (pid, fd):
+                self.assertIn(b"passphrase: ", read_pty(fd, b"passphrase: "))
+                os.write(fd, b"fixture phrase\n")
+                self.assertEqual(asyncio.run(wait_pty_exit(pid)), 255)
+            self.assertEqual(len((root / "bootstrap-stores").read_text().splitlines()), 1)
 
     async def test_proxy_closure_keeps_native_ssh_diagnostic(self):
         with self.launch_fixture() as (root, oncolab, env):

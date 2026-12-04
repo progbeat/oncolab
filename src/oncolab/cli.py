@@ -567,7 +567,8 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 return str(port).encode()
             transfers.sources[key] = open_port
             config["setup"][volume_name]["volume"] = [key, volume["target"], "ro" if volume["read_only"] else "rw"]
-    tty = "-t" if sys.stdin.isatty() and sys.stdout.isatty() else "-T"
+    tty_stdin = sys.stdin.isatty()
+    tty = "-t" if tty_stdin and sys.stdout.isatty() else "-T"
     live_payload = terminal and tty == "-t"
     timings = timings and sys.stderr is not None
     config["debug"] = debug
@@ -621,24 +622,24 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         connect_options.extend(("-o", "PermitLocalCommand=yes", "-o", f"LocalCommand=echo > {pipe}"))
         for local, remote_port in ports:
             connect_options.extend(("-L", f"127.0.0.1:{local}:127.0.0.1:{remote_port}"))
-        terminal_connect = False
-        if terminal and public:
+        batch_mode = False
+        if (terminal or tty_stdin) and public:
             advertised = public.read_bytes().split()[:2]
             try:
                 async with asyncio.timeout(2):
                     keys = (await command_result(["ssh-add", "-L"])).stdout.splitlines()
-                terminal_connect = bool(advertised) and any(key.split()[:2] == advertised for key in keys)
+                batch_mode = bool(advertised) and any(key.split()[:2] == advertised for key in keys)
             except (OSError, TimeoutError):
                 pass  # Let the native SSH prompt handle unavailable agent keys.
             private = public.with_suffix("")
-            if not terminal_connect and private.is_file():
+            if not batch_mode and private.is_file():
                 try:
                     async with asyncio.timeout(2):
                         key = await command_result(["ssh-keygen", "-y", "-P", "", "-f", str(private)])
-                    terminal_connect = key.returncode == 0
+                    batch_mode = key.returncode == 0
                 except (OSError, TimeoutError):
                     pass
-        if terminal_connect:
+        if batch_mode:
             connect_options.extend(("-o", "BatchMode=yes"))
         channels = open_progress_terminal(resources) if live_payload else None
         config["progress"] = bool(channels) or timings
@@ -675,7 +676,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             serving = None
             try:
                 await run_step(connect_label, lambda: asyncio.wait((connected, session), return_when=asyncio.FIRST_COMPLETED),
-                               terminal_connect, color, labels=labels)
+                               terminal and batch_mode, color, labels=labels)
                 if connected.done():
                     when = connected.result()
                     on_connect_end(when)
@@ -696,7 +697,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 ssh_failed = status < 0 or status == 255
                 if not connected.done() or (ssh_failed and not attempted.is_set()
                                             and channels and not input_forwarded.is_set()):
-                    raise SSHBootstrapError(status, log, retry=False if input_forwarded.is_set() else None)
+                    # A direct authentication prompt can read the caller's tty before LocalCommand.
+                    input_safe = not input_forwarded.is_set() if channels else batch_mode or not tty_stdin
+                    raise SSHBootstrapError(status, log, retry=None if input_safe else False)
                 if ssh_failed:
                     run.end_setup(status)
                     await run.finish_display()
