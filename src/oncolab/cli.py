@@ -366,11 +366,7 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
                 await asyncio.gather(keyboard, return_exceptions=True)
                 master_tty.close()
                 await session
-            outcome = session.result()
-            if not active:
-                run.end_setup(1 if outcome[0] is None else outcome[0])
-                await run.finish_display()
-            return outcome
+            return session.result()
         finally:
             signal(SIGWINCH, previous_winch)
             tasks = (session, console, keyboard)
@@ -687,10 +683,15 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 if status is None:  # The launcher stopped SSH for a reported copy failure.
                     run.end_setup(1)
                     return 1
-                if not attempted.is_set() and status in (-SIGINT, 130):
-                    raise KeyboardInterrupt
-                if attempted.is_set() and 0 <= status < 255:
-                    await claimed  # Drain the acknowledgement even when SSH exits immediately.
+                if not attempted.is_set():
+                    if status == 0:
+                        raise OSError("SSH exited with status 0 before Oncolab sent the setup plan.")
+                    if status in (-SIGINT, 130):
+                        raise KeyboardInterrupt
+                elif 0 <= status < 255:
+                    # Drain the acknowledgement even when SSH exits immediately.
+                    if not await claimed and status == 0:
+                        raise OSError("SSH exited with status 0 without an acknowledgement of the setup plan.")
                 # Once authenticated, a direct SSH client may have consumed
                 # stdin. Only the terminal relay knows which bytes it forwarded.
                 ssh_failed = status < 0 or status == 255

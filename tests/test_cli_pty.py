@@ -97,6 +97,8 @@ if mode:
     attempts = root / "serial-attempts"
     count = int(attempts.read_text()) if attempts.exists() else 0
     attempts.write_text(str(count + 1))
+    if mode == "no-plan":
+        raise SystemExit(0)
     if mode == "signal":
         log_path.write_text("last SSH diagnostic")
         os.kill(os.getpid(), signal.SIGTERM)
@@ -121,6 +123,8 @@ stream = sock.makefile("rb", buffering=0)
 size = int(stream.readline())
 with sock.makefile("rb") as data:
     config = json.loads(data.read(size))
+if mode == "no-ack":
+    raise SystemExit(0)
 sock.sendall(b"1")
 if mode:
     if mode == "killed":
@@ -358,9 +362,10 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", accept):
             self.assertEqual((native.returncode, result.returncode), (255, 255))
             self.assertEqual(result.stderr.splitlines(), [*native.stderr.splitlines(), b"SSH exited with status 255."])
 
-    async def test_retries_stop_once_the_plan_was_sent(self):
+    async def test_ssh_outcome_and_timings_across_plan_dispatch(self):
         for mode, budget, count, status in (
             ("before", 2, 1, 255), ("after", 2, 1, 255), ("read-ahead", 2, 1, 255), ("signal", 2, 1, 143),
+            ("no-plan", 2, 1, 1), ("no-ack", 2, 1, 1), ("no-events", 1, 1, 0),
         ):
             with self.subTest(mode=mode, budget=budget), self.launch_fixture() as (root, oncolab, env):
                 env.update(TEST_SERIAL_RETRY=mode, COLAB_CLI_RETRY_BACKOFF="0",
@@ -372,9 +377,17 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", accept):
                 self.assertEqual(result.stderr.count("✓ Connecting via SSH".encode()), 1, result.stderr)
                 self.assertEqual(result.stderr.count("Connecting via SSH…".encode()), 1, result.stderr)
                 self.assertEqual(result.stdout, b"done\n" if not status else b"")
-                self.assertTrue((root / "released").is_file())
+                self.assertEqual((root / "released").is_file(), mode != "no-events")
+                if mode == "no-events":
+                    self.assertNotIn("✓ Setting up…".encode(), result.stderr)
                 if mode == "signal":
                     self.assertIn(b"last SSH diagnostic\nSSH terminated by signal 15.", result.stderr)
+                if mode == "no-plan":
+                    self.assertIn(b"SSH exited with status 0 before Oncolab sent the setup plan.", result.stderr)
+                    self.assertIn("✗ Setting up…".encode(), result.stderr)
+                if mode == "no-ack":
+                    self.assertIn(b"SSH exited with status 0 without an acknowledgement of the setup plan.", result.stderr)
+                    self.assertIn("✗ Setting up…".encode(), result.stderr)
 
     async def test_runner_lost_before_first_event_retains_failed_timings(self):
         with self.launch_fixture() as (_, oncolab, env):
@@ -384,7 +397,7 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", accept):
             self.assertRegex(result.stderr.decode(), r"✗ Setting up… +\d+\.\ds\n  ✗ Starting remote setup… +\d+\.\ds")
 
     async def test_interactive_ssh_timing_reports_refused_and_unconfirmed_entry(self):
-        for mode, budget, status in (("before", 1, 255), ("after", 1, 255), ("signal", 2, 143)):
+        for mode, budget, status in (("before", 1, 255), ("after", 1, 255), ("signal", 2, 143), ("no-plan", 1, 1)):
             with self.subTest(mode=mode), self.launch_fixture() as (root, oncolab, env):
                 env.update(TEST_SERIAL_RETRY=mode, COLAB_CLI_RETRY_BACKOFF="0")
                 master, slave = pty.openpty()
@@ -426,9 +439,10 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", accept):
     async def test_interrupted_runner_start_does_not_retry_or_dispatch(self):
         with self.launch_fixture() as (root, oncolab, env):
             env.update(TEST_RUNNER_INTERRUPT="1", COLAB_CLI_RETRY_BACKOFF="0", TEST_RELEASE_MARKER=str(root / "released"))
-            result = await run_command([oncolab, "--attempts", "2", "--env", "VALUE=one", "--", "cat"],
+            result = await run_command([oncolab, "--timings", "--attempts", "2", "--env", "VALUE=one", "--", "cat"],
                                        env=env, input=b"payload ran", timeout=10)
             self.assertEqual((result.returncode, result.stdout), (130, b""))
+            self.assertIn("✗ Starting remote setup…".encode(), result.stderr)
             self.assertTrue((root / "interrupted").exists())
             self.assertTrue((root / "released").exists())
 

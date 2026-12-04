@@ -346,7 +346,7 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
         run.setup_event = setup_event
     try:
         return await work(run)
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         end_setup(getattr(exc, "status", 1))
         raise
     finally:
