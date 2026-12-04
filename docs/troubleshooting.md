@@ -36,6 +36,7 @@ This command stops the test VM when the check finishes.
 (
   name="oncolab-check-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')" || exit
   trap 'colab stop -s "$name"' EXIT
+  trap 'exit 130' INT
   colab new -s "$name" && colab ssh -s "$name" -- echo ok
 )
 ```
