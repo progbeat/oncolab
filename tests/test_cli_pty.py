@@ -364,6 +364,7 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", accept):
             result = await run_command([oncolab, "--debug", "--attempts", "1", "--", "true"], env=env)
             self.assertEqual((native.returncode, result.returncode), (255, 255))
             self.assertEqual(result.stderr.splitlines(), [*native.stderr.splitlines(), b"SSH exited with status 255."])
+            self.assertNotIn(b"fixture-secret", result.stderr)
 
     async def test_ssh_outcome_and_timings_across_plan_dispatch(self):
         for mode, budget, count, status in (

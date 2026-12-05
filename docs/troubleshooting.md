@@ -27,6 +27,9 @@ in your usual SSH configuration works for other hosts. Enter a key passphrase
 in the terminal when prompted. If you pin host keys, verify the VM's key
 independently before updating your known-hosts file.
 
+Use `--debug` to see OpenSSH's connection diagnostics when SSH exits without
+giving a reason.
+
 ### VM creation fails or SSH closes before the command starts
 
 Try creating a separate CPU VM and connecting with the official Colab CLI.

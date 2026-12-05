@@ -567,6 +567,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             config["setup"][volume_name]["volume"] = [key, volume["target"], "ro" if volume["read_only"] else "rw"]
     tty_stdin = sys.stdin.isatty()
     tty = "-t" if tty_stdin and sys.stdout.isatty() else "-T"
+    limited_ssh_log = tty == "-t" and not debug
     live_payload = terminal and tty == "-t"
     timings = timings and sys.stderr is not None
     config["debug"] = debug
@@ -589,6 +590,8 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
                            "-o", "ProxyCommand=" + proxy_command.replace("%", "%%"), *trust]
         connect_options.extend(("-o", "ExitOnForwardFailure=yes"))
+        if limited_ssh_log:
+            connect_options.extend(("-o", "LogLevel=ERROR"))
         if transfers.sources:
             local_socket = f"{tmp}/copies.sock"
             await transfers.start(local_socket)
@@ -712,11 +715,11 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                                             and channels and not input_forwarded.is_set()):
                     # A direct authentication prompt can read the caller's tty before LocalCommand.
                     input_safe = not input_forwarded.is_set() if channels else batch_mode or not tty_stdin
-                    raise SSHFailure(status, log, retry=None if input_safe else False)
+                    raise SSHFailure(status, log, retry=None if input_safe else False, suggest_debug=limited_ssh_log)
                 if ssh_failed:
                     run.end_setup(status)
                     await run.finish_display()
-                    await SSHFailure(status, log).report()
+                    await SSHFailure(status, log, suggest_debug=limited_ssh_log).report()
                 elif status or transfers.failure.done():
                     run.end_setup(status or 1)
                 return status
@@ -732,14 +735,15 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
 
 
 class SSHFailure(Exception):
-    def __init__(self, status, stderr, *, command="SSH", retry=None):
+    def __init__(self, status, stderr, *, command="SSH", retry=None, suggest_debug=False):
         self.status = status
         # -E keeps OpenSSH messages separate from the foreground command’s stderr.
         lines = [display_label(line) for line in (stderr or b"").decode(errors="replace").splitlines() if line]
         summary = (f"{command} terminated by signal {-status}." if status < 0
                    else f"{command} exited with status {status}.")
-        super().__init__("\n".join([*lines, summary]))
-        self.reason = " · ".join([summary, *lines])
+        hint = ["Use --debug for more SSH details."] if suggest_debug and status == 255 and not lines else []
+        super().__init__("\n".join([*lines, summary, *hint]))
+        self.reason = " · ".join([summary, *lines, *hint])
         self.retry = (status == 255 or status < 0) if retry is None else retry
 
     async def report(self):
@@ -798,7 +802,7 @@ def parse_args():
     parser.add_argument("--attempts", type=int, metavar="N",
                         help="Attempts per VM allocation and SSH connection (default 4; 0 until cancelled)")
     parser.add_argument("--timings", action="store_true", help="Show preparation timings and the steps that delayed launch")
-    parser.add_argument("--debug", action="store_true", help="Show internal diagnostic details")
+    parser.add_argument("--debug", action="store_true", help="Show more SSH and internal diagnostic details")
     parser.add_argument("--high-mem", action="store_true", help="Request a high-memory VM")
     parser.add_argument("-A", "--forward-agent", action="store_true", help="Forward the local SSH agent")
     parser.add_argument("command", nargs=argparse.REMAINDER, metavar="COMMAND")
