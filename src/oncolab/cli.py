@@ -652,7 +652,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             # Keep the transport's native diagnostics. Only the local mux client
             # that attaches the terminal needs to suppress its logout notice.
             config["require_tty"] = True
-            master_argv = [*ssh, *connect_options, *logging, "-fN", ssh_host]
+            master_argv = [*ssh, *connect_options, *logging, "-N" if channels and batch_mode else "-fN", ssh_host]
             argv = [*ssh, *logging, "-o", "LogLevel=ERROR", "-o", "ProxyCommand=false", tty, ssh_host, payload]
         else:
             argv = [*ssh, *connect_options, "-o", "ControlPersist=1", *logging, tty, ssh_host, payload]
@@ -668,12 +668,43 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 else:
                     claimed.add_done_callback(lambda ack: vm.finish(status if ack.result() else None))
 
+        async def terminal_session(run):
+            def attach(command):
+                return interactive_ssh(command, transfers.failure, config["terminal_handoff"].encode(), run,
+                                       channels, ssh_log, finish_ssh, input_forwarded, reported_exit)
+
+            if not batch_mode:
+                handoff = files("oncolab").joinpath("ssh_handoff.py")
+                return await attach([sys.executable, "-IS", str(handoff), str(launch_error), str(len(master_argv)),
+                                     *master_argv, *argv])
+
+            # Batch authentication never reads the user's tty. A separate
+            # controlling tty hangs up the transport if the launcher dies.
+            guard, slave = os.openpty()
+            resources.callback(os.close, guard)
+            with os.fdopen(slave, "rb") as transport_tty:
+                transport = await processes.finish_spawn(asyncio.create_subprocess_exec(
+                    *master_argv, stdin=transport_tty, start_new_session=True,
+                    preexec_fn=partial(fcntl.ioctl, 0, termios.TIOCSCTTY, 0)),
+                    lambda child: resources.push_async_callback(stop_group, child, grace=1))
+            exited = asyncio.create_task(transport.wait())
+            await asyncio.wait((connected, exited, transfers.failure), return_when=asyncio.FIRST_COMPLETED)
+            if exited.done() or transfers.failure.done():
+                return ssh_outcome(await completed_status(transport), ssh_log, finish_ssh)
+
+            client = asyncio.create_task(attach(argv))
+            try:
+                await asyncio.wait((exited, client), return_when=asyncio.FIRST_COMPLETED)
+                if not attempted.is_set() and (status := await completed_status(transport)) is not None:
+                    return ssh_outcome(status, ssh_log, finish_ssh)
+                return await client
+            finally:
+                client.cancel()
+                await asyncio.gather(client, return_exceptions=True)
+
         async def launch(run):
             if channels:
-                handoff = files("oncolab").joinpath("ssh_handoff.py")
-                command = [sys.executable, "-IS", str(handoff), str(launch_error), str(len(master_argv)), *master_argv, *argv]
-                call = interactive_ssh(command, transfers.failure, config["terminal_handoff"].encode(), run,
-                                       channels, ssh_log, finish_ssh, input_forwarded, reported_exit)
+                call = terminal_session(run)
             else:
                 call = call_command_ssh(argv, ssh_log, transfers.failure, terminal=tty == "-t",
                                         on_final_ssh_exit=finish_ssh, master=master_argv)
