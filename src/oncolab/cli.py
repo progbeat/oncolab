@@ -575,7 +575,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 with suppress(OSError, TimeoutError):
                     await command_result([*ssh, "-O", "exit", ssh_host], timeout=3)
         resources.push_async_callback(close_forwards)
-        connect_options = [*identity, "-M", "-o", "ControlPersist=1",
+        connect_options = [*identity, "-M",
                            "-o", "ConnectTimeout=30", "-o", "ConnectionAttempts=1",
                            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
                            "-o", "ProxyCommand=" + proxy_command.replace("%", "%%"), *trust]
@@ -651,11 +651,11 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         if tty == "-t":
             # Keep the transport's native diagnostics. Only the local mux client
             # that attaches the terminal needs to suppress its logout notice.
-            # -N resets the master's PTY policy; -t keeps a refused PTY fatal.
-            master_argv = [*ssh, *connect_options, *logging, "-fN", tty, ssh_host]
+            config["require_tty"] = True
+            master_argv = [*ssh, *connect_options, *logging, "-fN", ssh_host]
             argv = [*ssh, *logging, "-o", "LogLevel=ERROR", "-o", "ProxyCommand=false", tty, ssh_host, payload]
         else:
-            argv = [*ssh, *connect_options, *logging, tty, ssh_host, payload]
+            argv = [*ssh, *connect_options, "-o", "ControlPersist=1", *logging, tty, ssh_host, payload]
 
         claimed = loop.create_future()
         input_forwarded = Event()

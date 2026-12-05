@@ -34,7 +34,9 @@ class CommandOutput(unittest.TestCase):
         ssh = shutil.which("ssh")
         wrapper = root / "ssh"
         wrapper.write_text(f"""#!{sys.executable}
-import os, sys
+import os, sys, time
+if os.environ.get("TEST_DELAY_ATTACH") and "ProxyCommand=false" in sys.argv and "-O" not in sys.argv:
+    time.sleep(2.5)
 def local(arg):
     if arg.startswith("ProxyCommand=") and arg != "ProxyCommand=false":
         return {('ProxyCommand=' + proxy)!r}
@@ -58,6 +60,8 @@ os.execv({ssh!r}, ["ssh", *map(local, sys.argv[1:])])
     def test_echo_hello_with_and_without_timings(self):
         for flags in ([], ["--timings"]):
             with self.subTest(flags=flags):
+                if flags:
+                    self.env["TEST_DELAY_ATTACH"] = "1"
                 status, output = self.echo(*flags)
                 self.assertEqual(status, 0, output)
                 screen = pyte.Screen(100, 24)
@@ -79,3 +83,6 @@ os.execv({ssh!r}, ["ssh", *map(local, sys.argv[1:])])
         status, output = self.echo()
         self.assertNotEqual(status, 0, output)
         self.assertNotIn(b"hello", output)
+        screen = pyte.Screen(100, 24)
+        pyte.ByteStream(screen).feed(output)
+        self.assertTrue(any(line.strip() for line in screen.display), "empty terminal on PTY refusal")

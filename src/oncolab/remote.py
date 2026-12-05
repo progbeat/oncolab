@@ -641,6 +641,9 @@ async def bootstrap():
         os.unlink(path)  # Arm the exit trap before acknowledging the plan.
         writer.write(b"1")
         await writer.drain()
+        if plan.get("require_tty") and not os.isatty(0):
+            # OpenSSH reports the server's PTY refusal to the terminal.
+            return 1
         plan["copy_socket"] = prefix + "-copies.sock"
         plan["drive_directory"] = prefix + "-drive"
         events = (reader, writer) if plan["progress"] else (None, None)
