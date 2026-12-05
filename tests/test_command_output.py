@@ -36,13 +36,20 @@ class CommandOutput(unittest.TestCase):
         ssh = shutil.which("ssh")
         wrapper = root / "ssh"
         wrapper.write_text(f"""#!{sys.executable}
-import os, sys, time
+import os, signal, sys, time
+if "-fN" in sys.argv and (marker := os.environ.get("TEST_PAUSE_LAUNCHER")):
+    os.kill(os.getppid(), signal.SIGSTOP)
+    with open(marker + ".tmp", "w") as target:
+        target.write(sys.argv[sys.argv.index("-S") + 1])
+    os.replace(marker + ".tmp", marker)
 if "-N" in sys.argv and (marker := os.environ.get("TEST_MASTER_PID")):
     with open(marker, "w") as target:
         print(os.getpid(), file=target)
 if os.environ.get("TEST_DELAY_ATTACH") and "ProxyCommand=false" in sys.argv and "-O" not in sys.argv:
     if marker := os.environ.get("TEST_ATTACH_MARKER"):
-        open(marker, "wb").close()
+        with open(marker + ".tmp", "w") as target:
+            target.write(sys.argv[sys.argv.index("-S") + 1])
+        os.replace(marker + ".tmp", marker)
     time.sleep(2.5)
 def local(arg):
     if arg.startswith("ProxyCommand=") and arg != "ProxyCommand=false":
@@ -84,13 +91,17 @@ os.execv({ssh!r}, ["ssh", *map(local, sys.argv[1:])])
                     self.assertEqual(lines, ["hello"])
                 self.assertEqual(output[output.index(b"hello"):], b"hello\r\n")
 
-    def test_ctrl_c_after_key_prompt_cancels_terminal_attachment(self):
+    def encrypt_key(self):
         root = self.server.parent
         key = root / ".ssh" / "id_ed25519"
         host_key = root / "host_key"
         shutil.copy(key, host_key)
         self.server.write_text(self.server.read_text().replace(f"HostKey {key}", f"HostKey {host_key}"))
         asyncio.run(run_command(["ssh-keygen", "-p", "-P", "", "-N", "test phrase", "-f", str(key)], check=True))
+
+    def test_ctrl_c_after_key_prompt_cancels_terminal_attachment(self):
+        self.encrypt_key()
+        root = self.server.parent
         marker = root / "attaching"
         self.env.update(TEST_DELAY_ATTACH="1", TEST_ATTACH_MARKER=str(marker), SSH_AUTH_SOCK="")
         with forked_pty([*self.cli, "echo", "hello"], size=(24, 100), env=self.env) as (pid, fd):
@@ -102,16 +113,90 @@ os.execv({ssh!r}, ["ssh", *map(local, sys.argv[1:])])
             self.assertEqual(asyncio.run(wait_pty_exit(pid)), 130, output)
             self.assertNotIn(b"hello", output)
 
+    def use_private_state(self):
+        script = """import os, sys
+from pathlib import Path
+from unittest.mock import patch
+from oncolab import cli, volumes
+volumes.PRIVATE_ROOT = Path(sys.argv.pop(1))
+if os.environ.get("TEST_DENY_PRIVATE_PTY"):
+    patch("os.openpty", side_effect=PermissionError("restricted PTY allocation")).start()
+sys.exit(cli.main())
+"""
+        self.cli[:1] = ["-c", script, str(self.server.parent / "state")]
+
+    def test_master_in_an_inherited_terminal_outlives_slow_attach_but_not_launcher_loss(self):
+        root = self.server.parent
+        self.encrypt_key()
+        askpass = root / "askpass"
+        askpass.write_text("#!/bin/sh\necho 'test phrase'\n")
+        askpass.chmod(0o700)
+        marker = root / "attaching"
+        paused = root / "paused"
+        self.env.update(TERM="dumb", SSH_AUTH_SOCK="", SSH_ASKPASS_REQUIRE="force", SSH_ASKPASS=str(askpass),
+                        TEST_DELAY_ATTACH="1", TEST_ATTACH_MARKER=str(marker))
+        self.use_private_state()
+        args = [sys.executable, *self.cli, "echo", "hello"]
+
+        async def exercise(case):
+            master, slave = os.openpty()  # Keep the caller's terminal open after launcher loss.
+            try:
+                marker.unlink(missing_ok=True)
+                async with running_process(args, stdin=slave, stdout=slave, stderr=slave, env=self.env) as launcher:
+                    if case == "suspended":
+                        await wait_file(paused)
+                        await wait_file(Path(paused.read_text()))
+                        await asyncio.sleep(2)  # Longer than OpenSSH's idle expiry.
+                        launcher.send_signal(signal.SIGCONT)
+                        self.assertEqual(await asyncio.wait_for(launcher.wait(), 8), 0)
+                        return
+                    await wait_file(marker)
+                    socket_path = Path(marker.read_text())
+                    # A second local client keeps an idle-expiry-only master alive.
+                    _, held = await asyncio.open_unix_connection(socket_path)
+                    try:
+                        launcher.kill()
+                        await launcher.wait()
+                        async with asyncio.timeout(8):
+                            while socket_path.is_socket():
+                                await asyncio.sleep(.05)
+                    finally:
+                        held.close()
+                        await held.wait_closed()
+                        if socket_path.is_socket():
+                            await run_command(["ssh", "-S", str(socket_path), "-O", "exit", "colab-runtime"])
+            finally:
+                os.close(master)
+                os.close(slave)
+
+        for case in ("suspended", "prompted loss", "batch loss without PTY"):
+            with self.subTest(case=case):
+                if case == "suspended":
+                    self.env["TEST_PAUSE_LAUNCHER"] = str(paused)
+                else:
+                    self.env.pop("TEST_PAUSE_LAUNCHER", None)
+                if case == "batch loss without PTY":
+                    asyncio.run(run_command(["ssh-keygen", "-p", "-P", "test phrase", "-N", "",
+                                             "-f", str(root / ".ssh" / "id_ed25519")], check=True))
+                    self.env["TEST_DENY_PRIVATE_PTY"] = "1"
+                asyncio.run(exercise(case))
+
     def test_master_signal_during_terminal_attachment_keeps_its_status(self):
         marker = self.server.parent / "attaching"
         master = self.server.parent / "master.pid"
         self.env.update(TEST_DELAY_ATTACH="1", TEST_ATTACH_MARKER=str(marker), TEST_MASTER_PID=str(master))
-        with forked_pty([*self.cli, "echo", "hello"], size=(24, 100), env=self.env) as (pid, fd):
-            asyncio.run(wait_file(marker))
-            os.kill(int(master.read_text()), signal.SIGKILL)
-            output = read_pty(fd, timeout=8)
-            self.assertEqual(asyncio.run(wait_pty_exit(pid)), 137, output)
-            self.assertIn(b"SSH terminated by signal 9.", output)
+        self.use_private_state()
+        for term, restricted in (("xterm", ""), ("dumb", ""), ("xterm", "1")):
+            with self.subTest(term=term, restricted=restricted):
+                self.env.update(TERM=term, TEST_DENY_PRIVATE_PTY=restricted)
+                marker.unlink(missing_ok=True)
+                master.unlink(missing_ok=True)
+                with forked_pty([*self.cli, "echo", "hello"], size=(24, 100), env=self.env) as (pid, fd):
+                    asyncio.run(wait_file(marker))
+                    os.kill(int(master.read_text()), signal.SIGKILL)
+                    output = read_pty(fd, timeout=8)
+                    self.assertEqual(asyncio.run(wait_pty_exit(pid)), 137, output)
+                    self.assertIn(b"SSH terminated by signal 9.", output)
 
     def test_cancelling_batch_authentication_stops_the_proxy(self):
         lock = self.server.parent / "proxy.lock"
@@ -141,12 +226,8 @@ os.execv({ssh!r}, ["ssh", *map(local, sys.argv[1:])])
                 asyncio.run(cancel())
 
     def test_existing_terminal_works_when_private_pty_allocation_is_denied(self):
-        self.cli[:1] = ["-c", """import errno, sys
-from unittest.mock import patch
-from oncolab.cli import main
-with patch("os.openpty", side_effect=PermissionError(errno.EACCES, "restricted PTY allocation")):
-    sys.exit(main())
-"""]
+        self.use_private_state()
+        self.env["TEST_DENY_PRIVATE_PTY"] = "1"
         for term in ("xterm", "dumb"):
             with self.subTest(term=term):
                 self.env["TERM"] = term
