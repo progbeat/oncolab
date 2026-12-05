@@ -37,7 +37,7 @@ from .config import default_rclone_config, parse_plan, read_rclone_config
 from .copy import copy_plan
 from .transfers import FileTransfers
 from .diagnostics import diagnostic_bytes_async, outcome
-from .processes import command_result, completed_status, run_until_signal, stop_process
+from .processes import command_result, completed_status, run_until_signal, stop_group, stop_process
 from .env import expand_profile_env, parse_env
 from .volumes import LocalVolumeError, exporting_volumes, private_directory
 from .progress import (
@@ -157,6 +157,15 @@ def ssh_outcome(status, log_path, on_final_ssh_exit=None):
     return status, log
 
 
+async def stop_ssh_group(child):
+    try:
+        await stop_group(child, grace=0)
+    except PermissionError as exc:
+        # Darwin can return EPERM for an owned group with only zombies left.
+        if sys.platform != "darwin" or exc.errno != errno.EPERM or await completed_status(child) is None:
+            raise
+
+
 
 async def call_command_ssh(argv, log_path, transfer, *, terminal=False, on_final_ssh_exit=None):
     status = None
@@ -242,7 +251,9 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
 
     output, master_tty, slave = channels
     master = master_tty.fileno()
-    with terminal_settings(True) as (user_fd, modes):
+    async with AsyncExitStack() as resources:
+        user_fd, modes = resources.enter_context(terminal_settings(True))
+
         def copy_window_size():
             # struct winsize includes pixel width and height after rows and columns.
             size = fcntl.ioctl(user_fd, termios.TIOCGWINSZ, bytes(8))
@@ -253,9 +264,10 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
             copy_window_size()
             shared_stderr = sys.stderr is not None and sys.stderr.isatty() and os.path.samestat(os.fstat(1), os.fstat(2))
             # Make this the SSH client's controlling tty as well as its stdin.
-            child = await asyncio.create_subprocess_exec(
+            child = await processes.finish_spawn(asyncio.create_subprocess_exec(
                 *argv, stdin=slave, stdout=slave, stderr=slave if shared_stderr else None,
-                start_new_session=True, preexec_fn=partial(fcntl.ioctl, 0, termios.TIOCSCTTY, 0))
+                start_new_session=True, preexec_fn=partial(fcntl.ioctl, 0, termios.TIOCSCTTY, 0)),
+                lambda child: resources.push_async_callback(stop_ssh_group, child))
         except SubprocessError as exc:
             raise OSError("Could not attach the controlling terminal for SSH.") from exc
         finally:
@@ -572,7 +584,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 with suppress(OSError, TimeoutError):
                     await command_result([*ssh, "-O", "exit", ssh_host], timeout=3)
         resources.push_async_callback(close_forwards)
-        connect_options = [*identity, "-M", "-o", "ControlPersist=1",
+        connect_options = [*identity,
                            "-o", "ConnectTimeout=30", "-o", "ConnectionAttempts=1",
                            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
                            "-o", "ProxyCommand=" + proxy_command.replace("%", "%%"), *trust]
@@ -632,6 +644,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         if batch_mode:
             connect_options.extend(("-o", "BatchMode=yes"))
         channels = open_progress_terminal(resources) if live_payload else None
+        # The ordinary PTY session can own its connection directly.
+        if ports or volumes or not channels:
+            connect_options.extend(("-M", "-o", "ControlPersist=1"))
         config["progress"] = bool(channels) or timings
         if channels:
             config["terminal_handoff"] = "\x1e" + secrets.token_hex(24).upper() + "\x1f"

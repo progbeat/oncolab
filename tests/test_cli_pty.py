@@ -1,6 +1,7 @@
 import asyncio
 import errno
 import fcntl
+import json
 import os
 import pty
 import re
@@ -42,6 +43,8 @@ if "-O" in argv:
     raise SystemExit(0)
 import asyncio, socket
 root = Path(os.environ["XDG_CONFIG_HOME"])
+if os.environ.get("TEST_TTY_TIMINGS"):
+    (root / "ssh-argv.json").write_text(json.dumps(argv))
 log_path = Path(argv[argv.index("-E") + 1])
 if os.environ.get("TEST_SSH_HANG"):
     # Model a wedged client plus a proxy that inherited SSH's stderr.
@@ -816,6 +819,8 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", accept):
                         self.assertRegex(diagnostics, r"✗ Failing test hook +\d+\.\ds")
                         self.assertIn("[Setup failed] Failing test hook (exit 7).", diagnostics)
                     if outcome == "timings":
+                        ssh_argv = json.loads((root / "ssh-argv.json").read_text())
+                        self.assertNotIn("ControlPersist=1", ssh_argv)
                         frames = re.findall(rb"Quiet job[^\r\n]*?(0\.\ds)", output)
                         self.assertGreaterEqual(len(set(frames)), 2, output)
                         # SSH lines start below the erased live display.
