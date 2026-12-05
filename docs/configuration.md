@@ -40,9 +40,8 @@ redirected), a failed attempt ends the launch. Load the key into `ssh-agent`
 to allow retries without a passphrase prompt. Check for side effects before
 rerunning a command after a disconnect.
 
-By default, preparation progress clears before the command prints its output.
-Use `--timings` to keep the setup critical path on stderr before command
-output, including any failed setup steps. Setup time starts at SSH
+Use `--timings` to find what delayed command startup. It keeps the setup
+critical path on stderr, including failed steps. Setup time starts at SSH
 connection and includes runner startup and delivery of the plan.
 
 ## Local volumes

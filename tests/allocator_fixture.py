@@ -25,8 +25,6 @@ from pathlib import Path
 if Path(sys.argv[1]).name == "colab":
     del sys.argv[1]
     if "--proxy-mode" in sys.argv:
-        if os.environ["TEST_SSH_RETRY"] == "close-after-identification":
-            sys.stdin.buffer.readline()
         heading = "Forbidden (HTTP 403)" if os.environ["TEST_SSH_RETRY"] == "proxy-auth" else "new wording"
         print(f"[colab] {heading}: https://private/fixture-secret", file=sys.stderr)
         sys.exit(1)

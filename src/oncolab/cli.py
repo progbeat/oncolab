@@ -37,7 +37,7 @@ from .config import default_rclone_config, parse_plan, read_rclone_config
 from .copy import copy_plan
 from .transfers import FileTransfers
 from .diagnostics import diagnostic_bytes_async, outcome
-from .processes import command_result, completed_status, run_until_signal, stop_group, stop_process
+from .processes import command_result, completed_status, run_until_signal, stop_process
 from .env import expand_profile_env, parse_env
 from .volumes import LocalVolumeError, exporting_volumes, private_directory
 from .progress import (
@@ -130,7 +130,7 @@ async def call_with_upload(argv, transfer=None, *, on_interrupt=None):
     return await wait_with_upload(process, transfer, on_interrupt)
 
 
-async def wait_with_upload(process, transfer, on_interrupt=None, *, stop=stop_process):
+async def wait_with_upload(process, transfer, on_interrupt=None):
     try:
         if transfer is None:
             return await process.wait()
@@ -147,7 +147,7 @@ async def wait_with_upload(process, transfer, on_interrupt=None, *, stop=stop_pr
         if process.returncode is None:
             if on_interrupt:
                 on_interrupt()
-            await stop(process, grace=1)
+            await stop_process(process, grace=1)
 
 
 def ssh_outcome(status, log_path, on_final_ssh_exit=None):
@@ -158,17 +158,7 @@ def ssh_outcome(status, log_path, on_final_ssh_exit=None):
 
 
 
-async def stop_ssh_transport(child):
-    try:
-        await stop_group(child, grace=1)
-    except PermissionError as exc:
-        # SSH and its proxy run in a private group as the launcher user.
-        # Darwin can return EPERM for a group containing only zombies.
-        if sys.platform != "darwin" or exc.errno != errno.EPERM or await completed_status(child) is None:
-            raise
-
-
-async def call_command_ssh(argv, log_path, transfer, *, terminal=False, on_final_ssh_exit=None, master=None, master_input=None):
+async def call_command_ssh(argv, log_path, transfer, *, terminal=False, on_final_ssh_exit=None):
     status = None
     interrupted = False
 
@@ -178,11 +168,7 @@ async def call_command_ssh(argv, log_path, transfer, *, terminal=False, on_final
 
     # Preserve OpenSSH's own restore on ordinary exit, including suspend/resume.
     with terminal_settings(terminal, restore_if=lambda: interrupted or status is None or status < 0):
-        if master is not None:
-            auth = await asyncio.create_subprocess_exec(*master, stdin=master_input)
-            status = await wait_with_upload(auth, transfer, on_interrupt=interrupt_terminal)
-        if master is None or status == 0:
-            status = await call_with_upload(argv, transfer, on_interrupt=interrupt_terminal)
+        status = await call_with_upload(argv, transfer, on_interrupt=interrupt_terminal)
     return ssh_outcome(status, log_path, on_final_ssh_exit)
 
 
@@ -350,7 +336,7 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
         disconnected = loop.create_future()
 
         async def wait_for_ssh():
-            status = await wait_with_upload(child, transfer, stop=stop_group)
+            status = await wait_with_upload(child, transfer)
             outcome = ssh_outcome(status, log_path, on_final_ssh_exit)
             # Keep output from an orderly exit available even while the VM is
             # being released. A lost session must not hang on a full terminal.
@@ -576,19 +562,17 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
              if known_hosts else ["-o", "StrictHostKeyChecking=no", "-o", f"UserKnownHostsFile={os.devnull}"])
     async with AsyncExitStack() as resources:
         tmp = resources.enter_context(private_directory())
-        control_path = f"{tmp}/ssh"
-        ssh = ["ssh", "-F", os.devnull, "-S", control_path, "-A" if forward else "-a"]
+        ssh = ["ssh", "-F", os.devnull, "-S", f"{tmp}/ssh", "-A" if forward else "-a"]
         # The proxy can write credentials in HTTP response bodies to stderr.
         proxy_command = f"{shlex.join(proxy)} 2>/dev/null"
         # Let the command client exit even if a forwarded TCP connection is
         # still open. Its local master owns the forwards until launch cleanup.
         async def close_forwards():
-            if Path(control_path).exists():
+            if Path(f"{tmp}/ssh").exists():
                 with suppress(OSError, TimeoutError):
                     await command_result([*ssh, "-O", "exit", ssh_host], timeout=3)
-        owner_fds = resources.enter_context(ExitStack())
         resources.push_async_callback(close_forwards)
-        connect_options = [*identity, "-M",
+        connect_options = [*identity, "-M", "-o", "ControlPersist=1",
                            "-o", "ConnectTimeout=30", "-o", "ConnectionAttempts=1",
                            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
                            "-o", "ProxyCommand=" + proxy_command.replace("%", "%%"), *trust]
@@ -625,7 +609,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
 
         loop.add_reader(fd, authenticated)
         resources.callback(loop.remove_reader, fd)
-
+        connect_options.extend(("-o", "PermitLocalCommand=yes", "-o", f"LocalCommand=echo > {pipe}"))
         for local, remote_port in ports:
             connect_options.extend(("-L", f"127.0.0.1:{local}:127.0.0.1:{remote_port}"))
         batch_mode = False
@@ -658,35 +642,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         payload = with_remote_shutdown(payload, vm.endpoint if vm and vm.endpoint else name, remote_prefix,
                                        drive=bool(config.get("mounts")))
         ssh_log = Path(tmp) / "ssh.log"
-        launch_error = Path(tmp) / "exec.error"
-        logging = ["-E", str(ssh_log)]
-        master_argv = master_input = None
-        local_command = f"echo > {pipe}"
-        if tty == "-t" and batch_mode:
-            with suppress(OSError):
-                guard, slave = os.openpty()
-                resources.callback(os.close, guard)
-                master_input = resources.enter_context(os.fdopen(slave, "rb"))
-        if tty == "-t" and master_input is None and (batch_mode or not channels):
-            # Without a private tty there is no kernel hangup on launcher death.
-            # LocalCommand inherits the master's unused stdin. EOF on this pipe
-            # closes its local control socket even when forwarded connections are active.
-            reader, writer = os.pipe()
-            master_input = resources.enter_context(os.fdopen(reader, "rb"))
-            owner_fds.callback(os.close, writer)
-            watch_owner = ('exec 3<&0; '
-                           '(read -r _ <&3; [ ! -S "$1" ] || exec ssh -F /dev/null -S "$1" -O exit "$2") '
-                           '</dev/null >/dev/null 2>&1 & echo 1<> "$3"')
-            local_command = shlex.join(["exec", "sh", "-c", watch_owner, "sh", control_path, ssh_host, pipe])
-        connect_options.extend(("-o", "PermitLocalCommand=yes", "-o", f"LocalCommand={local_command}"))
-        if tty == "-t":
-            # Keep the transport's native diagnostics. Only the local mux client
-            # that attaches the terminal needs to suppress its logout notice.
-            config["require_tty"] = True
-            master_argv = [*ssh, *connect_options, *logging, "-N" if batch_mode else "-fN", ssh_host]
-            argv = [*ssh, *logging, "-o", "LogLevel=ERROR", "-o", "ProxyCommand=false", tty, ssh_host, payload]
-        else:
-            argv = [*ssh, *connect_options, "-o", "ControlPersist=1", *logging, tty, ssh_host, payload]
+        argv = [*ssh, *connect_options, "-E", str(ssh_log), tty, ssh_host, payload]
 
         claimed = loop.create_future()
         input_forwarded = Event()
@@ -699,46 +655,14 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 else:
                     claimed.add_done_callback(lambda ack: vm.finish(status if ack.result() else None))
 
-        async def run_ssh(run):
-            def attach(command):
-                if channels:
-                    return interactive_ssh(command, transfers.failure, config["terminal_handoff"].encode(), run,
-                                           channels, ssh_log, finish_ssh, input_forwarded, reported_exit)
-                return call_command_ssh(command, ssh_log, transfers.failure, terminal=tty == "-t",
-                                        on_final_ssh_exit=finish_ssh, master=master_argv if not batch_mode else None,
-                                        master_input=master_input)
-
-            if master_argv is None or not (channels or batch_mode):
-                return await attach(argv)
-            if not batch_mode:
-                handoff = files("oncolab").joinpath("ssh_handoff.py")
-                return await attach([sys.executable, "-IS", str(handoff), str(launch_error), str(len(master_argv)),
-                                     *master_argv, *argv])
-
-            def claim_guard_tty():
-                with suppress(OSError):
-                    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-
-            transport = await processes.finish_spawn(asyncio.create_subprocess_exec(
-                *master_argv, stdin=master_input, start_new_session=True, preexec_fn=claim_guard_tty),
-                lambda child: resources.push_async_callback(stop_ssh_transport, child))
-            exited = asyncio.create_task(transport.wait())
-            await asyncio.wait((connected, exited, transfers.failure), return_when=asyncio.FIRST_COMPLETED)
-            if exited.done() or transfers.failure.done():
-                return ssh_outcome(await completed_status(transport), ssh_log, finish_ssh)
-
-            client = asyncio.create_task(attach(argv))
-            try:
-                await asyncio.wait((exited, client), return_when=asyncio.FIRST_COMPLETED)
-                if not attempted.is_set() and (status := await completed_status(transport)) is not None:
-                    return ssh_outcome(status, ssh_log, finish_ssh)
-                return await client
-            finally:
-                client.cancel()
-                await asyncio.gather(client, return_exceptions=True)
-
         async def launch(run):
-            session = asyncio.create_task(run_ssh(run))
+            if channels:
+                call = interactive_ssh(argv, transfers.failure, config["terminal_handoff"].encode(), run,
+                                       channels, ssh_log, finish_ssh, input_forwarded, reported_exit)
+            else:
+                call = call_command_ssh(argv, ssh_log, transfers.failure, terminal=tty == "-t",
+                                        on_final_ssh_exit=finish_ssh)
+            session = asyncio.create_task(call)
             serving = None
             try:
                 await run_step(connect_label, lambda: asyncio.wait((connected, session), return_when=asyncio.FIRST_COMPLETED),
@@ -754,9 +678,6 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     if not session.done() and not attempted.is_set():
                         serving.result()  # SSH is still waiting for the plan.
                 status, log = await session
-                if status == 1 and not attempted.is_set() and launch_error.exists():
-                    number = int(launch_error.read_bytes())
-                    raise OSError(number, os.strerror(number), ssh[0])
                 if status is None:  # The launcher stopped SSH for a copy failure.
                     run.end_setup(1)
                     return 1

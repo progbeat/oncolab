@@ -14,8 +14,3 @@ oncolab = "oncolab.cli:main"
 [build-system]
 requires = ["uv_build>=0.10,<0.15"]
 build-backend = "uv_build"
-
-[dependency-groups]
-dev = [
-    "pyte>=0.8,<1",
-]
