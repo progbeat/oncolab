@@ -21,5 +21,12 @@ async def attach(master, client):
 
 if __name__ == "__main__":
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-    boundary = 2 + int(sys.argv[1])
-    sys.exit(asyncio.run(attach(sys.argv[2:boundary], sys.argv[boundary:])))
+    failure_path = sys.argv[1]
+    boundary = 3 + int(sys.argv[2])
+    try:
+        status = asyncio.run(attach(sys.argv[3:boundary], sys.argv[boundary:]))
+    except OSError as exc:
+        with open(failure_path, "w", encoding="ascii") as error:
+            error.write(str(exc.errno))
+        status = 1
+    sys.exit(status)

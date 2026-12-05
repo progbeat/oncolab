@@ -15,7 +15,6 @@ import json
 import os
 import secrets
 import shlex
-import shutil
 import socket
 import sys
 import termios
@@ -646,6 +645,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         payload = with_remote_shutdown(payload, vm.endpoint if vm and vm.endpoint else name, remote_prefix,
                                        drive=bool(config.get("mounts")))
         ssh_log = Path(tmp) / "ssh.log"
+        launch_error = Path(tmp) / "exec.error"
         logging = ["-E", str(ssh_log)]
         master_argv = None
         if tty == "-t":
@@ -669,9 +669,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     claimed.add_done_callback(lambda ack: vm.finish(status if ack.result() else None))
 
         async def launch(run):
-            if channels and shutil.which("ssh"):
+            if channels:
                 handoff = files("oncolab").joinpath("ssh_handoff.py")
-                command = [sys.executable, "-IS", str(handoff), str(len(master_argv)), *master_argv, *argv]
+                command = [sys.executable, "-IS", str(handoff), str(launch_error), str(len(master_argv)), *master_argv, *argv]
                 call = interactive_ssh(command, transfers.failure, config["terminal_handoff"].encode(), run,
                                        channels, ssh_log, finish_ssh, input_forwarded, reported_exit)
             else:
@@ -693,6 +693,9 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     if not session.done() and not attempted.is_set():
                         serving.result()  # SSH is still waiting for the plan.
                 status, log = await session
+                if status == 1 and not attempted.is_set() and launch_error.exists():
+                    number = int(launch_error.read_bytes())
+                    raise OSError(number, os.strerror(number), ssh[0])
                 if status is None:  # The launcher stopped SSH for a copy failure.
                     run.end_setup(1)
                     return 1

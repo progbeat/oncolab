@@ -295,20 +295,26 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", accept):
             self.assertEqual(result.stdout, data)
 
     async def test_pty_exec_failure_before_dispatch_stops_vm(self):
-        with self.launch_fixture() as (root, oncolab, env):
-            released = root / "released"
-            env.update(PATH=str(root), TEST_RELEASE_MARKER=str(released))
-            (root / "ssh").unlink()
-            master, slave = pty.openpty()
-            try:
-                result = await run_command([oncolab, "--attempts", "0", "--", "true"], env=env,
-                                           stdin=slave, stdout=slave, stderr=subprocess.PIPE, timeout=8)
-            finally:
-                os.close(master)
-                os.close(slave)
-            self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertIn(f"{os.strerror(errno.ENOENT)}: 'ssh'".encode(), result.stderr)
-            self.assertTrue(released.exists())
+        for failure, code in (("missing", errno.ENOENT), ("master", errno.ENOEXEC), ("client", errno.ENOEXEC)):
+            with self.subTest(failure=failure), self.launch_fixture() as (root, oncolab, env):
+                released = root / "released"
+                env.update(PATH=str(root), TEST_RELEASE_MARKER=str(released))
+                ssh = root / "ssh"
+                if failure == "missing":
+                    ssh.unlink()
+                else:
+                    ssh.write_text("invalid executable" if failure == "master" else '#!/bin/sh\nprintf invalid > "$0"\n')
+                master, slave = pty.openpty()
+                try:
+                    result = await run_command([oncolab, "--attempts", "0", "--", "true"], env=env,
+                                               stdin=slave, stdout=slave, stderr=subprocess.PIPE, timeout=8)
+                finally:
+                    os.close(master)
+                    os.close(slave)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                expected = f"[Could not start session] [Errno {code}] {os.strerror(code)}: 'ssh'\n"
+                self.assertEqual(result.stderr, expected.encode())
+                self.assertTrue(released.exists())
 
     async def test_failed_ssh_releases_vm_even_when_stderr_is_closed(self):
         with self.launch_fixture() as (root, oncolab, env):
@@ -364,8 +370,10 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", accept):
     async def test_proxy_closure_keeps_native_ssh_diagnostic(self):
         with self.launch_fixture() as (root, oncolab, env):
             (root / "ssh").unlink()
-            env["TEST_SSH_RETRY"] = "proxy-auth"
-            native = await run_command(["ssh", "-F", os.devnull, "-T", "-o", "ProxyCommand=false",
+            # Close both proxies after the identification has been written, so
+            # a race with the write cannot give the reference a different errno.
+            env["TEST_SSH_RETRY"] = "close-after-identification"
+            native = await run_command(["ssh", "-F", os.devnull, "-T", "-o", "ProxyCommand=sh -c 'read -r banner'",
                                         "root@colab-runtime", "true"], env=env)
             result = await run_command([oncolab, "--debug", "--attempts", "1", "--", "true"], env=env)
             self.assertEqual((native.returncode, result.returncode), (255, 255))
