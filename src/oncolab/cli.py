@@ -15,6 +15,7 @@ import json
 import os
 import secrets
 import shlex
+import shutil
 import socket
 import sys
 import termios
@@ -37,7 +38,7 @@ from .config import default_rclone_config, parse_plan, read_rclone_config
 from .copy import copy_plan
 from .transfers import FileTransfers
 from .diagnostics import diagnostic_bytes_async, outcome
-from .processes import command_result, completed_status, run_until_signal, stop_process
+from .processes import command_result, completed_status, run_until_signal, stop_group, stop_process
 from .env import expand_profile_env, parse_env
 from .volumes import LocalVolumeError, exporting_volumes, private_directory
 from .progress import (
@@ -130,7 +131,7 @@ async def call_with_upload(argv, transfer=None, *, on_interrupt=None):
     return await wait_with_upload(process, transfer, on_interrupt)
 
 
-async def wait_with_upload(process, transfer, on_interrupt=None):
+async def wait_with_upload(process, transfer, on_interrupt=None, *, stop=stop_process):
     try:
         if transfer is None:
             return await process.wait()
@@ -147,7 +148,7 @@ async def wait_with_upload(process, transfer, on_interrupt=None):
         if process.returncode is None:
             if on_interrupt:
                 on_interrupt()
-            await stop_process(process, grace=1)
+            await stop(process, grace=1)
 
 
 def ssh_outcome(status, log_path, on_final_ssh_exit=None):
@@ -158,7 +159,7 @@ def ssh_outcome(status, log_path, on_final_ssh_exit=None):
 
 
 
-async def call_command_ssh(argv, log_path, transfer, *, terminal=False, on_final_ssh_exit=None):
+async def call_command_ssh(argv, log_path, transfer, *, terminal=False, on_final_ssh_exit=None, master=None):
     status = None
     interrupted = False
 
@@ -168,7 +169,10 @@ async def call_command_ssh(argv, log_path, transfer, *, terminal=False, on_final
 
     # Preserve OpenSSH's own restore on ordinary exit, including suspend/resume.
     with terminal_settings(terminal, restore_if=lambda: interrupted or status is None or status < 0):
-        status = await call_with_upload(argv, transfer, on_interrupt=interrupt_terminal)
+        for command in (master, argv) if master is not None else (argv,):
+            status = await call_with_upload(command, transfer, on_interrupt=interrupt_terminal)
+            if status != 0:
+                break
     return ssh_outcome(status, log_path, on_final_ssh_exit)
 
 
@@ -336,7 +340,7 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
         disconnected = loop.create_future()
 
         async def wait_for_ssh():
-            status = await wait_with_upload(child, transfer)
+            status = await wait_with_upload(child, transfer, stop=stop_group)
             outcome = ssh_outcome(status, log_path, on_final_ssh_exit)
             # Keep output from an orderly exit available even while the VM is
             # being released. A lost session must not hang on a full terminal.
@@ -642,7 +646,16 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         payload = with_remote_shutdown(payload, vm.endpoint if vm and vm.endpoint else name, remote_prefix,
                                        drive=bool(config.get("mounts")))
         ssh_log = Path(tmp) / "ssh.log"
-        argv = [*ssh, *connect_options, "-E", str(ssh_log), tty, ssh_host, payload]
+        logging = ["-E", str(ssh_log)]
+        master_argv = None
+        if tty == "-t":
+            # Keep the transport's native diagnostics. Only the local mux client
+            # that attaches the terminal needs to suppress its logout notice.
+            # -N resets the master's PTY policy; -t keeps a refused PTY fatal.
+            master_argv = [*ssh, *connect_options, *logging, "-fN", tty, ssh_host]
+            argv = [*ssh, *logging, "-o", "LogLevel=ERROR", "-o", "ProxyCommand=false", tty, ssh_host, payload]
+        else:
+            argv = [*ssh, *connect_options, *logging, tty, ssh_host, payload]
 
         claimed = loop.create_future()
         input_forwarded = Event()
@@ -656,12 +669,14 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     claimed.add_done_callback(lambda ack: vm.finish(status if ack.result() else None))
 
         async def launch(run):
-            if channels:
-                call = interactive_ssh(argv, transfers.failure, config["terminal_handoff"].encode(), run,
+            if channels and shutil.which("ssh"):
+                handoff = files("oncolab").joinpath("ssh_handoff.py")
+                command = [sys.executable, "-IS", str(handoff), str(len(master_argv)), *master_argv, *argv]
+                call = interactive_ssh(command, transfers.failure, config["terminal_handoff"].encode(), run,
                                        channels, ssh_log, finish_ssh, input_forwarded, reported_exit)
             else:
                 call = call_command_ssh(argv, ssh_log, transfers.failure, terminal=tty == "-t",
-                                        on_final_ssh_exit=finish_ssh)
+                                        on_final_ssh_exit=finish_ssh, master=master_argv)
             session = asyncio.create_task(call)
             serving = None
             try:

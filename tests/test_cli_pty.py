@@ -42,6 +42,15 @@ if "-O" in argv:
     raise SystemExit(0)
 import asyncio, socket
 root = Path(os.environ["XDG_CONFIG_HOME"])
+transport = root / "ssh-transport.json"
+if "-fN" in argv:
+    if os.environ.get("TEST_MASTER_SIGNAL") and not transport.exists():
+        transport.touch()
+        os.kill(os.getpid(), signal.SIGKILL)
+    transport.write_text(json.dumps(argv[:argv.index("-fN")]))
+    raise SystemExit(0)
+if transport.exists():
+    argv = json.loads(transport.read_text()) + argv
 log_path = Path(argv[argv.index("-E") + 1])
 if os.environ.get("TEST_SSH_HANG"):
     # Model a wedged client plus a proxy that inherited SSH's stderr.
@@ -698,6 +707,7 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", accept):
             ("failed-timings", 7, "TEST_TTY_SETUP_FAILURE"), ("no-events", 0, "TEST_NO_EVENTS"),
             ("escape", 255, "TEST_SSH_ESCAPE"), ("inherited-tty", 0, None), ("write-only-tty", 0, None),
             ("pretyped", 0, "TEST_PRETYPED"), ("retry-input", 0, "TEST_RETRY_INPUT"),
+            ("retry-master-signal", 0, "TEST_MASTER_SIGNAL"),
             ("auth-refusal", 255, "TEST_RETRY_INPUT"), ("raw-escape", 255, "TEST_SILENT_ESCAPE"),
         ):
             with self.subTest(outcome=outcome), self.launch_fixture() as (root, oncolab, env):
@@ -707,7 +717,7 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", accept):
                     env.pop("NO_COLOR", None)
                 if outcome == "auth-refusal":
                     env["TEST_SSH_AUTH_PROMPT"] = "1"
-                if outcome in ("retry-input", "auth-refusal"):
+                if outcome in ("retry-input", "auth-refusal", "retry-master-signal"):
                     env["COLAB_CLI_RETRY_BACKOFF"] = "0"
                 if outcome == "success":
                     env["PYTHONIOENCODING"] = "ascii"
