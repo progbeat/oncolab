@@ -2,63 +2,66 @@
 
 ### The shell can't find `oncolab` or `colab`
 
-Check `uv tool list`. If the missing tool is installed, run
-`uv tool update-shell`, open a new terminal, and try `oncolab --version` or
-`colab --help`. If it isn't installed, run `uv tool install oncolab` or
-`uv tool install google-colab-cli`.
+Run `uv tool list`. If the tool is installed, run `uv tool update-shell` and
+open a new terminal. Otherwise install the missing tool with
+`uv tool install oncolab` or `uv tool install google-colab-cli`.
 
 ### Colab asks you to sign in
 
-Run `colab sessions` in a terminal and complete Google sign-in. Then retry
-`oncolab echo hello`. Sign in before piping a script to oncolab; it won't
-read a sign-in response from the command's stdin.
+Run `colab sessions` in an interactive terminal and complete Google sign-in.
+Do this before piping a script or other input to oncolab.
 
 ### Colab can't create the VM
 
-- **The accelerator was rejected:** try a different GPU or TPU, or remove
-  `--gpu` / `--tpu` for a CPU VM.
-- **Colab reports a session limit:** run `colab sessions` and end an idle
-  session if you no longer need it. First check that it has no pending writes.
-- **Colab reports a rate limit:** wait before starting another run.
-- **The progress says `Waiting to retry…`:** read the reason and countdown.
-  For transient failures, `--attempts N` sets the number of attempts
-  (default: 4), `--attempts 1` disables retries, and `--attempts 0` retries
-  until you press Ctrl+C. If Colab asks for a wait longer than two minutes, a
-  bounded run reports the delay and exits rather than retrying early.
+- If the accelerator is unavailable, choose another model or omit `--gpu` or
+  `--tpu` to use a CPU VM.
+- If you've reached your session limit, run `colab sessions`. Save any pending
+  work before stopping an idle VM to free a slot.
+- If Colab rate-limits creation, wait for the requested interval. For repeated
+  transient failures, set the [number of attempts](configuration.md#retry-and-progress-reference).
 
 ### SSH fails or asks for a passphrase
 
-Follow the [SSH key selection guide](configuration.md#ssh). The key you use
-for other hosts in `~/.ssh/config` is not selected automatically for Colab.
-If OpenSSH asks for a passphrase, respond in the terminal; the prompt takes
-precedence over progress. If host verification fails, verify the host key
-before reconnecting.
+Check which [SSH key oncolab selects](configuration.md#ssh), even if the key
+in your usual SSH configuration works for other hosts. Enter a key passphrase
+in the terminal when prompted. If you pin host keys, verify the VM's key
+independently before updating your known-hosts file.
+
+### VM creation fails or SSH closes before the command starts
+
+Try creating a separate CPU VM and connecting with the official Colab CLI.
+This command stops the test VM when the check finishes.
+
+```sh
+(
+  name="oncolab-check-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')" || exit
+  trap 'colab stop -s "$name"' EXIT
+  trap 'exit 130' INT
+  colab new -s "$name" && colab ssh -s "$name" -- echo ok
+)
+```
+
+If this succeeds, compare the SSH identity used by each launcher.
 
 ### Setup seems slow or an expected command never starts
 
-Run `oncolab --timings echo hello` with the same profile to see whether VM
-creation, SSH, or a setup job is taking the time. The progress is temporary by
-default and doesn't appear when stdout is redirected. If a setup job fails,
-read its error and captured output; fix that job before rerunning. For an
-internal failure, retry with `--debug` for diagnostic details. Redact sensitive
-profile values and command output before sharing them.
+Keep your profile and setup options and replace the payload with `true`,
+as in `oncolab --timings -- true`. This reruns setup and shows which
+dependencies delayed launch. Use `--debug` for an internal launcher failure.
+Remove credentials before sharing command output or a profile.
 
 ### A VM service doesn't open on localhost
 
-Check that the service is still running and listening on the remote port
-you passed to `-p LOCAL:REMOTE`. Open the *local* port in your browser while
-oncolab is running. See [port forwarding](configuration.md#local-access-to-vm-ports)
-for a loopback example.
+Check that the service is running on the VM and listening on the remote port
+in `-p LOCAL:REMOTE`. Open the local port on the computer running oncolab
+while the session is active. [Port forwarding example](configuration.md#local-access-to-vm-ports)
 
 ### SSH dropped while the command was running
 
-Check the remote command's outputs before retrying. oncolab does not rerun
-a command once it may have started. A nonzero exit from the remote command
-is different from a failure reported by oncolab itself.
+A dropped connection cannot resume the command. Oncolab requests VM release.
+Check which outputs were saved before rerunning a command with side effects.
 
-### The VM might still be running
+### oncolab could not confirm VM release
 
-For `[VM left running]` or `[VM release unconfirmed]`, match the endpoint in
-the message to `colab sessions`. It may not have a familiar name. Resolve
-any pending writes or mount cleanup, then stop that VM in Colab's Manage
-sessions view if it is still running.
+Look up the reported VM ID in Colab's **Manage sessions** view. Stop that VM
+if it is still assigned.

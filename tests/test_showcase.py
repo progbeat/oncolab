@@ -1,5 +1,4 @@
 import asyncio
-import errno
 import io
 import json
 import os
@@ -7,12 +6,16 @@ import socket
 import sys
 import tempfile
 import unittest
+from contextlib import suppress
 from pathlib import Path
-from signal import SIGINT
-from threading import Event, Thread
-from unittest.mock import Mock, patch
+from signal import SIGCONT, SIGKILL
+from unittest.mock import patch
 
-from oncolab import cli, copy, remote
+from process_fixture import run_command, wait_file
+
+from oncolab import cli, remote
+from oncolab.progress import progress_async
+from oncolab.transfers import FileTransfers
 from oncolab.config import ConfigError, plan
 
 
@@ -97,351 +100,359 @@ run = ["echo", ""]
                 plan(profile, cli_mounts=["source=Other:work,target=/content/work"])
 
 
-class Transfers(unittest.TestCase):
-    def test_cancel_waits_for_cross_filesystem_publication_before_teardown(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            source, destination = root / "source", root / "destination"
-            source.write_bytes(b"complete")
-            result = root / "copy-result"
-            archive = io.BytesIO()
-            copy.send_archive(archive, [source])
-            archive.seek(0)
-            lifecycle = remote.Lifecycle()
-            lifecycle.nodes["archive"] = ({
-                "description": "Archive", "copy_result": result,
-                "teardown": ["unused"],
-            }, ())
-            lifecycle.began.add("archive")
-            publishing, cancelling, resume = Event(), Event(), Event()
-            real_copy, real_flock = copy.shutil.copyfileobj, remote.fcntl.flock
-            errors, outcomes = [], []
-
-            def transfer(reader, writer, *args):
-                if isinstance(writer.name, int):
-                    publishing.set()
-                    self.assertTrue(resume.wait(3))
-                return real_copy(reader, writer, *args)
-
-            def receiver():
-                try:
-                    copy.receive_archive(archive, [destination], cancelled=root / "cancelled")
-                except BaseException as exc:
-                    errors.append(exc)
-
-            def flock(fd, flags):
-                try:
-                    return real_flock(fd, flags)
-                except BlockingIOError:
-                    cancelling.set()
-                    raise
-
-            def hook(*args, **kwargs):
-                self.assertEqual(destination.read_bytes(), b"complete")
-                destination.unlink()
-                return 0
-
-            with (patch.object(copy.os, "link", side_effect=OSError(errno.EXDEV, "cross-device")),
-                  patch.object(copy.shutil, "copyfileobj", side_effect=transfer),
-                  patch.object(remote.fcntl, "flock", side_effect=flock),
-                  patch.object(remote.sp, "call", side_effect=hook) as teardown):
-                writer = Thread(target=receiver, daemon=True)
-                cleanup = Thread(target=lambda: outcomes.append(lifecycle.cleanup(None)), daemon=True)
-                writer.start()
-                try:
-                    self.assertTrue(publishing.wait(2))
-                    cleanup.start()
-                    self.assertTrue(cancelling.wait(2))
-                    teardown.assert_not_called()
-                finally:
-                    resume.set()
-                    writer.join(3)
-                    if cleanup.ident is not None:
-                        cleanup.join(3)
-            self.assertEqual(errors, [])
-            self.assertEqual(outcomes, [True])
-            self.assertFalse(destination.exists())
-
-    def test_unconfirmed_archive_quiescence_pins_its_dependencies(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            lifecycle = remote.Lifecycle()
-            lifecycle.nodes.update({
-                "mount": ({"description": "Mount", "teardown": ["unmount"]}, ()),
-                "archive": ({"description": "Archive", "copy_result": Path(tmp) / "copy-result",
-                             "teardown": ["cleanup-archive"]}, ("mount",)),
-                "independent": ({"description": "Independent", "teardown": ["cleanup-other"]}, ()),
-            })
-            lifecycle.began.update(lifecycle.nodes)
-            with (patch.object(remote, "quiesce_archive", return_value=False),
-                  patch.object(remote.sp, "call", return_value=0) as hook,
-                  patch("sys.stderr")):
-                self.assertFalse(lifecycle.cleanup(None))
-            self.assertTrue((Path(tmp) / "cancelled").exists())
-            self.assertEqual([call.args[0] for call in hook.call_args_list], [["cleanup-other"]])
-
-    def test_five_blocked_input_streams_all_start_without_starving_an_archive(self):
-        groups = {f"stream-{i}": ((), Path(f"source-{i}")) for i in range(5)}
-        groups["archive"] = ([(Path("data.txt"), "/content/data.txt", None)], None)
-        archived = Event()
-        blockers = [Event() for _ in range(5)]
-
-        class Broker:
-            stdout = iter(tuple(f"{name}\n" for name in groups))
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_):
-                pass
-
-            def wait(self):
-                return 0
-
-        def archive(*_, debug=False):
-            if not all(started.wait(1) for started in blockers):
-                return "input streams did not start", True
-            archived.set()
-            return None, True
-
-        def stream(_endpoint, _key, source):
-            blockers[int(source.name[-1])].set()
-            return (None if archived.wait(2) else "archive starved by stdin streams"), True
-
-        with (
-            patch.object(cli.sp, "Popen", return_value=Broker()),
-            patch.object(cli, "upload", archive),
-            patch.object(cli, "upload_stream", stream),
-        ):
-            self.assertEqual(cli.upload_tasks([], "the-peer", "/job", groups, "/forwarded"), [])
-
-    def test_late_stream_failure_is_reported_before_the_broker_exits(self):
-        reported = Event()
-
-        def lines():
-            yield "stream\n"
-            if not reported.wait(2):
-                raise AssertionError("stream failure must be printed while SSH can still be active")
-
-        class Broker:
-            stdout = lines()
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_):
-                pass
-
-            def wait(self):
-                return 0
-
-        def printing(message, **_):
-            self.assertEqual(message, "[Copy failed] test stream failure")
-            reported.set()
-
-        with (patch.object(cli.sp, "Popen", return_value=Broker()),
-              patch.object(cli, "upload_stream", return_value=("test stream failure", True)),
-              patch.object(cli, "write_diagnostic", side_effect=printing) as output):
-            self.assertEqual(cli.upload_tasks([], "peer", "/job", {"stream": ((), Path("input"))},
-                                              "/forwarded"), ["test stream failure"])
-        output.assert_called_once()
-
-    def test_streamlocal_upload_framing_with_socketpair(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / "stdin"
-            payload = b"input\0\n" * 10000
-            source.write_bytes(payload)
-            local, remote_sock = socket.socketpair()
-            local.settimeout(5)
-            remote_sock.settimeout(5)
-            received = []
-
-            class Endpoint:
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, *_):
-                    local.close()
-
-                def connect(self, destination):
-                    self.destination = destination
-
-                def __getattr__(self, name):
-                    return getattr(local, name)
-
-            def server():
-                with remote_sock, remote_sock.makefile("rb") as stream:
-                    received.append(stream.readline())
-                    while size := int.from_bytes(stream.read(4), "big"):
-                        received.append(stream.read(size))
-                    remote_sock.sendall(b"\0")
-
-            worker = Thread(target=server)
-            worker.start()
-            try:
-                with patch.object(cli.socket, "socket", return_value=Endpoint()):
-                    self.assertEqual(cli.upload_stream("/forwarded", "task-4-input", source), (None, True))
-            finally:
-                worker.join(5)
-            self.assertFalse(worker.is_alive())
-            self.assertEqual(received[0], b"task-4-input\n")
-            self.assertEqual(b"".join(received[1:]), payload)
-
-
 async def run(_, command):
-    if callable(command):
-        return await command()
+    return await command()
 
 
 class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
-    async def test_task_needs_gate_copy_requests_and_stdin_streams_before_producer_eof(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            copy, stdin = root / "task-0", root / "task-0-input"
-            copy.mkdir()
-            stdin.mkdir()
-            for status in ("ok", "failed", "short"):
-                (stdin / f"copy-{status}").write_text(status)
-            (root / "broker-pid").write_text(f"{os.getpid()}\n")
-            state = root / "state"
-            first_bytes, last_bytes = b"task stdin\x00\n", b"rest"
-            result, input_result = copy / "copy-result", stdin / "copy-result"
-            first_seen = root / "first_seen"
-            command = [sys.executable, "-c", (
-                "import os,sys; from pathlib import Path;"
-                "first=sys.stdin.buffer.readline();"
-                "assert not Path(sys.argv[1]).exists();"
-                "seen=Path(sys.argv[2]); pending=seen.with_suffix('.tmp');"
-                "pending.write_bytes(first); pending.replace(seen);"
-                "Path(sys.argv[3]).write_bytes(first+sys.stdin.buffer.read());"
-                "assert os.environ['SHOWCASE'] == 'shared'"
-            ), str(stdin / "stdin"), str(first_seen), str(root / "out")]
-            graph = {
-                "first": {"description": "first", "needs": [], "argv": [
-                    sys.executable, "-c",
-                    "import pathlib,sys,time; time.sleep(.2); pathlib.Path(sys.argv[1]).touch()", str(state),
-                ]},
-                "second": {"description": "second", "needs": ["first"], "argv": command,
-                           "copy_result": str(result), "stdin_result": str(input_result)},
-            }
-            lifecycle = remote.Lifecycle()
-            lifecycle.environment = os.environ | {"SHOWCASE": "shared"}
 
-            async def broker():
-                while not result.with_name("requested").exists():
-                    await asyncio.sleep(.01)
-                self.assertTrue(state.exists(), "copy requested before needs completed")
-                self.assertFalse(input_result.with_name("requested").exists())
-                result.write_text("ok")
-                while not input_result.with_name("requested").exists():
-                    await asyncio.sleep(.01)
-                peer = await asyncio.create_subprocess_exec(
-                    sys.executable, "-c", "import sys; from oncolab.copy import input_receiver;"
-                    "raise SystemExit(input_receiver(sys.argv[1]))", str(input_result),
-                    stdin=asyncio.subprocess.PIPE,
-                )
+    async def test_cancel_at_failed_producer_exec_keeps_os_error(self):
+        transfers = FileTransfers()
+        spawn = asyncio.create_subprocess_exec
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = str(Path(tmp) / "missing")
+            transfers.sources["input"] = [missing]
+
+            async def start(*args, **kwargs):
                 try:
-                    peer.stdin.write(len(first_bytes).to_bytes(4, "big") + first_bytes)
-                    await peer.stdin.drain()
-                    while not first_seen.exists():
-                        await asyncio.sleep(.01)
-                    self.assertEqual(first_seen.read_bytes(), first_bytes)
-                    # The consumer must receive this earlier frame before we send EOF.
-                    peer.stdin.write(len(last_bytes).to_bytes(4, "big") + last_bytes + b"\0" * 4)
-                    await peer.stdin.drain()
-                    peer.stdin.close()
-                    self.assertEqual(await peer.wait(), 0)
+                    return await spawn(*args, **kwargs)
                 finally:
-                    if peer.returncode is None:
-                        peer.kill()
-                        await peer.wait()
+                    sender.cancel()
 
-            _, status = await asyncio.wait_for(asyncio.gather(
-                broker(), lifecycle.prepare(run, {"setup": graph, "jobdir": tmp}, None),
-            ), 5)
-            self.assertEqual(status, 0)
-            self.assertEqual((root / "out").read_bytes(), first_bytes + last_bytes)
+            stream, peer = socket.socketpair()
+            with stream, peer, patch.object(asyncio, "create_subprocess_exec", start):
+                stream.setblocking(False)
+                peer.sendall(b"input\n")
+                sender = asyncio.create_task(transfers.send(stream))
+                await asyncio.gather(sender, return_exceptions=True)
+            self.assertTrue(transfers.failure.done())
+            self.assertIn(missing, transfers.failure.result())
 
-    async def test_early_successful_consumer_is_not_a_false_copy_failure(self):
+    @unittest.skipUnless(hasattr(os, "waitid") and hasattr(os, "WNOWAIT"), "requires waitid(WNOWAIT)")
+    async def test_transfer_close_preserves_producer_exit_status(self):
+        for action, failed in (("exit 3", True), ("kill -KILL $$", True), ("exit 0", False), ("kill -PIPE $$", False)):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                transfers = FileTransfers()
+                path = str(Path(tmp) / "copies.sock")
+                transfers.sources["input"] = ["sh", "-c", f"echo $$; kill -STOP $$; echo input-error >&2; {action}"]
+                await transfers.start(path)
+                reader, writer = await asyncio.open_unix_connection(path)
+                try:
+                    writer.write(b"input\n")
+                    pid = int(await asyncio.wait_for(reader.readline(), 3))
+                    os.waitid(os.P_PID, pid, os.WSTOPPED)
+                    os.kill(pid, SIGCONT)
+                    # Observe exit without reaping or yielding to the asyncio sender.
+                    with suppress(ChildProcessError):  # A threaded watcher can reap first.
+                        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                finally:
+                    await transfers.close()
+                    writer.close()
+                    await writer.wait_closed()
+                self.assertEqual(transfers.failure.done(), failed)
+                if failed:
+                    self.assertEqual(transfers.failure.result(), "input-error")
+
+    async def test_accept_error_interrupts_idle_ssh(self):
         with tempfile.TemporaryDirectory() as tmp:
-            command = [sys.executable, "-c", "import sys; print(sys.stdin.read(1), end='')"]
-            output, sender = await self.run_stream_case(tmp, command, b"x" * (2 * 1024 * 1024), eof=True)
-            self.assertEqual(output.returncode, 0)
-            self.assertEqual(output.stdout, b"x")
-            self.assertEqual(sender, 43)
+            transfers = FileTransfers()
+            with patch.object(asyncio.get_running_loop(), "sock_accept", side_effect=OSError("Too many open files")):
+                await transfers.start(Path(tmp) / "copies.sock")
+                self.addAsyncCleanup(transfers.close)
+                status = await asyncio.wait_for(cli.call_with_upload(["sleep", "30"], transfers.failure), 1)
+                self.assertIsNone(status)
+                self.assertIn("Too many open files", transfers.failure.result())
 
-    async def test_missing_stream_end_marker_fails_even_if_consumer_returns_zero(self):
+    async def test_session_close_releases_a_pending_file_request(self):
         with tempfile.TemporaryDirectory() as tmp:
-            command = [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"]
-            output, sender = await self.run_stream_case(tmp, command, b"partial", eof=False)
-            self.assertEqual(output.returncode, 1)
-            self.assertEqual(sender, 42)
-
-    async def run_stream_case(self, tmp, command, body, *, eof):
-        root = Path(tmp)
-        broker = root / "broker-pid"
-        broker.write_text(f"{os.getpid()}\n")
-        result = root / "copy-result"
-        for status in ("ok", "failed", "short"):
-            (root / f"copy-{status}").write_text(status)
-
-        async def peer():
-            while not (root / "requested").exists():
-                await asyncio.sleep(.01)
-            sender = await asyncio.create_subprocess_exec(
-                sys.executable, "-c", "import sys; from oncolab.copy import input_receiver;"
-                "raise SystemExit(input_receiver(sys.argv[1]))", str(result),
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            )
+            transfers = FileTransfers()
+            path = str(Path(tmp) / "stream")
+            await transfers.start(path)
+            reader, writer = await asyncio.open_unix_connection(path)
             try:
-                frames = []
-                for chunk in (body[i:i+65536] for i in range(0, len(body), 65536)):
-                    frames.extend((len(chunk).to_bytes(4, "big"), chunk))
-                if eof:
-                    frames.append(b"\0" * 4)
-                await sender.communicate(b"".join(frames))
-                return sender.returncode
+                async with asyncio.timeout(1):
+                    while not transfers.active:
+                        await asyncio.sleep(0)
+                await asyncio.wait_for(transfers.close(), 1)
+                self.assertEqual(await asyncio.wait_for(reader.read(), 1), b"")
             finally:
-                if sender.returncode is None:
-                    sender.kill()
-                    await sender.communicate()
+                writer.close()
+                await writer.wait_closed()
 
-        def launch(stdin, on_start):
-            return remote.command_result(command, os.environ, stdin, on_start=on_start)
+    async def test_input_read_failure_prevents_dependent_work(self):
+        for disconnect in (False, True):
+            with self.subTest(disconnect=disconnect), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                transfers = FileTransfers()
+                key = transfers.input_file(root / "unavailable")
+                path = str(root / "copies.sock")
+                await transfers.start(path)
+                self.addAsyncCleanup(transfers.close)
+                lifecycle = remote.Lifecycle()
+                lifecycle.environment = os.environ.copy()
+                steps = {
+                    "read": {"description": "Read input", "needs": [], "input": key, "argv": ["cat"]},
+                    "next": {"description": "Use input", "needs": ["read"], "argv": ["touch", str(root / "used")]},
+                }
+                # A headless runner can survive its SSH transport.
+                setup = asyncio.create_task(lifecycle.prepare(run, {"copy_socket": path, "setup": steps}, None))
+                await asyncio.wait_for(asyncio.shield(transfers.failure), 3)
+                if disconnect:
+                    await transfers.close()
+                self.assertNotEqual(await asyncio.wait_for(setup, 3), 0)
+                self.assertFalse((root / "used").exists())
 
-        return await asyncio.wait_for(asyncio.gather(
-            remote.TaskInput(result, broker).run(launch, service=False), peer(),
-        ), 5)
+    async def test_receiver_closing_early_is_not_a_local_read_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "input"
+            source.write_bytes(b"x" * (2 * 1024 * 1024))
+            transfers = FileTransfers()
+            raw = transfers.input_file(source)
+            archive, _, _ = transfers.archive([(source, "/target", None)])
+            path = str(Path(tmp) / "stream")
+            await transfers.start(path)
+            try:
+                for key in (raw, archive):
+                    with self.subTest(key=key):
+                        async with remote.file_stream({"copy_socket": path}, key) as stream:
+                            result = await remote.command_result(["head", "-c", "1"], stdin=stream)
+                        self.assertEqual(result.returncode, 0)
+                        self.assertEqual(len(result.stdout), 1)
+                        await asyncio.wait_for(asyncio.gather(*transfers.active), 2)
+                        self.assertFalse(transfers.failure.done())
+            finally:
+                await transfers.close()
 
     def test_main_reports_service_exit_after_readiness_instead_of_success(self):
-        plan = {"setup": {}, "mounts": {}}
-        args = ["remote.py", "/unused", "0", json.dumps(plan), "true"]
+        plan = {"setup": {}, "mounts": {}, "entrypoint": []}
         with (
             patch.dict(os.environ, {}),
-            patch.object(remote.sys, "argv", args),
             patch.object(remote, "enter_workdir"),
-            patch.object(remote, "progress", return_value=0, create=True),
-            patch.object(remote, "unassign"),
             patch.object(remote.Lifecycle, "check_services", side_effect=RuntimeError("service exited")),
-            patch.object(remote.sp, "Popen") as payload,
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            patch.object(remote, "run_payload") as payload,
         ):
-            self.assertEqual(remote.main(), 1)
+            self.assertEqual(asyncio.run(remote.run_remote(plan)), 1)
             payload.assert_not_called()
+            self.assertIn("service exited", stderr.getvalue())
+
+    async def test_service_exit_during_timing_delivery_reaches_stderr_before_payload(self):
+        from types import SimpleNamespace
+
+        service = SimpleNamespace(returncode=None)
+        summaries = []
+
+        async def write(data):
+            summaries.append(data.decode())
+            if "✓ Service" in summaries[-1]:
+                # Simulate a long network delay before the handoff acknowledgement.
+                loop = asyncio.get_running_loop()
+                clock = loop.time
+                with patch.object(loop, "time", lambda: clock() + 30):
+                    await asyncio.sleep(.02)
+                service.returncode = 7
+
+        async def start(lifecycle, name, step, stdin):
+            lifecycle.services[name] = service, lambda: "service log at exit"
+
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as listener:
+            path = str(Path(tmp) / "events-plan.sock")
+            listener.bind(path)
+            listener.listen(1)
+            listener.setblocking(False)
+            plan = {"setup": {"service": {"description": "Service", "needs": [], "start": ["unused"]}},
+                    "mounts": {}, "entrypoint": [], "command_data": [["true"], {}, {}], "progress": True}
+            with (patch.dict(os.environ), patch.object(remote, "enter_workdir"),
+                  patch.object(remote.sys, "argv", ["remote", path.removesuffix("-plan.sock"), "0"]),
+                  patch("oncolab.progress.diagnostic_bytes_async", write), patch.object(remote.Lifecycle, "start", start),
+                  patch.object(remote, "stop_group"), patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                  patch.object(remote, "start_payload", return_value=7) as payload):
+                status, _ = await asyncio.wait_for(asyncio.gather(
+                    remote.bootstrap(), cli.progress_async(lambda run: cli.serve_plan(listener, plan, asyncio.Event(), asyncio.get_running_loop().create_future(), run, asyncio.Event()),
+                                                           False, False, setup=True, timings=True)), 45)
+            self.assertEqual(status, 1)
+        self.assertIn("Service exited before the main command", stderr.getvalue())
+        self.assertIn("service log at exit", stderr.getvalue())
+        self.assertIn("✓ Service", summaries[0])
+        self.assertIn("✗ Setting up…", summaries[1])
+        self.assertIn("✗ Service", summaries[1])
+        payload.assert_not_called()
+
+    async def test_failed_hook_retains_service_that_exited_after_readiness(self):
+        from types import SimpleNamespace
+
+        lifecycle = remote.Lifecycle()
+        graph = {"service": {"description": "Service", "needs": [], "start": ["unused"]},
+                 "hook": {"description": "Hook", "needs": ["service"], "argv": ["unused"]}}
+
+        async def step(name, *_):
+            if name == "setup:service":
+                lifecycle.services[name] = SimpleNamespace(returncode=None), lambda: "service diagnostic"
+                return
+            lifecycle.services["setup:service"][0].returncode = 19
+            return SimpleNamespace(returncode=7, stdout=b"", stderr=b"hook error")
+
+        with (patch.object(lifecycle, "run_step", step),
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            result = await progress_async(
+                lambda run: lifecycle.prepare(run, {"setup": graph}, None), False, False, setup=True, timings=True)
+        self.assertEqual(result, 7)
+        self.assertIn("[Setup failed] Hook (exit 7).", stderr.getvalue())
+        self.assertEqual(stderr.getvalue().count("service diagnostic"), 1)
+        self.assertIn("✗ Service", stderr.getvalue())
+        self.assertIn("✗ Hook", stderr.getvalue())
 
     async def test_early_service_exit_cannot_pass_ready_or_start_dependent_task(self):
         lifecycle = remote.Lifecycle()
         lifecycle.environment = os.environ.copy()
         graph = {
             "service": {"description": "service", "needs": [],
-                        "start": [sys.executable, "-c", "raise SystemExit(4)"],
+                        "start": ["sh", "-c", "echo 'missing service setting'; echo 'invalid port' >&2; exit 4"],
                         "ready": ["true"]},
             "after": {"description": "after", "needs": ["service"], "argv": ["true"]},
         }
         try:
-            with self.assertRaisesRegex(RuntimeError, "exited before readiness"):
+            with self.assertRaisesRegex(RuntimeError, "exited before readiness") as failure:
                 await lifecycle.prepare(run, {"setup": graph}, None)
+            self.assertIn("missing service setting", str(failure.exception))
+            self.assertIn("invalid port", str(failure.exception))
             self.assertNotIn("setup:after", lifecycle.began)
         finally:
-            self.assertTrue(lifecycle.cleanup(None))
+            self.assertTrue(await lifecycle.cleanup(None))
+
+    async def test_parallel_failure_reports_exited_services_still_waiting_for_readiness(self):
+        lifecycle = remote.Lifecycle()
+        started = asyncio.Queue()
+        graph = {name: {"description": name, "needs": [], "start": ["sh", "-c", f"echo {name}-log; exit 23"]}
+                 for name in ("first", "second")}
+        graph["hook"] = {"description": "hook", "needs": [], "argv": ["sh", "-c", "echo independent-hook >&2; exit 7"]}
+
+        async def wait_ready(step, child, read_log):
+            await child.wait()
+            started.put_nowait(step["description"])
+            await asyncio.Event().wait()
+
+        async def run_job(label, command):
+            if label == "hook":
+                await started.get()
+                await started.get()
+            return await command()
+
+        with patch.object(lifecycle, "wait_ready", wait_ready), patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            try:
+                self.assertEqual(await lifecycle.prepare(run_job, {"setup": graph}, None), 7)
+                self.assertIn("independent-hook", stderr.getvalue())
+                for name in ("first", "second"):
+                    self.assertEqual(stderr.getvalue().count(name + "-log"), 1)
+            finally:
+                await lifecycle.cleanup(None)
+
+    async def test_readiness_timeout_preserves_last_probe_diagnostic(self):
+        lifecycle = remote.Lifecycle()
+        with tempfile.TemporaryDirectory() as tmp:
+            step = {"description": "service", "needs": [], "start": ["sleep", "60"],
+                    "ready": ["sh", "-c", 'if mkdir "$1"; then echo "not ready"; exit 4; fi; '
+                              'echo "waiting for socket" >&2; exec sleep 60', "sh", str(Path(tmp) / "first")]}
+            timeout = asyncio.timeout
+            try:
+                with patch.object(asyncio, "timeout", lambda _: timeout(.8)), self.assertRaises(RuntimeError) as failure:
+                    await lifecycle.prepare(run, {"setup": {"service": step}}, None)
+                self.assertIn("waiting for socket", str(failure.exception))
+                self.assertIn("exit 4", str(failure.exception))
+            finally:
+                await lifecycle.cleanup(None)
+
+    async def test_ready_waits_for_a_successful_probe_to_finish_its_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "ready"
+            graph = {"service": {"description": "service", "needs": [], "start": ["sleep", "60"],
+                                 "ready": ["sh", "-c", '(sleep .3; touch "$1") &', "sh", marker]}}
+            lifecycle = remote.Lifecycle()
+            try:
+                self.assertEqual(await lifecycle.prepare(run, {"setup": graph}, None), 0)
+                self.assertTrue(marker.exists())
+            finally:
+                await lifecycle.cleanup(None)
+
+    async def test_cancelled_setup_does_not_wait_for_detached_output_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "escaped"
+            command = [sys.executable, "-c", """
+import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen(["sleep", "20"], start_new_session=True)
+pending = Path(sys.argv[1]).with_suffix(".tmp")
+pending.write_text(str(child.pid))
+pending.rename(sys.argv[1])
+time.sleep(20)
+""", str(pid_file)]
+            for launch in (remote.command_result, run_command):
+                with self.subTest(launch=launch.__name__):
+                    pid_file.unlink(missing_ok=True)
+                    run = asyncio.create_task(launch(command))
+                    try:
+                        await wait_file(pid_file, timeout=2)
+                        run.cancel()
+                        done, _ = await asyncio.wait((run,), timeout=1)
+                        self.assertIn(run, done)
+                        self.assertTrue(run.cancelled())
+                    finally:
+                        if pid_file.exists():
+                            try:
+                                os.kill(int(pid_file.read_text()), SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        if not run.done():
+                            run.cancel()
+                        await asyncio.gather(run, return_exceptions=True)
+
+
+    async def test_service_launch_failure_reports_actual_exec_error(self):
+        lifecycle = remote.Lifecycle()
+        lifecycle.environment = os.environ.copy()
+        self.addCleanup(lifecycle.service_logs.close)
+        with self.assertRaises(FileNotFoundError) as caught:
+            await lifecycle.start("service", {"start": ["/oncolab-missing"]}, remote.DEVNULL)
+        self.assertEqual(caught.exception.filename, "/oncolab-missing")
+        self.assertFalse(lifecycle.services)
+
+    async def test_parallel_ready_errors_survive_service_cleanup(self):
+        barrier = asyncio.Barrier(2)
+        lifecycle = remote.Lifecycle()
+        graph = {name: {"description": name, "needs": [], "start": ["sleep", "60"]} for name in ("one", "two")}
+
+        async def failed_probe(step, service, read_log):
+            await barrier.wait()
+            raise FileNotFoundError(2, "missing probe", "/ready-" + step["description"])
+
+        with patch.object(lifecycle, "wait_ready", failed_probe), patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            try:
+                with self.assertRaises(FileNotFoundError) as primary:
+                    await lifecycle.prepare(run, {"setup": graph}, None)
+                diagnostics = str(primary.exception) + stderr.getvalue()
+                for name in graph:
+                    self.assertEqual(diagnostics.count("/ready-" + name), 1)
+                self.assertNotIn("exit -9", diagnostics)
+            finally:
+                await lifecycle.cleanup(None)
+
+    async def test_service_workers_stop_before_dependency_teardown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ready, release, late = (Path(tmp) / name for name in ("ready", "release", "late"))
+            # The leader exits on TERM. Its worker ignores TERM and waits for
+            # the dependency to begin teardown.
+            script = '''(trap '' TERM; touch "$1"; while [ ! -e "$2" ]; do sleep .01; done; touch "$3") & wait'''
+            graph = {
+                "storage": {"description": "storage", "needs": [], "argv": ["true"],
+                            "teardown": ["sh", "-ec", 'touch "$1"; sleep .2; test ! -e "$2"', "sh", release, late]},
+                "service": {"description": "service", "needs": ["storage"],
+                            "start": ["sh", "-c", script, "sh", ready, release, late],
+                            "ready": ["test", "-e", ready]},
+            }
+            lifecycle = remote.Lifecycle()
+            lifecycle.environment = os.environ.copy()
+            self.assertEqual(await lifecycle.prepare(run, {"setup": graph}, None), 0)
+            self.assertTrue(await lifecycle.cleanup(None))
 
     async def test_ready_attempt_can_use_more_than_two_seconds(self):
         lifecycle = remote.Lifecycle()
@@ -452,236 +463,33 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
             "ready": [sys.executable, "-c", "import time; time.sleep(2.1)"],
         }
         try:
-            await asyncio.wait_for(lifecycle.start("service", step, remote.sp.DEVNULL), 5)
+            await asyncio.wait_for(lifecycle.start("service", step, remote.DEVNULL), 5)
         finally:
-            if service := lifecycle.services.get("service"):
-                remote.stop_process(service)
+            if "service" in lifecycle.services:
+                await remote.stop_group(lifecycle.services["service"][0])
+            lifecycle.service_logs.close()
 
-    async def test_cancelled_task_input_unblocks_a_waiting_producer(self):
+    async def test_ready_service_can_read_stdin_after_the_main_command_starts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            result, broker = root / "copy-result", root / "broker-pid"
-            broker.write_text(f"{os.getpid()}\n")
-            for status in ("ok", "failed", "short"):
-                (root / f"copy-{status}").write_text(status)
+            source = root / "source"
+            source.write_bytes(b"x" * 1024 * 1024)
+            socket = str(root / "stream")
+            transfers = FileTransfers()
+            await transfers.start(socket)
             lifecycle = remote.Lifecycle()
             lifecycle.environment = os.environ.copy()
-            cleanup = root / "cleaned"
-            graph = {"stream": {
-                "description": "stream", "needs": [], "stdin_result": str(result),
-                "argv": [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
-                "teardown": ["touch", str(cleanup)],
-            }}
-
-            async def peer():
-                while not result.with_name("requested").exists():
-                    await asyncio.sleep(.01)
-                sender = await asyncio.create_subprocess_exec(
-                    sys.executable, "-c", "import sys; from oncolab.copy import input_receiver;"
-                    "raise SystemExit(input_receiver(sys.argv[1]))", str(result),
-                    stdin=asyncio.subprocess.PIPE,
-                )
-                try:
-                    while not result.with_name("writer-ready").exists():
-                        await asyncio.sleep(.01)
-                    lifecycle.interrupt(SIGINT, None)
-                    # Keep the producer blocked on input until cancellation wakes it.
-                    self.assertEqual(await sender.wait(), 43)
-                finally:
-                    sender.stdin.close()
-                    if sender.returncode is None:
-                        sender.kill()
-                        await sender.wait()
-
-            _, status = await asyncio.wait_for(asyncio.gather(
-                peer(), lifecycle.prepare(run, {"setup": graph, "jobdir": tmp}, None),
-            ), 5)
-            self.assertEqual(status, 130)
-            self.assertTrue(lifecycle.cleanup(None))
-            self.assertTrue(cleanup.exists())
-
-    async def test_cancelled_partial_task_runs_teardown_and_keeps_transitive_resources_on_failure(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            entered = root / "entered"
-            lifecycle = remote.Lifecycle()
-            lifecycle.environment = os.environ.copy()
-            graph = {
-                "service": {"description": "service", "needs": [],
-                            "start": [sys.executable, "-c", "import time; time.sleep(30)"]},
-                "middle": {"description": "middle", "needs": ["service"], "argv": ["true"],
-                           "teardown": ["touch", str(root / "middle-cleaned")]},
-                "partial": {"description": "partial", "needs": ["middle"],
-                            "argv": [sys.executable, "-c", (
-                                "import pathlib,sys,time; pathlib.Path(sys.argv[1]).touch(); time.sleep(30)"
-                            ), str(entered)],
-                            "teardown": ["bash", "-c", 'touch "$1"; exit 6', "--", str(root / "partial-cleaned")]},
-            }
-
-            async def interrupt():
-                while not entered.exists():
-                    await asyncio.sleep(.01)
-                lifecycle.interrupt(SIGINT, None)
-
+            script = "touch ready; while [ ! -e trigger ]; do sleep .02; done; cat > received; touch done; sleep 30"
+            step = {"description": "server", "needs": [], "start": ["sh", "-c", 'cd "$1"; ' + script, "sh", tmp],
+                    "input": transfers.input_file(source), "ready": ["test", "-f", str(root / "ready")]}
             try:
-                _, code = await asyncio.wait_for(asyncio.gather(
-                    interrupt(), lifecycle.prepare(run, {"setup": graph}, None),
-                ), 5)
-                self.assertEqual(code, 130)
-                self.assertFalse(lifecycle.cleanup(None))
-                self.assertTrue((root / "partial-cleaned").exists())
-                self.assertFalse((root / "middle-cleaned").exists())
-                self.assertIsNone(lifecycle.services["setup:service"].poll())
+                self.assertEqual(await asyncio.wait_for(lifecycle.prepare(run, {
+                    "copy_socket": socket, "setup": {"server": step}}, None), 4), 0)
+                (root / "trigger").touch()
+                async with asyncio.timeout(4):
+                    while not (root / "done").exists():
+                        await asyncio.sleep(.02)
+                self.assertEqual((root / "received").read_bytes(), source.read_bytes())
             finally:
-                if service := lifecycle.services.get("setup:service"):
-                    remote.stop_process(service)
-
-    async def test_broker_death_fails_promptly_even_while_queued(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp)
-            (path / "broker-pid").write_text("456789\n")
-            with patch.object(remote.os, "kill", side_effect=ProcessLookupError):
-                result = await asyncio.wait_for(remote.wait_copy(path / "copy-result",
-                    broker=path / "broker-pid"), 1)
-            self.assertEqual(result.returncode, 1)
-
-    async def test_admitted_copy_times_out_start_but_not_an_active_transfer(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            broker, result = root / "broker-pid", root / "copy-result"
-            pid = f"{os.getpid()}\n"
-            broker.write_text(pid)
-            (root / "broker-heartbeat").touch()
-            result.with_name("admitted").touch()
-            expired = await asyncio.wait_for(remote.wait_copy(result, broker=broker, start_timeout=.02), 1)
-            self.assertEqual(expired.returncode, 1)
-
-            async def active_transfer():
-                result.with_name("copy-pid").write_text(pid)
-                await asyncio.sleep(.25)
-                result.write_text("ok")
-
-            _, finished = await asyncio.wait_for(asyncio.gather(active_transfer(),
-                remote.wait_copy(result, broker=broker, start_timeout=.02)), 1)
-            self.assertEqual(finished.returncode, 0)
-
-    async def test_live_broker_leaves_third_archive_queued_past_receiver_start_timeout(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            dirs = [root / f"task-{i}" for i in range(3)]
-            for directory in dirs:
-                directory.mkdir()
-                (directory / "requested").touch()
-            broker = await asyncio.create_subprocess_exec(
-                sys.executable, "-c", "import json,sys; from oncolab.copy import transfer_broker;"
-                "transfer_broker(sys.argv[1], json.loads(sys.argv[2]))", str(root),
-                json.dumps({d.name: False for d in dirs}), stdout=asyncio.subprocess.DEVNULL,
-            )
-
-            async def admitted(directory):
-                while not (directory / "admitted").exists():
-                    await asyncio.sleep(.005)
-
-            waiter = None
-            try:
-                await asyncio.wait_for(asyncio.gather(*(admitted(d) for d in dirs[:2])), 3)
-                last = dirs[2]
-                result = last / "copy-result"
-                waiter = asyncio.create_task(remote.wait_copy(result, broker=root / "broker-pid", start_timeout=.02))
-                await asyncio.sleep(.25)
-                self.assertFalse((last / "admitted").exists())
-                self.assertFalse(waiter.done(), "queued copy expired before an archive slot was free")
-                (dirs[0] / "copy-result").write_text("ok")
-                await asyncio.wait_for(admitted(last), 3)
-                (last / "copy-pid").write_text(f"{os.getpid()}\n")
-                await asyncio.sleep(.25)
-                self.assertFalse(waiter.done(), "active copy incorrectly hit the startup deadline")
-                result.write_text("ok")
-                self.assertEqual((await asyncio.wait_for(waiter, 1)).returncode, 0)
-                (dirs[1] / "copy-result").write_text("ok")
-                self.assertEqual(await asyncio.wait_for(broker.wait(), 3), 0)
-            finally:
-                if waiter is not None and not waiter.done():
-                    waiter.cancel()
-                    await asyncio.gather(waiter, return_exceptions=True)
-                if broker.returncode is None:
-                    broker.kill()
-                    await broker.wait()
-
-    async def test_ready_service_can_read_stdin_only_after_the_main_command_triggers_it(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            ready, trigger, received = (root / name for name in ("ready", "trigger", "received"))
-            result, broker = root / "copy-result", root / "broker-pid"
-            broker.write_text(f"{os.getpid()}\n")
-            for status in ("ok", "failed", "short"):
-                result.with_name(f"copy-{status}").write_text(status)
-            server = """
-import sys, time
-from pathlib import Path
-ready, trigger, received = map(Path, sys.argv[1:])
-ready.touch()
-while not trigger.exists():
-    time.sleep(.01)
-received.write_bytes(sys.stdin.buffer.read())
-time.sleep(30)
-"""
-            graph = {"listener": {"description": "listener", "needs": [],
-                                  "start": [sys.executable, "-c", server, *map(str, (ready, trigger, received))],
-                                  "ready": ["test", "-f", str(ready)], "stdin_result": str(result)}}
-            lifecycle = remote.Lifecycle()
-            lifecycle.environment = os.environ.copy()
-
-            async def open_sender():
-                while not result.with_name("requested").exists():
-                    await asyncio.sleep(.01)
-                return await asyncio.create_subprocess_exec(
-                    sys.executable, "-c", "import sys; from oncolab.copy import input_receiver;"
-                    "raise SystemExit(input_receiver(sys.argv[1]))", str(result),
-                    stdin=asyncio.subprocess.PIPE,
-                )
-
-            connecting = asyncio.create_task(open_sender())
-            sender = None
-            try:
-                status = await asyncio.wait_for(lifecycle.prepare(run, {"setup": graph, "jobdir": tmp}, None), 5)
-                self.assertEqual(status, 0)
-                sender = await asyncio.wait_for(connecting, 5)
-                self.assertFalse(result.exists(), "startup waited for the input source to finish")
-                self.assertFalse(result.with_name("stdin").exists())
-                self.assertFalse(result.with_name("cancelled").exists())
-                # The ready service has not read from stdin yet. Only the main
-                # command's trigger allows it to drain and then see EOF.
-                trigger.touch()
-                await asyncio.wait_for(sender.communicate(b"\0\0\0\x05hello" + b"\0" * 4), 5)
-                self.assertEqual(sender.returncode, 0)
-
-                async def wait_for_read():
-                    while not received.exists() or received.stat().st_size < 5:
-                        await asyncio.sleep(.01)
-                await asyncio.wait_for(wait_for_read(), 5)
-                self.assertEqual(received.read_bytes(), b"hello")
-            finally:
-                if connecting.done() and not connecting.cancelled():
-                    sender = connecting.result()
-                else:
-                    connecting.cancel()
-                    await asyncio.gather(connecting, return_exceptions=True)
-                if sender is not None and sender.returncode is None:
-                    sender.kill()
-                    await sender.communicate()
-                self.assertTrue(lifecycle.cleanup(None))
-
-    def test_drive_hook_failure_preserves_mount_and_daemon(self):
-        lifecycle = remote.Lifecycle()
-        lifecycle.environment = os.environ.copy()
-        lifecycle.nodes = {
-            "rcd": ({"description": "rclone"}, ()),
-            "setup:work": ({"description": "Drive", "mount_target": "/content/work"}, ("rcd",)),
-            "setup:render": ({"description": "Render", "teardown": ["false"]}, ("setup:work",)),
-        }
-        lifecycle.began = set(lifecycle.nodes)
-        drive = Mock()
-        self.assertFalse(lifecycle.cleanup(drive))
-        drive.detach.assert_not_called()
-        drive.close.assert_called_once_with({Path("/content/work")}, keep_daemon=True)
+                await lifecycle.cleanup(None)
+                await transfers.close()

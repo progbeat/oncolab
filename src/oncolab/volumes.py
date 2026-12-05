@@ -1,469 +1,261 @@
-"""Serve local directories and compile them into ordinary remote setup jobs."""
-import http.client
-import http.server
+"""Export local directories over NFS for the lifetime of a launch."""
+
+import asyncio
 import json
 import os
-import re
-import secrets
-import shlex
 import shutil
-import signal
-import socket
-import subprocess
-import sys
-import time
-import unicodedata
-from contextlib import ExitStack, contextmanager
-from importlib.resources import files
+import stat
+from asyncio.subprocess import DEVNULL, PIPE
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from tempfile import mkdtemp
-from threading import Lock, Thread
+from tempfile import TemporaryDirectory
+from time import monotonic
 
-from .allocation import write_diagnostic
-from .config import directory_span
-from .diagnostics import outcome
+from .diagnostics import diagnostic_bytes_async, outcome
+from .processes import command_result, finish_spawn, stderr_tail, stop_process
+from .progress import display_label
+
+# Unix sockets need the short /tmp spelling even where it is a symlink.
+PRIVATE_ROOT = Path("/tmp") / f"oc-volumes-{os.geteuid()}"
+RC_TIMEOUT = 8
 
 
-# Internal hooks run on the Colab VM, independently of the user's PATH.
-SYSTEM_PYTHON = "/usr/bin/python3"
-RECOVERY_SECONDS = 600
-# Keep exporters alive until the independently timed mux close has run.
-EXPORT_GRACE_SECONDS = 30
-CLOSE_TRANSPORT = """import json, os, subprocess, sys, time
-deadline = time.monotonic() + int(sys.argv[1])
-forwards = json.loads(sys.argv[2])
-target, mux = sys.argv[3], sys.argv[4:]
-def control(*args):
-    try:
-        return subprocess.run(mux + list(args) + [target], stdin=subprocess.DEVNULL,
-                              timeout=5).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-while time.monotonic() < deadline:
-    for pid, bindings in forwards[:]:
+def private_directory():
+    """Create launcher state under the directory excluded from local exports."""
+    PRIVATE_ROOT.mkdir(mode=0o700, exist_ok=True)
+    info = PRIVATE_ROOT.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise OSError(f"Oncolab state directory {PRIVATE_ROOT} must be private to the current user.")
+    return TemporaryDirectory(dir=PRIVATE_ROOT)
+
+
+class RcloneError(OSError):
+    """The running rclone process returned an error."""
+
+
+async def rclone_rc(control, method, **options):
+    async with asyncio.timeout(RC_TIMEOUT):
+        reader, writer = await asyncio.open_unix_connection(control)
         try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            if not any(control("cancel", "-R", binding) for binding in bindings):
-                control("exit")
-                sys.exit(1)
-            forwards.remove([pid, bindings])
-    if not forwards:
-        break
-    time.sleep(1)
-control("exit")
-"""
-
-# A closed owner pipe ends the export, unless an orderly exit granted it a
-# short recovery lease alongside the matching SSH control connection.
-SUPERVISE = """import select, subprocess, sys
-with subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL) as child:
-    while child.poll() is None:
-        if select.select([sys.stdin], [], [], .2)[0]:
-            lease = sys.stdin.buffer.readline().strip()
-            if lease.isdigit():
-                try:
-                    child.wait(timeout=int(lease))
-                except subprocess.TimeoutExpired:
-                    pass
-            if child.poll() is None:
-                child.terminate()
-                try:
-                    child.wait(timeout=4)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-            break
-sys.exit(child.returncode)
-"""
-
-
-class UnixHTTP(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__("localhost", timeout=4)
-        self.path = path
-
-    def connect(self):
-        client = socket.socket(socket.AF_UNIX)
-        try:
-            client.settimeout(self.timeout)
-            client.connect(str(self.path))
-        except OSError:
-            client.close()
-            raise
-        self.sock = client
-
-
-def stored_directory_name(path):
-    # Python's resolve() may preserve an APFS case or Unicode spelling alias.
-    # rclone filters the names returned by the directory listing.
-    target = path.stat()
-    with os.scandir(path.parent) as entries:
-        for entry in entries:
-            if entry.name != path.name and entry.inode() != target.st_ino:
-                continue
-            candidate = entry.stat(follow_symlinks=False)
-            if (candidate.st_dev, candidate.st_ino) == (target.st_dev, target.st_ino):
-                return entry.name
-    raise OSError("Could not identify the on-disk name of oncolab's private writeback state directory.")
-
-
-def state_filter(root, source):
-    root_id, root_ancestors = directory_span(root)
-    source_id, source_ancestors = directory_span(source)
-    if root_id == source_id or root_id in source_ancestors:
-        raise OSError("A local volume cannot export oncolab's private writeback state directory.")
-    if source_id not in root_ancestors:
-        return []
-    for ancestor in root.parents:
-        if ancestor.samefile(source):
-            depth = len(root.relative_to(ancestor).parts)
-            directories = [root, *root.parents[:depth - 1]]
-            relative = "/".join(stored_directory_name(path) for path in reversed(directories))
-            # Only use spellings that rclone's local/standard filename
-            # encoders leave unchanged. Never export an unfilterable cache.
-            if any(ch not in "/ ._-[]{}()" and unicodedata.category(ch)[0] not in "LMN"
-                   for ch in relative):
-                raise OSError("Cannot hide oncolab's private writeback state: "
-                              "its path contains unsupported filename characters.")
-            literal = re.sub(r"([\[\]{}])", r"\\\1", relative)
-            return ["--exclude", f"/{literal}/**"]
-    raise OSError("Could not locate oncolab's private writeback state directory relative to the export.")
-
-
-class Export:
-    def __init__(self, rclone, volume, temporary, cache, filter_args):
-        self.volume = volume
-        self.rc_path = temporary / "rc.sock"
-        self.cache = cache
-        self.flushed = False
-        self.leased = False
-        self.lock = Lock()
-        options = ["--read-only"] if volume["read_only"] else [
-            "--cache-dir", str(cache), "--vfs-cache-mode", "full",
-            "--rc", "--rc-no-auth", "--rc-addr", "unix://" + str(self.rc_path),
-        ]
-        log = temporary / "server.log"
-        with log.open("wb") as output:
-            self.process = subprocess.Popen(
-                [sys.executable, "-c", SUPERVISE, rclone, "serve", "nfs",
-                 "--config", os.devnull, "--addr", "127.0.0.1:0", *options, *filter_args, volume["source"]],
-                stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
-                # Keep the host cache alive while the foreground command handles Ctrl+C.
-                start_new_session=True,
-                env={key: value for key, value in os.environ.items() if not key.startswith("RCLONE_")},
-            )
-        self.log = log
-
-    def wait_ready(self):
-        deadline = time.monotonic() + 8
-        while self.process.poll() is None and time.monotonic() < deadline:
-            if match := re.search(r"NFS Server running at 127\.0\.0\.1:(\d+)",
-                                  self.log.read_text(errors="replace")):
-                if self.volume["read_only"] or self.rc_path.exists():
-                    self.port = int(match[1])
-                    return
-            time.sleep(.05)
-        raise OSError("Could not start the local rclone NFS server. Check rclone serve nfs support.")
-
-    def rc(self, method, payload=None):
-        client = UnixHTTP(self.rc_path)
-        try:
-            client.request("POST", "/" + method, json.dumps(payload or {}),
-                           {"Content-Type": "application/json"})
-            response = client.getresponse()
-            if response.status != 200:
-                raise OSError(f"rclone {method} returned HTTP {response.status}")
-            return json.load(response)
-        finally:
-            client.close()
-
-    def drain(self):
-        with self.lock:
-            self.flushed = False
-            deadline = time.monotonic() + 110
-            accelerated = set()
-            while time.monotonic() < deadline:
-                queue = self.rc("vfs/queue").get("queue") or []
-                for item in queue:
-                    key = item["id"], item["tries"]
-                    if (not item["uploading"] and item["tries"] == 0
-                            and item["expiry"] > 0 and key not in accelerated):
-                        accelerated.add(key)
-                        try:
-                            self.rc("vfs/queue-set-expiry", {"id": item["id"], "expiry": -1e9})
-                        except OSError:
-                            # An upload may finish between reading and moving the item.
-                            pass
-                disk = self.rc("vfs/stats")["diskCache"]
-                if not queue and not any(disk[k] for k in
-                                         ("uploadsQueued", "uploadsInProgress", "erroredFiles", "outOfSpace")):
-                    self.flushed = True
-                    return
-                time.sleep(.2)
-            raise TimeoutError("rclone did not confirm writeback to the source directory")
-
-    def lease(self):
-        if self.process.poll() is not None:
-            raise OSError("The local volume server has already stopped.")
-        self.process.stdin.write(f"{RECOVERY_SECONDS + EXPORT_GRACE_SECONDS}\n".encode())
-        self.process.stdin.flush()
-        self.leased = True
-
-    def close(self):
-        self.process.stdin.close()
-        if self.leased:
-            return
-        try:
-            self.process.wait(timeout=6)
-        except subprocess.TimeoutExpired:
+            body = json.dumps(options).encode()
+            # HTTP/1.0 delimits rclone's JSON response by EOF, without chunked encoding.
+            writer.write(f"POST /{method} HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                         f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+            await writer.drain()
+            header, separator, data = (await reader.read()).partition(b"\r\n\r\n")
+            fields = header.partition(b"\r\n")[0].split()
+            if not separator or len(fields) < 2 or len(fields[1]) != 3 or not fields[1].isdigit():
+                raise OSError(f"rclone {method}: invalid HTTP response")
             try:
-                os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            self.process.wait()
+                reply = json.loads(data)
+            except ValueError as exc:
+                if fields[1] == b"200":
+                    raise ValueError(f"rclone {method}: invalid JSON: {exc}") from exc
+                reply = None
+            if fields[1] != b"200":
+                message = f"rclone {method}: HTTP {fields[1].decode()}"
+                detail = reply.get("error") if isinstance(reply, dict) else None
+                if isinstance(detail, str) and detail:
+                    message += ": " + display_label(detail[:1024])
+                raise RcloneError(message)
+            return reply
+        finally:
+            writer.close()
 
 
-def reverse_port(ssh, target, port):
-    result = subprocess.run(
-        [*ssh, "-o", "ProxyCommand=false", "-O", "forward",
-         "-R", f"127.0.0.1:0:127.0.0.1:{port}", target],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10,
-    )
-    value = result.stdout.strip()
-    if result.returncode or not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 65535:
-        raise OSError("SSH could not establish a reverse port for a local volume.")
-    return int(value)
+async def lacks_nfs(rclone, env):
+    """Query capabilities only after an export fails. Older builds lack serve/types itself."""
+    rc = [rclone, "--config", os.devnull, "rc", "--loopback"]
+    try:
+        async with asyncio.timeout(2):
+            result = await command_result([*rc, "serve/types"], env)
+            if result.returncode == 0:
+                types = json.loads(result.stdout)["types"]
+                return isinstance(types, list) and "nfs" not in types
+            result = await command_result([*rc, "rc/list"], env)
+            if result.returncode == 0:
+                commands = json.loads(result.stdout)["commands"]
+                return isinstance(commands, list) and all(command["Path"] != "serve/start" for command in commands)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return False
+
+
+class LocalVolumeError(OSError):
+    def __init__(self, reason, started, name=None, check_nfs=None):
+        super().__init__(reason)
+        self.name = name
+        self.started, self.ended = started, monotonic()
+        self.check_nfs = check_nfs
+        self.siblings = []
+
+    async def diagnostic(self):
+        if self.check_nfs and await self.check_nfs():
+            return f"{self}\nInstall rclone 1.76.0 or newer with NFS support on this computer."
+        return str(self)
 
 
 class LocalVolumes:
     def __init__(self, plans, color):
         self.plans = plans
         self.color = color
+        self.ports = {}
         self.exports = {}
-        self.tokens = {}
-        self.mount_admission = Lock()
-        self.conditional_mounts = {}
-        self.dispatched = False
-        self.state = None
-        self.temporary = None
-        self.kept_transport = None
-        self.forwarded_flush_port = None
-        self.forwarded_exports = {}
-        self.recovery_command = None
-        self.stack = ExitStack()
+        self.resources = AsyncExitStack()
 
-    def __enter__(self):
-        if not self.plans:
-            return self
-        rclone = shutil.which("rclone")
-        if not rclone:
+    def start(self, jobs, dispatched):
+        if not (rclone := shutil.which("rclone")):
             raise OSError("Local volumes require rclone on this computer. Install rclone and try again.")
-        try:
-            root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "oncolab/volumes"
-            root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            root = root.resolve()
-            filters = {name: state_filter(root, Path(volume["source"]))
-                       for name, volume in self.plans.items()}
-            tmp = self.temporary = Path(mkdtemp(prefix="oc-vol-", dir="/tmp"))
-            if any(not volume["read_only"] for volume in self.plans.values()):
-                self.state = Path(mkdtemp(prefix="session-", dir=root))
-            for number, (name, volume) in enumerate(self.plans.items()):
-                directory = tmp / str(number)
-                directory.mkdir()
-                cache = self.state / str(number) if not volume["read_only"] else None
-                if cache is not None:
-                    cache.mkdir(mode=0o700)
-                export = self.exports[name] = Export(rclone, volume, directory, cache, filters[name])
-                self.stack.callback(export.close)
-            if self.state:
-                (self.state / "recovery.json").write_text(json.dumps({
-                    name: {**export.volume, "cache": export.cache.name}
-                    for name, export in self.exports.items() if export.cache is not None
-                }, indent=2) + "\n")
-            for export in self.exports.values():
-                export.wait_ready()
-            if self.state:
-                for ex in self.exports.values():
-                    if not ex.volume["read_only"]:
-                        self.tokens[secrets.token_hex(24)] = ex
-                self.start_flush_listener()
-            return self
-        except BaseException:
-            self.__exit__(None, None, None)
-            raise
+        temporary = Path(self.resources.enter_context(private_directory()))
+        private_tree = PRIVATE_ROOT.resolve()
+        environment = {k: v for k, v in os.environ.items() if not k.startswith("RCLONE_")}
+        unsupported = None
+        checking = asyncio.Lock()
 
-    def start_flush_listener(self):
-        volumes = self
+        async def check_nfs():
+            nonlocal unsupported
+            async with checking:
+                if unsupported is None:
+                    unsupported = await lacks_nfs(rclone, environment)
+                return unsupported
 
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def do_POST(self):
-                path = self.path.removeprefix("/")
-                arm, token = path.startswith("arm/"), path.removeprefix("arm/")
-                export = volumes.tokens.get(token)
-                if export is None:
-                    self.send_error(404)
-                    return
-                try:
-                    with volumes.mount_admission:
-                        phase = volumes.conditional_mounts.get(token)
-                        if arm:
-                            if phase != "pending":
-                                raise OSError("Mount admission is closed")
-                            volumes.conditional_mounts[token] = "armed"
-                            export.flushed = False
-                        elif phase == "pending":
-                            volumes.conditional_mounts[token] = "unused"
-                    if not arm and phase not in ("pending", "unused"):
-                        export.drain()
-                except (OSError, ValueError, KeyError, http.client.HTTPException):
-                    self.send_error(503, "Host did not admit the mount" if arm else "Host writeback not confirmed")
-                else:
-                    self.send_response(204)
-                    self.end_headers()
-
-            def log_message(self, *_):
-                pass
-
-        server = self.stack.enter_context(http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler))
-        self.flush_port = server.server_port
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        self.stack.callback(thread.join)
-        self.stack.callback(server.shutdown)
-
-    def setup(self, ssh, target, steps, private_dir, *, conditional=False):
-        if not self.exports:
-            return steps
-        setup_name = "local-volume-hooks"
-        while setup_name in steps:
-            setup_name += "-internal"
-        helper = private_dir + "/volume.py"
-        source = files("oncolab").joinpath("volume_hook.py").read_text()
-        create = ("import sys; from pathlib import Path; p=Path(sys.argv[1]); "
-                  "p.parent.mkdir(mode=0o700); p.write_text(sys.argv[2])")
-        changed = {setup_name: {
-            "description": "Preparing local volume mounts…", "needs": [],
-            "argv": [SYSTEM_PYTHON, "-I", "-c", create, helper, source],
-            "teardown": [SYSTEM_PYTHON, "-I", "-c", "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", private_dir],
-        }}
-        flush_port = reverse_port(ssh, target, self.flush_port) if self.tokens else 0
-        self.forwarded_flush_port = flush_port or None
-        tokens = {export: token for token, export in self.tokens.items()}
-        self.forwarded_exports = {}
-        for name, step in steps.items():
-            if export := self.exports.get(name):
-                port = reverse_port(ssh, target, export.port)
-                self.forwarded_exports[name] = port
-                volume = export.volume
-                args = [volume["target"], str(port), "ro" if volume["read_only"] else "rw",
-                        str(flush_port), tokens.get(export, "")]
-                step = {**step, "needs": [setup_name, *step["needs"]],
-                        "argv": [SYSTEM_PYTHON, "-I", helper, "mount", *args],
-                        "teardown": [SYSTEM_PYTHON, "-I", helper, "unmount", *args]}
-                if conditional and export in tokens:
-                    # No writes are possible until the remote mount hook arms
-                    # this export. Untouched exports need no cleanup request.
-                    with self.mount_admission:
-                        self.conditional_mounts[tokens[export]] = "pending"
-                        export.flushed = True
-                    step["argv"].append("arm")
-            changed[name] = step
-        return changed
-
-    def close_mount_admission(self):
-        with self.mount_admission:
-            for token, phase in self.conditional_mounts.items():
-                if phase == "pending":
-                    self.conditional_mounts[token] = "unused"
-
-    @property
-    def has_unflushed_writes(self):
-        return any(not ex.flushed for ex in self.tokens.values())
-
-    @property
-    def unconfirmed(self):
-        return self.dispatched and self.has_unflushed_writes
-
-    @contextmanager
-    def transport_directory(self):
-        directory = Path(mkdtemp(prefix="oc-", dir="/tmp"))
-        try:
-            yield str(directory)
-        finally:
-            if directory != self.kept_transport:
-                shutil.rmtree(directory, ignore_errors=True)
-
-    def keep_transport(self, ssh, target, directory):
-        if not self.unconfirmed:
-            return False
-        mux = [*ssh, "-o", "ProxyCommand=false", "-O"]
-        quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-
-        def cancel_bindings(remote, local):
-            # Some OpenSSH builds retain the requested port (zero) in the
-            # mux table; others match the allocated port on cancellation.
-            return [f"127.0.0.1:{port}:127.0.0.1:{local}" for port in (0, remote)]
-
-        def cancel(remote, local):
-            return any(subprocess.run([*mux, "cancel", "-R", binding, target], timeout=4, **quiet).returncode == 0
-                       for binding in cancel_bindings(remote, local))
-
-        leased = {}
-        try:
-            if subprocess.run([*mux, "check", target], timeout=2, **quiet).returncode:
-                return False
-            if self.forwarded_flush_port and not cancel(self.forwarded_flush_port, self.flush_port):
-                return False  # The in-process flush listener does not outlive oncolab.
-            for name, export in self.exports.items():
-                try:
-                    export.lease()
-                except OSError:
-                    if not cancel(self.forwarded_exports[name], export.port):
-                        return False
-                else:
-                    leased[name] = export
-            if not any(not ex.flushed and ex.cache is not None for ex in leased.values()):
-                return False
-
-            # A new recovery shell can reset the mux idle timer. Close it at
-            # the original deadline; cancel individual ports if an exporter dies.
-            bindings = [[ex.process.pid, cancel_bindings(self.forwarded_exports[name], ex.port)]
-                        for name, ex in leased.items()]
-            control = Path(directory) / "ssh"
-            command = shlex.join(["ssh", "-F", os.devnull, "-S", str(control),
-                                  "-o", "ProxyCommand=false", "root@colab-runtime"])
-            (self.state / "transport.json").write_text(json.dumps({
-                "ssh": command, "recovery_seconds": RECOVERY_SECONDS,
-                "rclone_sockets": {name: str(ex.rc_path) for name, ex in leased.items() if ex.cache is not None},
-            }, indent=2) + "\n")
-            subprocess.Popen([sys.executable, "-c", CLOSE_TRANSPORT, str(RECOVERY_SECONDS),
-                              json.dumps(bindings), target, *mux], start_new_session=True, **quiet)
-        except (OSError, subprocess.SubprocessError):
-            return False
-        self.kept_transport = Path(directory)
-        self.recovery_command = command
-        return True
-
-    def __exit__(self, *exc):
-        try:
-            if self.recovery_command is not None:
-                write_diagnostic(outcome("Volume recovery available",
-                                         f"Connection retained for up to {RECOVERY_SECONDS // 60} minutes. "
-                                         f"Reconnect with: {self.recovery_command}", color=self.color))
+        async def start(number, name, volume, writer):
+            control = temporary / f"{number}.sock"
+            # Run the RC server for the lifetime of an empty stdin pipe.
+            # hashsum waits for EOF, so even a killed launcher ends the export.
+            args = [rclone, "hashsum", "CRC32", "--rc", "--config", os.devnull, "--rc-no-auth",
+                    "--rc-addr", f"unix://{control}", "--cache-dir", str(temporary / str(number))]
+            source = Path(volume["source"])
+            if any(entry.samefile(private_tree) for entry in (source, *source.parents)):
+                raise OSError("A local volume cannot export private volume state.")
+            for parent in private_tree.parents:
+                if source.samefile(parent):
+                    args.extend(["--exclude", f"/{private_tree.relative_to(parent)}/**"])
+                    break
+            child = await finish_spawn(asyncio.create_subprocess_exec(
+                *args, stdin=PIPE, stdout=DEVNULL, stderr=writer,
+                env=environment, start_new_session=True),
+                lambda proc: self.resources.push_async_callback(stop_process, proc))
+            options = {"type": "nfs", "fs": volume["source"], "addr": "127.0.0.1:0"}
+            if volume["read_only"]:
+                options["read_only"] = True
             else:
-                for export in self.exports.values():
-                    export.leased = False
-                if self.state:
-                    (self.state / "transport.json").unlink(missing_ok=True)
-        finally:
+                options["vfs_cache_mode"] = "full"
+            async with asyncio.timeout(RC_TIMEOUT):
+                while child.returncode is None:
+                    try:
+                        reply = await rclone_rc(control, "serve/start", **options)
+                        address = reply.get("addr") if isinstance(reply, dict) else None
+                        port = address.rpartition(":")[2] if isinstance(address, str) else ""
+                        if not (port.isascii() and port.isdigit() and len(port) <= 5 and 1 <= int(port) <= 65535):
+                            raise OSError("rclone serve/start returned an invalid NFS port.")
+                        self.exports[name] = (child, None if volume["read_only"] else control)
+                        return int(port)
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        await asyncio.sleep(.025)
+            status = child.returncode
+            detail = f"terminated by signal {-status}" if status < 0 else f"exited with status {status}"
+            raise RcloneError(f"rclone {detail} before starting the NFS export.")
+
+        async def export(number, name, volume):
+            started = monotonic()
+            read_tail = None
             try:
-                self.stack.close()
-            finally:
-                if self.temporary and self.kept_transport is None:
-                    shutil.rmtree(self.temporary, ignore_errors=True)
-                if self.state:
-                    if self.unconfirmed:
-                        write_diagnostic(outcome("Volume writes unconfirmed", f"Kept the local cache at {self.state}.",
-                                                 color=self.color))
-                    else:
-                        shutil.rmtree(self.state, ignore_errors=True)
+                writer, read_tail = self.resources.enter_context(stderr_tail())
+                return await start(number, name, volume, writer)
+            except (OSError, ValueError) as exc:
+                reason = ("Timed out starting the local NFS export." if isinstance(exc, TimeoutError)
+                          else str(exc) or "Could not start local NFS export.")
+                if read_tail and (tail := read_tail()):
+                    reason += "\n" + "\n".join(map(display_label, tail.splitlines()))
+                failure = LocalVolumeError(f"{name!r} ({volume['source']!r}): {reason}", started, name,
+                                           check_nfs if isinstance(exc, RcloneError) else None)
+                if dispatched is not None and dispatched.is_set():
+                    # The VM graph now owns this forward. Let that job report
+                    # the failure before the SSH session and its display close.
+                    return await failure.diagnostic()
+                raise failure from exc
+
+        for number, (name, volume) in enumerate(self.plans.items()):
+            self.ports[name] = jobs.create_task(export(number, name, volume))
+
+    async def finish_writes(self, name, child, control):
+        last_error = None
+        async def queue():
+            nonlocal last_error
+            last_error = None
+            async with asyncio.timeout(RC_TIMEOUT):
+                while True:
+                    try:
+                        entries = (await rclone_rc(control, "vfs/queue"))["queue"]
+                        if not isinstance(entries, list):
+                            raise ValueError("Invalid rclone write queue")
+                        return entries
+                    except OSError as exc:
+                        # Let a briefly unavailable RC recover while rclone keeps writing.
+                        if child.returncode is not None:
+                            raise
+                        last_error = str(exc)
+                        await asyncio.sleep(.25)
+
+        try:
+            pending = await queue()
+            if not pending:
+                return
+            # Start fresh writes now. rclone owns retry backoff and keeps active
+            # uploads in the queue until they finish.
+            for item in pending:
+                if item["tries"] == 0 and item["expiry"] > 0:
+                    try:
+                        await rclone_rc(control, "vfs/queue-set-expiry", id=item["id"], expiry=-1e9)
+                    except OSError:
+                        break  # Recheck the queue; the item may already have finished.
+            delay = .01
+            while await queue():
+                await asyncio.sleep(delay)
+                delay = min(1, delay * 2)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            detail = str(exc)
+            if isinstance(exc, TimeoutError):
+                detail = "rclone vfs/queue timed out."
+                if last_error:
+                    detail += f" Last RC error: {last_error}"
+            message = outcome("Local volume writeback unconfirmed", f"Could not verify writes for {name!r}. {detail}", color=self.color)
+            await diagnostic_bytes_async((message + "\n").encode())
+            await stop_process(child)
+
+    async def close_export(self, name, child, control):
+        if control:
+            await self.finish_writes(name, child, control)
+        child.stdin.close()
+        await child.wait()
+
+
+@asynccontextmanager
+async def exporting_volumes(plans, color, dispatched=None):
+    if not plans:
+        yield None
+        return
+    volumes = LocalVolumes(plans, color)
+    async with volumes.resources:
+        failure = None
+        try:
+            async with asyncio.TaskGroup() as jobs:
+                started = monotonic()
+                try:
+                    volumes.start(jobs, dispatched)
+                except OSError as exc:
+                    raise LocalVolumeError(str(exc), started) from exc
+                try:
+                    yield volumes
+                finally:
+                    for task in volumes.ports.values():
+                        task.cancel()
+        except ExceptionGroup as errors:
+            failure = errors.exceptions[0]
+            if isinstance(failure, LocalVolumeError):
+                failure.siblings = [exc for exc in errors.exceptions[1:] if isinstance(exc, LocalVolumeError)]
+        # A ready sibling may already have accepted writes when another export fails.
+        await asyncio.gather(*(volumes.close_export(name, *export) for name, export in volumes.exports.items()))
+        if failure is not None:
+            raise failure

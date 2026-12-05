@@ -1,4 +1,8 @@
-# 0.8.0
-<!-- Bump: minor -->
-- Skip setup jobs and unused dependencies with `skip_if`.
-- Request the standard `std:fusermount3` and `std:rclone` setup jobs without enabling Drive mounts.
+# 0.8.1
+<!-- Bump: patch -->
+- VM creation can recover when Colab asks oncolab to resubmit an allocation request.
+- Recoverable SSH failures retry on the allocated VM before setup. When the command exits, the VM schedules shutdown. An SSH failure or interrupted launch triggers a local stop request.
+- When updating profiles, put a `skip_if` on costly prerequisites you want to skip. Each job now checks its condition after its dependencies run.
+- File uploads and streamed task input can overlap independent setup work.
+- Profiles that relied on teardown after a partial setup failure must now arrange their own cleanup for external resources. Teardown hooks run only after the foreground command exits.
+- Local directory mounts require rclone 1.76.0 or newer with NFS support.

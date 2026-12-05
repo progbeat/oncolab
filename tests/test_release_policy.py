@@ -1,9 +1,11 @@
+import asyncio
 import importlib.util
 import os
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+from process_fixture import run_command
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("release_policy", ROOT / "scripts/release_policy.py")
@@ -23,6 +25,10 @@ class Policy(unittest.TestCase):
     def check(self, paths, after="0.1.0", notes="", dependencies=()):
         return policy.check(metadata("0.1.0"), metadata(after, dependencies),
                             lock("0.1.0"), lock(after), paths, "", notes)
+
+    def test_git_reads_crlf_like_the_worktree(self):
+        value = asyncio.run(policy.git("-c", "fixture.notes=first\r\nsecond\r", "config", "--get", "fixture.notes"))
+        self.assertEqual(value, "first\nsecond\n")
 
     def test_docs_and_tests_keep_current_version(self):
         self.assertIsNone(self.check(["README.md", "tests/test_example.py", "docs/releases.md"]))
@@ -44,8 +50,8 @@ class Policy(unittest.TestCase):
                          lock("0.1.0"), ["src/tools.py"], "", "# 0.2.0\n<!-- Bump: minor -->\nNotes")
 
 
-class Publisher(unittest.TestCase):
-    def test_publish_no_force_no_duplicate(self):
+class Publisher(unittest.IsolatedAsyncioTestCase):
+    async def test_publish_no_force_no_duplicate(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "RELEASES.md").write_text("# 0.2.0\n<!-- Bump: minor -->\nNotes")
@@ -75,8 +81,8 @@ esac
             env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", GITHUB_REPOSITORY="progbeat/oncolab",
                        GITHUB_SHA="a" * 40)
             command = ["bash", str(ROOT / "scripts/publish_release.sh"), "0.2.0"]
-            subprocess.run(command, cwd=tmp, env=env, check=True, capture_output=True)
-            subprocess.run(command, cwd=tmp, env=env, check=True, capture_output=True)
+            await run_command(command, cwd=tmp, env=env, check=True)
+            await run_command(command, cwd=tmp, env=env, check=True)
             trace = (tmp / "commands").read_text()
             self.assertEqual(trace.count("api --method POST"), 1)
             self.assertEqual(trace.count("release create"), 1)
@@ -84,18 +90,18 @@ esac
             self.assertEqual(trace.count("release edit"), 1)
             (tmp / "draft").write_text("true")
             (tmp / "extra").touch()
-            failed = subprocess.run(command, cwd=tmp, env=env, capture_output=True)
+            failed = await run_command(command, cwd=tmp, env=env)
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn(b"does not contain exactly the expected assets", failed.stderr)
             self.assertEqual((tmp / "draft").read_text(), "true")
             self.assertEqual((tmp / "commands").read_text().count("release edit"), 1)
             (tmp / "extra").unlink()
             (tmp / "mutable").touch()
-            failed = subprocess.run(command, cwd=tmp, env=env, capture_output=True)
+            failed = await run_command(command, cwd=tmp, env=env)
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn(b"did not confirm v0.2.0 is immutable after publication", failed.stderr)
             self.assertEqual((tmp / "draft").read_text().strip(), "false")
             (tmp / "tag").write_text("b" * 40)
-            failed = subprocess.run(command, cwd=tmp, env=env, capture_output=True)
+            failed = await run_command(command, cwd=tmp, env=env)
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn(b"refusing to move", failed.stderr)

@@ -10,14 +10,15 @@ sdist="oncolab-$version.tar.gz"
 
 if [[ $expected_digest == --recover ]]; then
     # Only an absent published release (or a draft) calls for a fresh build.
-    if ! state=$(gh api "repos/$repo/releases/tags/$tag" \
-        --jq 'if .draft then "draft" elif .immutable then "immutable" else "mutable" end' 2>&1); then
-        if [[ $state == *'(HTTP 404)' ]]; then
+    if ! response=$(gh api "repos/$repo/releases/tags/$tag" --include \
+        --jq 'if .draft then "draft" elif .immutable then "immutable" else "mutable" end'); then
+        IFS=$' \t\r' read -r protocol status _ <<< "$response"
+        if [[ $protocol == HTTP/* && $status == 404 ]]; then
             exit 3
         fi
-        printf '%s\n' "$state" >&2
         exit 1
     fi
+    state=${response##*$'\n'}
     if [[ $state == draft ]]; then
         exit 3
     fi

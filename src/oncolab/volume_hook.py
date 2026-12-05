@@ -1,58 +1,38 @@
-"""Standalone setup hook delivered to the VM as a private temporary file."""
+"""Mount or unmount the local NFS export identified by its forwarded port."""
+
+import os
 import re
-import subprocess
 import sys
 from pathlib import Path
-from urllib.request import ProxyHandler, Request, build_opener
 
 
-def mounted(target):
-    for row in Path("/proc/self/mounts").read_text().splitlines():
-        source, path, kind, options, *_ = row.split()
-        path = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), path)
-        if path == target:
-            return source, kind, options.split(",")
-    return None
-
-
-def notify_host(flush_port, token, *, arm=False):
-    opener = build_opener(ProxyHandler({}))
-    path = f"arm/{token}" if arm else token
-    request = Request(f"http://127.0.0.1:{flush_port}/{path}", method="POST")
-    with opener.open(request, timeout=5 if arm else 125) as response:
-        if response.status != 204:
-            raise ValueError("Host did not acknowledge the mount." if arm else "Host did not confirm volume writeback.")
-
-
-def run(action, target, port, mode, flush_port, token, arm=""):
-    match = mounted(target)
-    ours = match and match[:2] == ("127.0.0.1:/", "nfs") and f"port={port}" in match[2]
-    if action == "mount":
-        path = Path(target)
-        if path.resolve() != path or match:
-            raise ValueError("Volume target is a symlink or is already mounted.")
-        path.mkdir(parents=True, exist_ok=True)
-        options = (f"vers=3,tcp,mountproto=tcp,nolock,noresvport,nosuid,nodev,{mode},"
-                   f"addr=127.0.0.1,mountaddr=127.0.0.1,port={port},mountport={port}")
-        if arm == "arm":
-            notify_host(flush_port, token, arm=True)
-        subprocess.run(["/usr/bin/mount", "-i", "-t", "nfs", "-o", options, "127.0.0.1:/", target],
-                       check=True, timeout=20, stdin=subprocess.DEVNULL)
-    else:
-        if match and not ours:
-            raise ValueError("Volume target is no longer the expected mount; refusing to unmount it.")
-        if ours:
-            if mode == "rw":
-                subprocess.run(["/usr/bin/sync", "-f", target], check=True, timeout=30, stdin=subprocess.DEVNULL)
-            subprocess.run(["/usr/bin/umount", target], check=True, timeout=30, stdin=subprocess.DEVNULL)
-        if mode == "rw":
-            # The kernel's acknowledgement does not drain rclone's host-side VFS.
-            notify_host(flush_port, token)
+def run(action, target, port, mode):
+    path = Path(target)
+    # Linux escapes whitespace and backslashes in mount-table paths.
+    field = re.sub(rb"[ \t\n\\]", lambda m: b"\\%03o" % m[0][0], os.fsencode(target))
+    rows = Path("/proc/self/mounts").read_bytes().split(b"\n")
+    mounts = (row.split(b" ") for row in rows if row)
+    matches = [(source, kind, opts.split(b",")) for source, name, kind, opts, *_ in mounts if name == field]
+    if action == "unmount":
+        if not matches:
+            return
+        if len(matches) == 1 and path.resolve() == path:
+            source, kind, options = matches[0]
+            endpoint = {b"addr=127.0.0.1", b"proto=tcp", os.fsencode(f"port={port}")}
+            if source == b"127.0.0.1:/" and kind == b"nfs" and endpoint.issubset(options):
+                return os.execl("/usr/bin/umount", "umount", "--", target)
+        raise ValueError("Volume target is no longer the expected mount.")
+    if path.resolve() != path or matches:
+        raise ValueError("Volume target is a symlink or is already mounted.")
+    path.mkdir(parents=True, exist_ok=True)
+    options = (f"vers=3,tcp,mountproto=tcp,nolock,noresvport,nosuid,nodev,{mode},"
+               f"addr=127.0.0.1,mountaddr=127.0.0.1,port={port},mountport={port}")
+    os.execl("/usr/bin/mount", "mount", "-i", "-t", "nfs", "-o", options, "127.0.0.1:/", target)
 
 
 if __name__ == "__main__":
     try:
         run(*sys.argv[1:])
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         print(f"Volume {sys.argv[1]} failed: {exc}", file=sys.stderr)
         sys.exit(1)

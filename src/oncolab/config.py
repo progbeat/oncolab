@@ -1,14 +1,22 @@
+"""Turn config files, profiles, and CLI overrides into a static launch plan.
+
+Schema, normalization, and structural setup selection belong here. Env
+syntax and expansion belong to env.py, runtime readiness to remote.py.
+Do not allocate a VM, start SSH, or execute setup here.
+"""
+
+import asyncio
 import graphlib
+import json
 import os
 import re
-import subprocess
 import tomllib
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from shutil import which
 
-
-STANDARD_SETUP = {"std:fusermount3": "Preparing FUSE…", "std:rclone": "Preparing rclone…"}
+from .processes import command_result
+from .standard import STANDARD_SETUP
 
 
 class ConfigError(ValueError):
@@ -205,12 +213,12 @@ def selected_setup(entries, command, cli_needs, cli_volume_names):
                 pending.append(dependency)
     graph = {name: needs for name, needs in graph.items() if name in selected}
     try:
-        return {name: graph[name] for name in graphlib.TopologicalSorter(graph).static_order()}, roots
+        return {name: graph[name] for name in graphlib.TopologicalSorter(graph).static_order()}
     except graphlib.CycleError as exc:
         raise ConfigError("Setup dependencies contain a cycle") from exc
 
 
-def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=None, cli_needs=()):
+def parse_plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=None, cli_needs=()):
     if path is None:
         path = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "oncolab/config.toml"
         if not path.exists():
@@ -308,10 +316,10 @@ def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=None, cli
         while name in entries:
             name += "-local"
         volume_specs[name] = {"source": fields[0], "target": fields[1], "readonly": fields[2:] == ["ro"]}
-    jobs, roots = selected_setup(entries, command, cli_needs, volume_specs)
+    jobs = selected_setup(entries, command, cli_needs, volume_specs)
     for name, needs in jobs.items():
         if name in STANDARD_SETUP:
-            setup[name] = {"description": STANDARD_SETUP[name], "needs": []}
+            setup[name] = {"description": STANDARD_SETUP[name][0], "needs": []}
             continue
         if name in volume_specs:
             continue
@@ -356,24 +364,26 @@ def plan(path, *, cli_mounts=(), cli_ports=(), cli_volumes=(), profile=None, cli
     entrypoint = strings(command["entrypoint"], "entrypoint")
     config = {"mounts": mounts, "setup": setup, "entrypoint": entrypoint,
               "workdir": str(workdir), "env": env}
-    if any("skip_if" in step for step in setup.values()):
-        config["setup_roots"] = roots
-        if explicit_mounts:
-            config["explicit_mounts"] = explicit_mounts
+    if explicit_mounts and any(step.get("mount") in explicit_mounts and "skip_if" in step for step in setup.values()):
+        config["explicit_mounts"] = explicit_mounts
     if command["env"]:
         config["profile_command_env"] = command["env"]
     if volumes:
         config["volumes"] = volumes
     if forwards:
         config["ports"] = forwards
-    rclone_path = None
-    if mounts:
-        rclone_path = (local_path(rclone["config"], base, "rclone.config")
-                       if "config" in rclone else default_rclone_config())
+    rclone_path = local_path(rclone["config"], base, "rclone.config") if mounts and "config" in rclone else None
     return config, rclone_path, known_hosts
 
 
-def default_rclone_config():
+def plan(path, **options):
+    config, rclone_path, known_hosts = parse_plan(path, **options)
+    if config["mounts"] and rclone_path is None:
+        rclone_path = asyncio.run(default_rclone_config())
+    return config, rclone_path, known_hosts
+
+
+async def default_rclone_config():
     if "RCLONE_CONFIG" in os.environ:
         path = os.environ["RCLONE_CONFIG"]
         if not path or path == os.devnull or Path(path).name == "notfound":
@@ -383,14 +393,21 @@ def default_rclone_config():
 
     if executable := which("rclone"):
         try:
-            output = subprocess.run([executable, "config", "file"], stdin=subprocess.DEVNULL,
-                                    capture_output=True, check=True, timeout=5).stdout
-        except (OSError, subprocess.SubprocessError):
-            raise ConfigError("Could not query the local rclone config; set [rclone].config for mounts") from None
-        header = b"Configuration file is stored at:\n"
-        if output.startswith(header) and (path := output[len(header):].removesuffix(b"\n")):
-            return Path(os.fsdecode(path))
-        raise ConfigError("No local rclone config path reported by rclone; set [rclone].config for mounts")
+            result = await command_result([executable, "rc", "--loopback", "config/paths"], timeout=5)
+        except TimeoutError:
+            raise ConfigError("rclone rc --loopback config/paths timed out after 5 seconds") from None
+        if status := result.returncode:
+            detail = f"terminated by signal {-status}" if status < 0 else f"exited with status {status}"
+            # rclone can print credential values while parsing its environment.
+            raise ConfigError(f"rclone rc --loopback config/paths {detail}. Run it directly to see rclone's stderr.")
+        try:
+            reply = json.loads(result.stdout)
+        except ValueError as exc:
+            raise ConfigError(f"rclone config/paths: invalid JSON: {exc}") from exc
+        path = reply.get("config") if isinstance(reply, dict) else None
+        if isinstance(path, str) and Path(path).is_absolute():
+            return Path(path)
+        raise ConfigError("rclone config/paths returned no absolute config path; set [rclone].config or RCLONE_CONFIG")
 
     candidates = []
     if xdg := os.environ.get("XDG_CONFIG_HOME"):
@@ -401,9 +418,11 @@ def default_rclone_config():
         pass
     else:
         candidates.extend((home / ".config/rclone/rclone.conf", home / ".rclone.conf"))
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
+    found = {path.resolve() for path in candidates if path.is_file()}
+    if len(found) == 1:
+        return found.pop()
+    if found:
+        raise ConfigError("Multiple local rclone configs found; select one with [rclone].config or RCLONE_CONFIG")
     raise ConfigError("No local rclone config found; create one with rclone config or set [rclone].config")
 
 

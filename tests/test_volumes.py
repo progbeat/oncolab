@@ -1,16 +1,27 @@
 import asyncio
+import errno
+import json
 import os
-import subprocess
+import shutil
+import signal
+import socket
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
-from threading import Event, Lock
-from unittest.mock import Mock, call, patch
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from unittest.mock import Mock, patch
 
 from oncolab import cli, remote, volume_hook
-from oncolab.cli import CopyChannels, prepare_copies
+from oncolab.transfers import FileTransfers
+from oncolab.cli import prepare_copies
 from oncolab.config import ConfigError, plan
-from oncolab.volumes import Export, LocalVolumes, reverse_port, state_filter
+from oncolab.processes import stop_process
+from oncolab.volumes import LocalVolumes, PRIVATE_ROOT, exporting_volumes, rclone_rc
+
+from process_fixture import run_command, running_process
 
 
 class VolumePlanTests(unittest.TestCase):
@@ -80,296 +91,308 @@ teardown = ["true"]
                 prepare_copies(parsed, [], [(str(profile), "/mnt/data/input")])
 
 
-class VolumeLifecycleTests(unittest.TestCase):
-    def test_wiring_creates_ordinary_tasks_after_opening_reverse_ports(self):
-        local = LocalVolumes({}, False)
-        export = Mock(port=9000, volume={"target": "/mnt/data", "read_only": False})
-        local.flush_port = 8000
-        local.exports = {"data": export}
-        local.tokens = {"one-run-token": export}
-        steps = {"prepare": {"needs": []}, "data": {"needs": ["prepare"]}}
-        with patch("oncolab.volumes.reverse_port", side_effect=[8001, 9001]) as forward:
-            tasks = local.setup(["ssh"], "VM", steps, "/dev/shm/fixture")
-        self.assertEqual(forward.call_args_list, [call(["ssh"], "VM", 8000), call(["ssh"], "VM", 9000)])
-        self.assertEqual(tasks["data"]["needs"], ["local-volume-hooks", "prepare"])
-        for step in (tasks["local-volume-hooks"], tasks["data"]):
-            for hook in ("argv", "teardown"):
-                self.assertEqual(step[hook][:2], ["/usr/bin/python3", "-I"])
-        self.assertEqual(tasks["data"]["teardown"], [
-            "/usr/bin/python3", "-I", "/dev/shm/fixture/volume.py", "unmount", "/mnt/data", "9001", "rw", "8001", "one-run-token",
-        ])
-        self.assertEqual(steps["data"], {"needs": ["prepare"]})
+class VolumeLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_write_queue_reports_the_source_error(self):
+        requests = []
+        async def malformed(reader, writer):
+            requests.append(await reader.readuntil(b"\r\n\r\n"))
+            writer.write(response)
+            await writer.drain()
+            writer.close()
 
-    def test_conditional_writable_volume_requires_host_admission(self):
-        local = LocalVolumes({}, False)
-        export = Mock(port=9000, volume={"target": "/mnt/data", "read_only": False}, flushed=False)
-        local.exports = {"data": export}
-        local.tokens = {"one-run-token": export}
-        try:
-            try:
-                local.start_flush_listener()
-            except PermissionError:
-                self.skipTest("sandbox prevents loopback listener")
-            with tempfile.TemporaryDirectory() as tmp:
-                target = Path(tmp).resolve() / "volume"
-                export.volume["target"] = str(target)
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            control = str(Path(directory) / "rc")
+            async with await asyncio.start_unix_server(malformed, control):
+                for response, detail, retry in (
+                    (b"HTTP/1.0 200 OK\r\n\r\n{", b"invalid JSON", False),
+                    (b'HTTP/1.0 500 Error\r\n\r\n{"error":"multiple VFS active"}', b"HTTP 500: multiple VFS active", True),
+                ):
+                    requests.clear()
+                    with (patch("oncolab.volumes.RC_TIMEOUT", .65),
+                          patch("oncolab.volumes.diagnostic_bytes_async") as warn):
+                        async with running_process(["cat"], stdin=asyncio.subprocess.PIPE) as child:
+                            await LocalVolumes({}, False).finish_writes("volume", child, control)
+                    self.assertEqual(len(requests) > 1, retry)
+                    warn.assert_awaited_once()
+                    self.assertIn(detail, warn.await_args.args[0])
 
-                def prepare():
-                    with patch("oncolab.volumes.reverse_port", side_effect=[local.flush_port, 9001]):
-                        return local.setup(["ssh"], "VM", {"data": {"needs": []}}, "/dev/shm/fixture",
-                                           conditional=True)
-
-                steps = prepare()
-                steps["skip"] = {"description": "skip", "needs": ["data"], "skip_if": ["true"]}
-
-                async def unexpected(*_):
-                    self.fail("A pruned volume must not reach remote setup")
-
-                self.assertEqual(asyncio.run(remote.setup_all(
-                    unexpected, {"setup": steps, "setup_roots": ["skip"]}, None)), 0)
-                self.assertFalse(local.has_unflushed_writes)
-                argv = steps["data"]["argv"][3:]
-
-                def mount(*_args, **_kwargs):
-                    self.assertTrue(local.has_unflushed_writes)
-
-                with patch.object(volume_hook, "mounted", return_value=None), patch.object(
-                    volume_hook.subprocess, "run", side_effect=mount,
-                ) as run:
-                    volume_hook.run(*argv)
-                    run.assert_called_once()
-                    run.reset_mock()
-                    for close in ("teardown", "transport"):
-                        with self.subTest(close=close):
-                            prepare()
-                            if close == "teardown":
-                                volume_hook.run(*steps["data"]["teardown"][3:])
-                            else:
-                                local.close_mount_admission()
-                            with self.assertRaises(OSError):
-                                volume_hook.run(*argv)
-                            self.assertFalse(local.has_unflushed_writes)
-                    run.assert_not_called()
-                export.drain.assert_not_called()
-        finally:
-            local.stack.close()
-
-    def test_drain_waits_for_pending_and_active_writes(self):
-        export = Export.__new__(Export)
-        export.lock, export.flushed = Lock(), False
-        job = {"id": 6, "tries": 0, "expiry": 3, "uploading": False}
-        disk = dict(uploadsQueued=0, uploadsInProgress=0, erroredFiles=0, outOfSpace=False)
-        export.rc = Mock(side_effect=[
-            {"queue": [job]}, {}, {"diskCache": {**disk, "uploadsQueued": 1}},
-            {"queue": []}, {"diskCache": {**disk, "uploadsInProgress": 1}},
-            {"queue": []}, {"diskCache": disk},
-        ])
-        with patch("oncolab.volumes.time.sleep"):
-            export.drain()
-        self.assertTrue(export.flushed)
-        self.assertIn(call("vfs/queue-set-expiry", {"id": 6, "expiry": -1e9}), export.rc.call_args_list)
-
-    def test_unmount_before_host_flush_and_no_flush_on_failure(self):
-        with (patch.object(volume_hook, "mounted", return_value=("127.0.0.1:/", "nfs", ["port=9001"])),
-              patch.object(volume_hook.subprocess, "run") as command,
-              patch.object(volume_hook, "build_opener") as opener):
-            response = opener.return_value.open.return_value.__enter__.return_value
-            response.status = 204
-            sequence = []
-            command.side_effect = lambda args, **_: sequence.append(args[0])
-            opener.return_value.open.side_effect = lambda *_a, **_k: (
-                sequence.append("flush") or opener.return_value.open.return_value
-            )
-            volume_hook.run("unmount", "/mnt/data", "9001", "rw", "9002", "token")
-            self.assertEqual(sequence, ["/usr/bin/sync", "/usr/bin/umount", "flush"])
-            command.side_effect = OSError("busy")
-            opener.reset_mock()
-            with self.assertRaises(OSError):
-                volume_hook.run("unmount", "/mnt/data", "9001", "rw", "9002", "token")
-            opener.assert_not_called()
-
-    def test_mount_uses_system_mount_with_restricted_path(self):
+    async def test_exporter_startup_preserves_its_stderr(self):
         with tempfile.TemporaryDirectory() as directory:
-            target = str(Path(directory).resolve() / "mount")
-            with (patch.dict(os.environ, {"PATH": "/opt/venv/bin"}),
-                  patch.object(volume_hook, "mounted", return_value=None),
-                  patch.object(volume_hook.subprocess, "run") as command):
-                volume_hook.run("mount", target, "9001", "ro", "0", "")
-                self.assertEqual(command.call_args.args[0][0], "/usr/bin/mount")
-                self.assertEqual(command.call_args.args[0][-1], target)
+            rclone = Path(directory) / "rclone"
+            rclone.write_text("#!/bin/sh\necho 'cannot bind export socket' >&2\nexit 17\n")
+            rclone.chmod(0o755)
+            dispatched = asyncio.Event()
+            async def slow_probe(*_):
+                dispatched.set()
+                await asyncio.sleep(0)
+                return True
+            plans = dict.fromkeys(("one", "two"), {"source": directory, "read_only": True})
+            with (patch("shutil.which", return_value=str(rclone)),
+                  patch("oncolab.volumes.lacks_nfs", side_effect=slow_probe) as probe):
+                with self.assertRaisesRegex(OSError, "cannot bind export socket") as failed:
+                    async with exporting_volumes(plans, False, dispatched):
+                        await dispatched.wait()
+                        self.fail("diagnosing a failed export allowed the launch to continue")
+                self.assertIn("Install rclone", await failed.exception.diagnostic())
+                probe.reset_mock()
+                async with exporting_volumes(plans, False, dispatched) as exports:
+                    reports = await asyncio.gather(*exports.ports.values())
+            self.assertTrue(all("cannot bind export socket" in report for report in reports))
+            probe.assert_awaited_once()
 
-    def test_reverse_port_never_uses_non_numeric_output(self):
-        with patch("oncolab.volumes.subprocess.run", return_value=Mock(returncode=0, stdout="not a port")):
-            with self.assertRaisesRegex(OSError, "reverse port"):
-                reverse_port(["ssh"], "VM", 9998)
+    async def test_stalled_write_queues_do_not_stop_a_responsive_export(self):
+        async def empty_queue(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b'HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{"queue":[]}')
+            await writer.drain()
+            writer.close()
 
-    def test_unconfirmed_writeback_keeps_cache(self):
-        with tempfile.TemporaryDirectory() as name:
-            state = Path(name) / "recovery"
-            state.mkdir()
-            (state / "dirty.bin").write_bytes(b"data")
-            local = LocalVolumes({}, False)
-            local.state = state
-            local.dispatched = True
-            local.tokens = {"token": Mock(flushed=False)}
-            with patch("oncolab.volumes.write_diagnostic") as diagnostic:
-                local.__exit__(None, None, None)
-                self.assertIn(str(state), diagnostic.call_args.args[0])
-            self.assertEqual((state / "dirty.bin").read_bytes(), b"data")
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as stalled:
+            path = str(Path(tmp) / "stalled")
+            stalled.bind(path)
+            stalled.listen()
+            healthy = str(Path(tmp) / "healthy")
+            async with await asyncio.start_unix_server(empty_queue, healthy):
+                async def close(name, control):
+                    async with running_process(["cat"], stdin=asyncio.subprocess.PIPE) as child:
+                        await LocalVolumes({}, False).close_export(name, child, control)
+                        return child.returncode
+                with patch("oncolab.volumes.RC_TIMEOUT", .2), patch("oncolab.volumes.diagnostic_bytes_async") as warn:
+                    codes = await asyncio.wait_for(asyncio.gather(
+                        close("stalled1", path), close("stalled2", path), close("healthy", healthy)), 3)
+                self.assertEqual(codes[-1], 0)
+                self.assertEqual(warn.await_count, 2)
+                self.assertTrue(all(b"stalled" in call.args[0] for call in warn.await_args_list))
 
-    def test_writeback_errors_do_not_mark_export_successful(self):
-        export = Export.__new__(Export)
-        export.lock, export.flushed = Lock(), False
-        export.rc = Mock(side_effect=[{"queue": []}, {"diskCache": dict(
-            uploadsQueued=0, uploadsInProgress=0, erroredFiles=1, outOfSpace=False,
-        )}])
-        with (patch("oncolab.volumes.time.monotonic", side_effect=[0, 0, 111]),
-              patch("oncolab.volumes.time.sleep")):
-            with self.assertRaises(TimeoutError):
-                export.drain()
-        self.assertFalse(export.flushed)
+    def test_independent_local_exports_can_start_together(self):
+        async def check():
+            both = asyncio.Event()
+            started = 0
 
-    def test_hides_writeback_state_when_exporting_an_ancestor(self):
-        with tempfile.TemporaryDirectory() as name:
-            source = Path(name).resolve()
-            state = source / ".local/state[one]"
-            volume = {"source": str(source), "target": "/mnt/data", "read_only": True}
-            with (patch.dict("os.environ", {"XDG_STATE_HOME": str(state)}),
-                  patch("oncolab.volumes.shutil.which", return_value="/rclone"),
-                  patch("oncolab.volumes.Export") as export):
-                with LocalVolumes({"home": volume}, False):
-                    self.assertEqual(export.call_args.args[-1],
-                                     ["--exclude", r"/.local/state\[one\]/oncolab/volumes/**"])
+            async def spawn(*args, **kwargs):
+                nonlocal started
+                started += 1
+                if started == 2:
+                    both.set()
+                await asyncio.wait_for(both.wait(), 1)
+                raise OSError("export unavailable")
 
-    def test_state_filter_uses_the_spelling_rclone_sees_on_disk(self):
-        with tempfile.TemporaryDirectory() as name:
-            source = Path(name).resolve()
-            stored = source / "cafe\u0301"
-            alias = source / "caf\u00e9"
-            (stored / "oncolab/volumes").mkdir(parents=True)
-            if not alias.is_dir() or not alias.samefile(stored):
-                self.skipTest("filesystem does not resolve equivalent Unicode names")
-            actual = next(source.iterdir()).name
-            self.assertEqual(state_filter((alias / "oncolab/volumes").resolve(), source),
-                             ["--exclude", f"/{actual}/oncolab/volumes/**"])
+            plans = dict.fromkeys(("one", "two"), {"source": "/tmp", "read_only": True})
+            with (patch("shutil.which", return_value="rclone"), patch.object(asyncio, "create_subprocess_exec", spawn),
+                  self.assertRaisesRegex(OSError, "export unavailable")):
+                async with exporting_volumes(plans, False) as volumes:
+                    await volumes.ports["one"]
+        asyncio.run(check())
 
-    def test_state_filter_rejects_names_that_rclone_can_encode(self):
-        with tempfile.TemporaryDirectory() as name:
-            source = Path(name).resolve()
-            for component in ("state\nother", "state\u240aother", "state\uff0fother"):
-                state = source / component / "oncolab/volumes"
-                state.mkdir(parents=True)
-                with self.subTest(component=component), self.assertRaisesRegex(OSError, "unsupported filename"):
-                    state_filter(state, source)
+    async def test_separate_launchers_exclude_the_same_private_volume_tree(self):
+        plans = {"fixture": {"source": str(Path("/tmp").resolve()), "read_only": True}}
+        with (patch("shutil.which", return_value="rclone"),
+              patch.object(asyncio, "create_subprocess_exec", side_effect=OSError("fixture")) as spawn):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, "fixture"):
+                    async with exporting_volumes(plans, False) as volumes:
+                        await volumes.ports["fixture"]
+        exclusions = [args[args.index("--exclude") + 1] for args, _ in spawn.call_args_list]
+        self.assertEqual(exclusions, [f"/{PRIVATE_ROOT.name}/**"] * 2)
+        with (tempfile.TemporaryDirectory() as project, patch.object(tempfile, "tempdir", project),
+              patch.object(cli, "allocate", return_value=(None, 1)) as allocate):
+            await cli.execute_async(Mock(debug=False), ["true"], {}, None, None, (), {}, False, False, None)
+        store = allocate.await_args.args[3]
+        self.assertTrue(store.is_relative_to(Path("/tmp") / PRIVATE_ROOT.name), store)
 
-    def test_state_filter_disallows_exporting_root_or_children_only(self):
-        with tempfile.TemporaryDirectory() as name:
-            source = Path(name).resolve()
-            state = source / "oncolab/volumes"
-            child = state / "session"
-            child.mkdir(parents=True)
-            project = source / "project"
-            project.mkdir()
-            self.assertEqual(state_filter(state, project), [])
-            for path in (state, child):
-                with self.subTest(path=path), self.assertRaisesRegex(OSError, "private writeback"):
-                    state_filter(state, path)
+    def test_mount_hook_respects_the_current_mount_at_the_target(self):
+        with tempfile.TemporaryDirectory(prefix="volume target \r\v") as target:
+            target = str(Path(target).resolve())
+            field = os.fsencode(target).replace(b" ", b"\\040")
+            ours = b"127.0.0.1:/ " + field + b" nfs rw,proto=tcp,port=8000,addr=127.0.0.1 0 0\n"
+            other = b"/dev/root " + field + b" ext4 rw,bind 0 0\n"
+            with patch.object(volume_hook.os, "execl") as execute, patch.object(Path, "read_bytes") as mounts:
+                mounts.return_value = b""
+                volume_hook.run("unmount", target, "8000", "ro")
+                execute.assert_not_called()
+                mounts.return_value = ours
+                volume_hook.run("unmount", target, "8000", "ro")
+                execute.assert_called_once_with("/usr/bin/umount", "umount", "--", target)
+                execute.reset_mock()
+                mounts.return_value = ours + other
+                for action in ("mount", "unmount"):
+                    with self.subTest(action=action), self.assertRaises(ValueError):
+                        volume_hook.run(action, target, "8000", "ro")
+                mounts.return_value = ours.replace(b"addr=127.0.0.1", b"addr=127.0.0.2")
+                with self.assertRaises(ValueError):
+                    volume_hook.run("unmount", target, "8000", "ro")
+                alias = Path(target) / "alias"
+                alias.symlink_to("/", target_is_directory=True)
+                mounts.return_value = ours.replace(field, field + b"/alias")
+                with self.assertRaises(ValueError):
+                    volume_hook.run("unmount", str(alias), "8000", "ro")
+                execute.assert_not_called()
 
-    def test_keeps_transport_and_export_when_writes_unconfirmed(self):
-        with tempfile.TemporaryDirectory() as name:
-            d = Path(name)
-            local = LocalVolumes({}, False)
-            local.state = d
-            export = Mock(flushed=False, cache=d, rc_path=d / "rclone.sock", port=8100)
-            export.process.pid = 123
-            local.forwarded_exports = {"data": 9100}
-            local.exports = {"data": export}
-            local.tokens = {"token": export}
-            with local.transport_directory() as directory:
-                with (patch("oncolab.volumes.subprocess.run", return_value=Mock(returncode=0)) as probe,
-                      patch("oncolab.volumes.subprocess.Popen") as timer):
-                    self.assertFalse(local.keep_transport(["ssh"], "VM", directory))
-                    probe.assert_not_called()
-                    local.dispatched = True
-                    local.forwarded_flush_port = 9001
-                    local.flush_port = 8001
-                    self.assertTrue(local.keep_transport(["ssh"], "VM", directory))
-                    self.assertIn("127.0.0.1:0:127.0.0.1:8001", probe.call_args.args[0])
-                    self.assertEqual(timer.call_args.args[0][-1], "-O")
+    async def rclone_with_nfs(self):
+        rclone = shutil.which("rclone")
+        if not rclone:
+            self.skipTest("requires rclone with NFS support")
+        env = {key: value for key, value in os.environ.items() if not key.startswith("RCLONE_")}
+        types = await run_command([rclone, "rc", "--loopback", "serve/types"], env=env)
+        if types.returncode or "nfs" not in json.loads(types.stdout)["types"]:
+            self.skipTest("requires rclone with NFS support")
+        return rclone, env
+
+    async def test_consecutive_nfs_writes_coalesce_and_reach_host_on_close(self):
+        await self.rclone_with_nfs()
+        try:
+            from pyNfsClient.mount import Mount
+            from pyNfsClient.nfs3 import NFSv3
+        except ImportError:
+            self.skipTest("requires pyNfsClient")
+
+        async def check(root, sibling_fails):
+            source = root / "data"
+            source.mkdir()
+            target = source / "result"
+            target.touch()
+            plans = {"out": {"source": str(source), "read_only": False}}
+            blocks = [letter * 65536 for letter in "abcdefgh"]
+            auth = dict(flavor=1, machine_name="test", uid=os.getuid(), gid=os.getgid(), aux_gid=[])
+            written = asyncio.Event()
+            async def rc(control, method, **options):
+                if method == "serve/start" and options.get("read_only"):
+                    await asyncio.wait_for(written.wait(), 5)
+                    raise OSError("second export failed")
+                return await rclone_rc(control, method, **options)
+
+            if sibling_fails:
+                plans["second"] = {"source": str(root), "read_only": True}
+            outcome = self.assertRaisesRegex(OSError, "second export failed") if sibling_fails else nullcontext()
+            with outcome, patch("oncolab.volumes.rclone_rc", rc):
+                async with exporting_volumes(plans, False) as exports:
+                    address = ("127.0.0.1", await exports.ports["out"])
+                    mount = Mount(*address, 5, auth)
+                    with socket.create_connection(address, timeout=5) as mount.client:
+                        handle = mount.mnt("/")["mountinfo"]["fhandle"]
+                    nfs = NFSv3(*address, 5, auth)
+                    with socket.create_connection(address, timeout=5) as nfs.client:
+                        file = nfs.lookup(handle, target.name)["resok"]["object"]["data"]
+                        for i, block in enumerate(blocks):
+                            self.assertEqual(nfs.write(file, i * len(block), len(block), block, 2)["status"], 0)
+                    _, control = exports.exports["out"]
+                    stats = await rclone_rc(control, "core/stats")
+                    self.assertLessEqual(stats["bytes"], 2 * sum(map(len, blocks)))
+                    # A briefly unreachable RC socket must not discard queued NFS writes.
+                    offline = control.rename(control.with_suffix(".offline"))
+                    asyncio.get_running_loop().call_later(.1, offline.rename, control)
+                    if sibling_fails:
+                        written.set()
+                        await exports.ports["second"]
+            self.assertEqual(target.read_bytes(), "".join(blocks).encode())
+
+        for sibling_fails in (False, True):
+            with self.subTest(sibling_fails=sibling_fails), tempfile.TemporaryDirectory(dir="/tmp") as root:
+                with patch("oncolab.volumes.PRIVATE_ROOT", Path(root) / "state"):
+                    await check(Path(root), sibling_fails)
+
+    async def test_local_export_closes_when_launcher_is_killed(self):
+        rclone, env = await self.rclone_with_nfs()
+
+        launcher = """
+import asyncio, os, signal, socket, sys
+from pathlib import Path
+from oncolab import volumes
+volumes.PRIVATE_ROOT = Path(sys.argv[1]) / "state"
+async def main():
+    async with volumes.exporting_volumes({"data": {"source": sys.argv[1], "read_only": True}}, False) as exports:
+        port = await exports.ports["data"]
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            print(port, flush=True)
+        os.kill(os.getpid(), signal.SIGKILL)
+asyncio.run(main())
+"""
+        with tempfile.TemporaryDirectory(dir="/tmp") as root:
             try:
-                with patch("oncolab.volumes.write_diagnostic"):
-                    local.__exit__(None, None, None)
-                export.lease.assert_called_once()
-                self.assertTrue(Path(directory).is_dir())
-                self.assertIn(str(Path(directory) / "ssh"), (d / "transport.json").read_text())
+                owner = await run_command([sys.executable, "-c", launcher, root], timeout=12)
+                self.assertEqual(owner.returncode, -signal.SIGKILL, owner.stderr)
+                for _ in range(60):
+                    with socket.socket() as client:
+                        client.settimeout(.5)
+                        if client.connect_ex(("127.0.0.1", int(owner.stdout))) == errno.ECONNREFUSED:
+                            return
+                    await asyncio.sleep(.05)
+                self.fail("NFS export still accepts connections after its launcher exited")
             finally:
-                Path(directory).rmdir()
+                for control in Path(root).glob("state/*/*.sock"):
+                    await run_command([rclone, "rc", "--unix-socket", str(control), "core/quit"],
+                                   env=env, timeout=3)
 
+    async def test_volume_ports_overlap_other_setup_and_each_mount_waits_for_its_port(self):
+        ready, release = asyncio.Event(), asyncio.Event()
+        requested = set()
+        started = set()
+        async def port(key):
+            requested.add(key)
+            if requested == {"one", "two"}:
+                ready.set()
+            if key == "two":
+                await release.wait()
+            return b"9001"
 
-    def test_cancelling_copies_stops_existing_and_late_channels(self):
-        channels = CopyChannels()
-        existing, late = Mock(), Mock()
-        with channels.track(existing):
-            channels.cancel()
-            existing.assert_called_once()
-        with channels.track(late):
-            late.assert_called_once()
-        self.assertFalse(channels.stops)
+        with tempfile.TemporaryDirectory() as tmp:
+            files = FileTransfers()
+            files.sources = {key: lambda key=key: port(key) for key in ("one", "two")}
+            path = str(Path(tmp) / "files")
+            await files.start(path)
+            self.addAsyncCleanup(files.close)
+            lifecycle = remote.Lifecycle()
+            async def launch(name, step, plan):
+                started.add(name)
+                if name == "setup:one":
+                    self.assertEqual(step["argv"][-3:], ["/one", "9001", "ro"])
+                    self.assertEqual(step["teardown"][-4:], ["unmount", "/one", "9001", "ro"])
+                if started == {"setup:one", "setup:git"}:
+                    release.set()
+            async def run(label, command):
+                return await command()
+            steps = {key: {"description": key, "needs": [], "volume": [key, "/" + key, "ro"]}
+                     for key in ("one", "two")}
+            steps["git"] = {"description": "Git", "needs": [], "argv": ["true"]}
+            with patch.object(lifecycle, "run_step", launch):
+                status = await asyncio.wait_for(lifecycle.prepare(run, {"setup": steps, "copy_socket": path,
+                    "volume_helper": "pass"}, None), 3)
+            self.assertEqual(status, 0)
+            self.assertTrue(ready.is_set())
+            self.assertIn("setup:two", started)
 
-    def test_failed_volume_teardown_does_not_close_master_for_pending_copy(self):
-        started, stopped = Event(), Event()
-        local = LocalVolumes({}, False)
-        local.tokens = {"token": Mock(flushed=False)}
-        local.setup = Mock(side_effect=lambda _ssh, _target, steps, _private, *, conditional: steps)
-        local.keep_transport = Mock(return_value=True)
+    async def test_reverse_port_never_uses_non_numeric_output(self):
+        with patch.object(cli, "command_result", return_value=Mock(returncode=0, stdout=b"not a port")):
+            self.assertEqual(await cli.reverse_port_reply(["ssh"], "VM", 9998),
+                             b"1 SSH reverse port forwarding returned an invalid port.")
 
-        def pending_copy(*_args, channels=None, **_kwargs):
-            with channels.track(stopped.set):
-                started.set()
-                self.assertTrue(stopped.wait(2), "the copy channel was not cancelled")
-            return []
+    async def test_reverse_forward_spawn_failure_reports_os_error(self):
+        failure = OSError(errno.EAGAIN, "unavailable")
+        with patch.object(cli, "command_result", side_effect=failure):
+            self.assertEqual(await cli.reverse_port_reply(["ssh"], "vm", 9000), f"1 {failure}".encode())
 
-        def failed_teardown(*_args, **_kwargs):
-            self.assertTrue(started.wait(2))
-            return 125, b"", False
+    async def test_reverse_forward_preserves_signals(self):
+        result = Mock(returncode=-9, stderr=b"last native diagnostic")
+        with patch.object(cli, "command_result", return_value=result):
+            self.assertEqual(await cli.reverse_port_reply(["ssh"], "vm", 9000),
+                             b"137 last native diagnostic\nssh -O forward terminated by signal 9.")
 
-        config = {"setup": {"reader": {"description": "Reader", "needs": []}},
-                  "workdir": "/content", "entrypoint": [], "mounts": {}}
-        with (patch.dict(os.environ, {"ONCOLAB_PARALLEL_SETUP": "0"}),
-              patch.object(cli, "ssh_options", return_value=(["colab", "ssh"], [], None)),
-              patch.object(cli, "bootstrap_ssh", return_value=subprocess.CompletedProcess([], 0)),
-              patch.object(cli, "upload_tasks", side_effect=pending_copy),
-              patch.object(cli, "call_command_ssh", side_effect=failed_teardown),
-              patch.object(cli.sp, "run", return_value=subprocess.CompletedProcess([], 0)) as run):
-            self.assertEqual(cli.run_session(
-                "vm", config, None, None, ["true"], False, False, False, Event(),
-                task_copies={"reader": [(Path("/fixture"), "-", 0o600)]}, volumes=local,
-            ), (125, False))
-        self.assertTrue(local.unconfirmed)
-        self.assertTrue(stopped.is_set())
-        local.keep_transport.assert_called_once()
-        self.assertFalse(any("-O" in c.args[0] and "exit" in c.args[0] for c in run.call_args_list))
-
-    def test_recovery_keeps_writable_export_if_another_export_stopped(self):
-        with tempfile.TemporaryDirectory() as name:
-            root = Path(name)
-            local = LocalVolumes({}, False)
-            local.state = root
-            local.dispatched = True
-            dead = Mock(port=8001, cache=None)
-            dead.lease.side_effect = OSError("stopped")
-            live = Mock(port=8002, cache=root, flushed=False, rc_path=root / "live.sock")
-            live.process.pid = 234
-            local.exports = {"dead": dead, "live": live}
-            local.tokens = {"live-token": live}
-            local.forwarded_exports = {"dead": 9001, "live": 9002}
-            with (patch("oncolab.volumes.subprocess.run", side_effect=[
-                    Mock(returncode=0), Mock(returncode=1), Mock(returncode=0),
-                  ]) as mux,
-                  patch("oncolab.volumes.subprocess.Popen") as timer):
-                self.assertTrue(local.keep_transport(["ssh"], "VM", root))
-            self.assertIn("127.0.0.1:0:127.0.0.1:8001", mux.call_args_list[-2].args[0])
-            self.assertIn("127.0.0.1:9001:127.0.0.1:8001", mux.call_args.args[0])
-            live.lease.assert_called_once()
-            self.assertIn("127.0.0.1:0:127.0.0.1:8002", timer.call_args.args[0][4])
-            self.assertNotIn("dead", (root / "transport.json").read_text())
+    def test_interrupted_shutdown_reaps_the_local_export(self):
+        async def check():
+            daemon = await asyncio.create_subprocess_exec(
+                "sh", "-c", "trap '' TERM; echo ready; exec sleep 30",
+                start_new_session=True, stdout=asyncio.subprocess.PIPE)
+            try:
+                await asyncio.wait_for(daemon.stdout.readline(), 2)
+                closing = asyncio.create_task(stop_process(daemon))
+                await asyncio.sleep(0)
+                closing.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await closing
+                self.assertIsNotNone(daemon.returncode)
+            finally:
+                if daemon.returncode is None:
+                    daemon.kill()
+                    await daemon.wait()
+        asyncio.run(check())

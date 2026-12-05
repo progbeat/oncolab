@@ -1,16 +1,11 @@
-# Create rclone-colab.conf beside this profile (cd to this directory and run
-# rclone --config ./rclone-colab.conf config), or set config below to an existing
-# file. Relative paths are relative to this profile, not the current directory.
-# Set the mount source to your own remote and folder.
+# From this directory, run rclone --config ./rclone-colab.conf config.
+# Add only the remotes needed on the VM and set their names and paths below.
+
 [rclone]
 config = "./rclone-colab.conf"
 
 [setup.work]
 mount = { source = "gdrive:work", target = "/content/work", readonly = false }
-
-# Optional second mount; configure its remote before enabling it.
-# [setup.reference]
-# mount = { source = "reference:archive", target = "/mnt/reference", readonly = true }
 
 [setup.git]
 description = "Preparing Git…"

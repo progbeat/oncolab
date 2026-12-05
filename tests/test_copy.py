@@ -2,22 +2,18 @@ import asyncio
 import errno
 import io
 import os
-import shlex
 import stat
 import subprocess
 import tarfile
-import sys
-from concurrent.futures import Future
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from oncolab.cli import call_with_upload, upload
 from oncolab.config import ConfigError, plan
-from oncolab.copy import copy_plan, notify_failure, publish, publish_result, receive_archive, send_archive
-from oncolab.remote import setup_all, wait_copy
+from oncolab.copy import copy_plan, publish, receive_archive, send_archive
+from oncolab.remote import setup_all
 
 
 class Copy(unittest.TestCase):
@@ -135,50 +131,6 @@ class Copy(unittest.TestCase):
                     publish(source, target, {})
                 self.assertEqual(target.read_text(), "content")
 
-    def test_notification_replaces_empty_marker_without_writing_data(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            job = Path(tmp) / "job"
-            job.mkdir()
-            marker = job / "copy-result"
-            (job / "copy-failed").write_text("failed")
-            marker.touch()
-            with patch.object(Path, "write_text", side_effect=OSError("full")):
-                notify_failure(marker)
-            self.assertEqual(marker.read_text(), "failed")
-            notify_failure(marker)
-            marker.unlink()
-            job.rmdir()
-            notify_failure(marker)
-
-    def test_receiver_failure_keeps_ssh_alive_for_runner_cleanup(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            local_ssh = root / "ssh"
-            local_ssh.write_text(f"#!/bin/sh\nfor arg; do command=$arg; done\n"
-                                 f"export PATH={shlex.quote(str(Path(sys.executable).parent))}:$PATH\n"
-                                 'exec sh -c "$command"\n')
-            local_ssh.chmod(0o755)
-            result = root / "copy-result"
-            (root / "copy-failed").write_text("failed")
-            source = root / "local"
-            source.touch()
-            occupied = root / "remote"
-            occupied.touch()
-            # This must not open a fallback SSH channel after failure was reported.
-            with patch("oncolab.cli.sp.run", side_effect=AssertionError("fallback attempted")):
-                error, notified = upload([str(local_ssh)], "target", str(result), [source], [str(occupied)])
-            self.assertIn("already exists", error)
-            self.assertTrue(notified)
-            self.assertEqual(result.read_text(), "failed")
-            future = Future()
-            future.set_result((error, notified))
-            cleanup = root / "cleanup"
-            status = call_with_upload([sys.executable, "-c",
-                                       f"from pathlib import Path; Path({str(cleanup)!r}).touch(); raise SystemExit(1)"],
-                                      future)
-            self.assertEqual(status, 1)
-            self.assertTrue(cleanup.exists())
-
     def test_reject_links_and_truncated_stream(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -203,11 +155,6 @@ class Copy(unittest.TestCase):
                 receive_archive(io.BytesIO(stream.getvalue()[:512]), [target])
             self.assertFalse(target.exists())
 
-    def test_failed_copy_notification_does_not_leave_local_ssh_waiting(self):
-        future = Future()
-        future.set_result(("transfer failed", False))
-        self.assertEqual(call_with_upload([sys.executable, "-c", "import time; time.sleep(30)"], future), 255)
-
     def test_copy_dependencies_name_setup_tasks(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config.toml"
@@ -226,89 +173,45 @@ class Copy(unittest.TestCase):
 
 
 class CopySetup(unittest.IsolatedAsyncioTestCase):
-    async def test_abandoned_receiver_fails_without_waiting_forever(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            marker = Path(tmp) / "copy-result"
-            marker.touch()
-            result = await wait_copy(marker, start_timeout=0)
-            self.assertEqual(result.returncode, 1)
-            marker.with_name("copy-pid").write_text("10000\n")
-            with patch("oncolab.remote.os.kill", side_effect=ProcessLookupError):
-                result = await wait_copy(marker)
-            self.assertEqual(result.returncode, 1)
 
     async def test_independent_setup_overlaps_cli_copy(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            marker = Path(tmp) / "result"
-            steps = {
-                "independent": {"description": "independent", "argv": ["true"], "needs": []},
-            }
-            seen = []
-            copy_running = asyncio.Event()
+        independent = asyncio.Event()
+        async def receive(*_):
+            await independent.wait()
+            return subprocess.CompletedProcess([], 0)
 
-            async def run(label, command):
-                seen.append(label)
-                if label == "Copying files…":
-                    copy_running.set()
-                    return await command()
-                if label == "independent":
-                    await copy_running.wait()
-                    self.assertFalse(marker.exists())
-                    marker.write_text("ok")
-                return subprocess.CompletedProcess([], 0)
+        async def run(label, command):
+            if label == "Copying files…":
+                return await command()
+            independent.set()
+        plan = {"setup": {"a": {"description": "independent", "argv": ["true"], "needs": []}},
+                "archive": ["files", ["x"], []]}
+        with patch("oncolab.remote.receive_files", receive):
+            self.assertEqual(await asyncio.wait_for(setup_all(run, plan, None), 2), 0)
 
-            self.assertEqual(await asyncio.wait_for(
-                setup_all(run, {"setup": steps, "copy_result": str(marker)}, None), 2), 0)
-            self.assertEqual(seen, ["Copying files…", "independent"])
-            marker.write_text("failed")
+    async def test_copy_failure_cancels_an_unrelated_setup_guard(self):
+        async def fail_copy(label, command):
+            return subprocess.CompletedProcess([], 7, b"", b"destination already exists")
 
-            async def failed(label, command):
-                if label == "Copying files…":
-                    return await command()
-                return subprocess.CompletedProcess([], 0)
+        plan = {"setup": {"guarded": {"needs": [], "description": "guarded", "skip_if": ["sleep", "30"]}},
+                "archive": ["files", ["x"], []]}
+        self.assertEqual(await asyncio.wait_for(setup_all(fail_copy, plan, None), 2), 7)
 
-            self.assertEqual(await asyncio.wait_for(
-                setup_all(failed, {"setup": steps, "copy_result": str(marker)}, None), 2), 1)
-
-    async def test_copy_creates_the_workdir_or_its_parent_before_setup(self):
+    async def test_copy_creates_the_workdir_before_setup(self):
         original = Path.cwd()
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
+            workdir = Path(tmp).resolve() / "work"
+            async def receive(*_):
+                workdir.mkdir()
+                return subprocess.CompletedProcess([], 0)
+            async def run(label, command):
+                if label == "Copying files…":
+                    return await command()
+                self.assertEqual(Path.cwd(), workdir)
+            plan = {"setup": {"a": {"description": "cwd", "argv": ["pwd"], "needs": []}},
+                    "workdir": str(workdir), "archive": ["files", [str(workdir)], []], "copy_supplies_workdir": True}
             try:
-                for relative in ("project", "project/subdir"):
-                    with self.subTest(workdir=relative):
-                        destination = root / relative.replace("/", "-") / "project"
-                        workdir = destination if relative == "project" else destination / "subdir"
-                        marker = destination.with_name("copy-result")
-                        marker.parent.mkdir()
-                        marker.touch()
-                        marker.with_name("copy-ok").write_text("ok")
-                        stages = []
-                        steps = {
-                            "copy": {"description": "named copy", "argv": ["true"], "needs": []},
-                            "pwd": {"description": "checking cwd", "argv": ["pwd"], "needs": ["copy"]},
-                        }
-
-                        async def run(label, command):
-                            stages.append(label)
-                            if label == "Copying files…":
-                                self.assertFalse(workdir.exists())
-                                pending = asyncio.create_task(wait_copy(marker))
-                                await asyncio.sleep(0)
-                                self.assertFalse(pending.done(), "empty marker must not complete the transfer")
-                                destination.mkdir()
-                                publish_result(marker, "ok")
-                                await pending
-                                return await command()
-                            if label in {"named copy", "checking cwd"}:
-                                self.assertEqual(Path.cwd(), workdir)
-                                return subprocess.CompletedProcess([], 0)
-                            return await command()
-
-                        self.assertEqual(await asyncio.wait_for(setup_all(run, {
-                            "setup": steps, "copy_result": str(marker), "workdir": str(workdir),
-                            "copy_supplies_workdir": True,
-                        }, None), 2), 0)
-                        self.assertEqual(stages, ["Copying files…", "named copy", "checking cwd"])
+                with patch("oncolab.remote.receive_files", receive):
+                    self.assertEqual(await setup_all(run, plan, None), 0)
             finally:
                 os.chdir(original)
