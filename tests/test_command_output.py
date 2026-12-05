@@ -134,7 +134,11 @@ os.execv({ssh!r}, ["ssh", *map(local, sys.argv[1:])])
             finally:
                 os.close(slave)
                 os.close(master)
-        asyncio.run(cancel())
+        for term in ("xterm", "dumb"):
+            with self.subTest(term=term):
+                self.env["TERM"] = term
+                ready.unlink(missing_ok=True)
+                asyncio.run(cancel())
 
     def test_refused_terminal_does_not_fall_back_to_headless_echo(self):
         with self.server.open("a") as config:

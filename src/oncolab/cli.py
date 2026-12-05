@@ -652,7 +652,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             # Keep the transport's native diagnostics. Only the local mux client
             # that attaches the terminal needs to suppress its logout notice.
             config["require_tty"] = True
-            master_argv = [*ssh, *connect_options, *logging, "-N" if channels and batch_mode else "-fN", ssh_host]
+            master_argv = [*ssh, *connect_options, *logging, "-N" if batch_mode else "-fN", ssh_host]
             argv = [*ssh, *logging, "-o", "LogLevel=ERROR", "-o", "ProxyCommand=false", tty, ssh_host, payload]
         else:
             argv = [*ssh, *connect_options, "-o", "ControlPersist=1", *logging, tty, ssh_host, payload]
@@ -668,11 +668,16 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 else:
                     claimed.add_done_callback(lambda ack: vm.finish(status if ack.result() else None))
 
-        async def terminal_session(run):
+        async def run_ssh(run):
             def attach(command):
-                return interactive_ssh(command, transfers.failure, config["terminal_handoff"].encode(), run,
-                                       channels, ssh_log, finish_ssh, input_forwarded, reported_exit)
+                if channels:
+                    return interactive_ssh(command, transfers.failure, config["terminal_handoff"].encode(), run,
+                                           channels, ssh_log, finish_ssh, input_forwarded, reported_exit)
+                return call_command_ssh(command, ssh_log, transfers.failure, terminal=tty == "-t",
+                                        on_final_ssh_exit=finish_ssh, master=master_argv if not batch_mode else None)
 
+            if master_argv is None or not (channels or batch_mode):
+                return await attach(argv)
             if not batch_mode:
                 handoff = files("oncolab").joinpath("ssh_handoff.py")
                 return await attach([sys.executable, "-IS", str(handoff), str(launch_error), str(len(master_argv)),
@@ -703,12 +708,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 await asyncio.gather(client, return_exceptions=True)
 
         async def launch(run):
-            if channels:
-                call = terminal_session(run)
-            else:
-                call = call_command_ssh(argv, ssh_log, transfers.failure, terminal=tty == "-t",
-                                        on_final_ssh_exit=finish_ssh, master=master_argv)
-            session = asyncio.create_task(call)
+            session = asyncio.create_task(run_ssh(run))
             serving = None
             try:
                 await run_step(connect_label, lambda: asyncio.wait((connected, session), return_when=asyncio.FIRST_COMPLETED),
