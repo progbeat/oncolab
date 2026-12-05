@@ -683,15 +683,21 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                 return await attach([sys.executable, "-IS", str(handoff), str(launch_error), str(len(master_argv)),
                                      *master_argv, *argv])
 
-            # Batch authentication never reads the user's tty. A separate
-            # controlling tty hangs up the transport if the launcher dies.
-            guard, slave = os.openpty()
-            resources.callback(os.close, guard)
-            with os.fdopen(slave, "rb") as transport_tty:
-                transport = await processes.finish_spawn(asyncio.create_subprocess_exec(
-                    *master_argv, stdin=transport_tty, start_new_session=True,
-                    preexec_fn=partial(fcntl.ioctl, 0, termios.TIOCSCTTY, 0)),
-                    lambda child: resources.push_async_callback(stop_group, child, grace=1))
+            # Hang up the batch transport on launcher death when a private
+            # tty is available. Group cleanup also works without a private tty.
+            transport_input = asyncio.subprocess.DEVNULL
+            with suppress(OSError):
+                guard, slave = os.openpty()
+                resources.callback(os.close, guard)
+                transport_input = resources.enter_context(os.fdopen(slave, "rb"))
+
+            def claim_guard_tty():
+                with suppress(OSError):
+                    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+            transport = await processes.finish_spawn(asyncio.create_subprocess_exec(
+                *master_argv, stdin=transport_input, start_new_session=True, preexec_fn=claim_guard_tty),
+                lambda child: resources.push_async_callback(stop_group, child, grace=1))
             exited = asyncio.create_task(transport.wait())
             await asyncio.wait((connected, exited, transfers.failure), return_when=asyncio.FIRST_COMPLETED)
             if exited.done() or transfers.failure.done():

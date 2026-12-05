@@ -140,6 +140,20 @@ os.execv({ssh!r}, ["ssh", *map(local, sys.argv[1:])])
                 ready.unlink(missing_ok=True)
                 asyncio.run(cancel())
 
+    def test_existing_terminal_works_when_private_pty_allocation_is_denied(self):
+        self.cli[:1] = ["-c", """import errno, sys
+from unittest.mock import patch
+from oncolab.cli import main
+with patch("os.openpty", side_effect=PermissionError(errno.EACCES, "restricted PTY allocation")):
+    sys.exit(main())
+"""]
+        for term in ("xterm", "dumb"):
+            with self.subTest(term=term):
+                self.env["TERM"] = term
+                status, output = self.echo()
+                self.assertEqual(status, 0, output)
+                self.assertTrue(output.endswith(b"hello\r\n"), output)
+
     def test_refused_terminal_does_not_fall_back_to_headless_echo(self):
         with self.server.open("a") as config:
             config.write("PermitTTY no\n")
