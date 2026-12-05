@@ -158,6 +158,16 @@ def ssh_outcome(status, log_path, on_final_ssh_exit=None):
 
 
 
+async def stop_ssh_transport(child):
+    try:
+        await stop_group(child, grace=1)
+    except PermissionError as exc:
+        # SSH and its proxy run in a private group as the launcher user.
+        # Darwin can return EPERM for a group containing only zombies.
+        if sys.platform != "darwin" or exc.errno != errno.EPERM or await completed_status(child) is None:
+            raise
+
+
 async def call_command_ssh(argv, log_path, transfer, *, terminal=False, on_final_ssh_exit=None, master=None, master_input=None):
     status = None
     interrupted = False
@@ -711,7 +721,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
 
             transport = await processes.finish_spawn(asyncio.create_subprocess_exec(
                 *master_argv, stdin=master_input, start_new_session=True, preexec_fn=claim_guard_tty),
-                lambda child: resources.push_async_callback(stop_group, child, grace=1))
+                lambda child: resources.push_async_callback(stop_ssh_transport, child))
             exited = asyncio.create_task(transport.wait())
             await asyncio.wait((connected, exited, transfers.failure), return_when=asyncio.FIRST_COMPLETED)
             if exited.done() or transfers.failure.done():

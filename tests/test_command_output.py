@@ -91,6 +91,41 @@ os.execv({ssh!r}, ["ssh", *map(local, sys.argv[1:])])
                     self.assertEqual(lines, ["hello"])
                 self.assertEqual(output[output.index(b"hello"):], b"hello\r\n")
 
+    def test_darwin_preserves_status_when_an_exited_ssh_group_returns_eperm(self):
+        root = self.server.parent
+        master = root / "master.pid"
+        signalled = root / "signal-denied"
+        self.env.update(TEST_MASTER_PID=str(master), TEST_SIGNAL_DENIED=str(signalled))
+        self.cli[:1] = ["-c", """import errno, os, signal, sys
+from contextlib import suppress
+from pathlib import Path
+from oncolab.cli import main
+
+killpg = os.killpg
+master = Path(os.environ["TEST_MASTER_PID"])
+
+def signal_group(pid, sig):
+    if sig == signal.SIGKILL and master.exists() and pid == int(master.read_text()):
+        # Let real OpenSSH clean up. Simulate Darwin's result for the group
+        # of exited processes, which Linux treats as success or ESRCH.
+        with suppress(ProcessLookupError):
+            killpg(pid, sig)
+        Path(os.environ["TEST_SIGNAL_DENIED"]).touch()
+        sys.platform = "darwin"
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+    killpg(pid, sig)
+
+os.killpg = signal_group
+sys.exit(main())
+"""]
+        with forked_pty([*self.cli, "--timings", "--", "sh", "-c", "echo hello; exit 7"],
+                        size=(24, 100), env=self.env) as (pid, fd):
+            output = read_pty(fd, timeout=12)
+            status = asyncio.run(wait_pty_exit(pid))
+        self.assertTrue(signalled.exists(), output)
+        self.assertEqual(status, 7, output)
+        self.assertTrue(output.endswith(b"hello\r\n"), output)
+
     def encrypt_key(self):
         root = self.server.parent
         key = root / ".ssh" / "id_ed25519"
