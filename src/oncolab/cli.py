@@ -18,7 +18,6 @@ import shlex
 import socket
 import sys
 import termios
-import tty
 import zlib
 from contextlib import AsyncExitStack, ExitStack, closing, contextmanager, suppress
 from functools import partial
@@ -101,11 +100,9 @@ async def allocate(args, color, store, display, output, launch_diagnostics):
     return (name, 0) if status == 0 else (None, status)
 
 
-def cancel_footer(echo, color):
+def cancel_footer(color):
     tty = sys.stderr is not None and sys.stderr.isatty() and os.environ.get("TERM", "dumb") != "dumb"
-    prefix = "^C\n" if echo and tty else ""
-    label = "\x1b[31m[cancelled]\x1b[0m" if tty and color else "[cancelled]"
-    return prefix + label
+    return "\x1b[31m[cancelled]\x1b[0m" if tty and color else "[cancelled]"
 
 
 def ssh_options(name, store=None):
@@ -263,7 +260,7 @@ async def interactive_ssh(argv, transfer, marker, run, terminal, channels, log_p
     attached = False
     async with AsyncExitStack() as resources:
         user_fd, modes = resources.enter_context(terminal_settings(True, restore_if=lambda: attached))
-        terminal.restore_echo_in(user_fd, modes)
+        ssh_modes = terminal.ssh_input_modes(user_fd, modes)
 
         def copy_window_size():
             # struct winsize includes pixel width and height after rows and columns.
@@ -271,7 +268,7 @@ async def interactive_ssh(argv, transfer, marker, run, terminal, channels, log_p
             fcntl.ioctl(master, termios.TIOCSWINSZ, size)
 
         try:
-            termios.tcsetattr(slave, termios.TCSANOW, modes)
+            termios.tcsetattr(slave, termios.TCSANOW, ssh_modes)
             copy_window_size()
             shared_stderr = sys.stderr is not None and sys.stderr.isatty() and same_terminal(1, 2)
             # Make this the SSH client's controlling tty as well as its stdin.
@@ -298,19 +295,25 @@ async def interactive_ssh(argv, transfer, marker, run, terminal, channels, log_p
             nonlocal attached
             if not attached:
                 attached = True
-                # Preserve normal input and signals until SSH takes ownership.
-                # Then pass bytes unchanged, including the last bytes of output.
+                # Pass SSH's keystrokes through while the launcher still owns
+                # Ctrl+C. The remote command takes over at the handoff marker.
                 with suppress(termios.error):
-                    tty.setraw(user_fd, termios.TCSANOW)
-                    terminal.handoff_input(user_fd)
                     raw = termios.tcgetattr(user_fd)
-                    raw[6][termios.VMIN] = 0  # A terminal flush may race readiness.
+                    raw[0] &= ~(termios.IGNBRK | termios.BRKINT | termios.IGNPAR | termios.PARMRK |
+                                termios.INPCK | termios.ISTRIP | termios.INLCR | termios.IGNCR |
+                                termios.ICRNL | termios.IXON | termios.IXANY | termios.IXOFF)
+                    raw[1] &= ~termios.OPOST
+                    raw[2] = (raw[2] & ~(termios.CSIZE | termios.PARENB)) | termios.CS8
+                    raw[3] &= ~(termios.ECHO | termios.ECHOE | termios.ECHOK | termios.ECHONL |
+                                termios.ICANON | termios.IEXTEN | termios.TOSTOP)
+                    raw[3] |= termios.ISIG | termios.NOFLSH
+                    raw[6][termios.VMIN] = raw[6][termios.VTIME] = 0
                     termios.tcsetattr(user_fd, termios.TCSANOW, raw)
 
         async def forward_input():
             # Preserve canonical typeahead until SSH takes over. A caller
             # already in raw mode needs immediate byte-for-byte forwarding.
-            while not attached and modes[3] & termios.ICANON and termios.tcgetattr(master) == modes:
+            while not attached and ssh_modes[3] & termios.ICANON and termios.tcgetattr(master) == ssh_modes:
                 await asyncio.sleep(.02)
             attach_terminal()
             while True:
@@ -327,10 +330,9 @@ async def interactive_ssh(argv, transfer, marker, run, terminal, channels, log_p
             if not data:
                 return
             run.pause_display()
-            if not await terminal.write_startup(data, session):
+            if not await terminal.write_startup(data):
                 await write(output, data, abort=disconnected)
-            if terminal.at_line_boundary:
-                run.resume_display()
+            run.resume_display()
 
         async def forward_output():
             nonlocal active
@@ -349,10 +351,14 @@ async def interactive_ssh(argv, transfer, marker, run, terminal, channels, log_p
                             tail = b""
                         await startup_output(data)
                         continue
-                    await startup_output(prefix)
                     active = True
+                    with suppress(termios.error):
+                        raw = termios.tcgetattr(user_fd)
+                        raw[3] &= ~termios.ISIG
+                        termios.tcsetattr(user_fd, termios.TCSANOW, raw)
+                    await startup_output(prefix)
                     run.end_setup(0)
-                    await run.finish_display()
+                    await run.finish_display(handoff=True)
                     data = remainder
                 if data and not handed_off:
                     if not await terminal.clear(wait=True, until=disconnected) and terminal.defer_terminal(data):
@@ -516,7 +522,7 @@ async def reverse_port_reply(ssh, target, port):
 
 
 async def run_session(name, config, rclone_ini, known_hosts, command, forward, terminal, color, attempted, *,
-                      copies=(), task_copies=None, store=None, debug=False, connect_label=CONNECTING,
+                      copies=(), task_copies=None, store=None, debug=False,
                       timings=False, finish_connect=None, volumes=None, on_connect_end=lambda _when: None, vm=None,
                       display, output, launch_diagnostics):
     proxy, identity, public = ssh_options(name, store)
@@ -708,8 +714,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             session = asyncio.create_task(call)
             serving = None
             try:
-                await run.step(connect_label, lambda: asyncio.wait((connected, session), return_when=asyncio.FIRST_COMPLETED),
-                               live=bool(channels) and batch_mode)
+                await asyncio.wait((connected, session), return_when=asyncio.FIRST_COMPLETED)
                 if connected.done():
                     when = connected.result()
                     on_connect_end(when)
@@ -785,7 +790,7 @@ def main():
         parser, args, command = parse_args()
         return asyncio.run(run_until_signal(command_line(parser, args, command)))
     except KeyboardInterrupt:
-        write_diagnostic(cancel_footer(False, not os.environ.get("NO_COLOR")))
+        write_diagnostic(cancel_footer(not os.environ.get("NO_COLOR")))
         return 130
     except Exception as exc:
         # Includes failures that occur before an allocation can exist.
@@ -858,6 +863,7 @@ def parse_args():
 
 
 async def command_line(parser, args, command):
+    read_drive_config = False
     try:
         config, rclone_path, known_hosts = parse_plan(
             args.config, cli_mounts=args.mount, cli_ports=args.publish, cli_volumes=args.volume,
@@ -874,13 +880,18 @@ async def command_line(parser, args, command):
                 return await asyncio.to_thread(read_rclone_config, path)
 
             guarded = {step.get("mount") for step in config["setup"].values() if "skip_if" in step}
-            ini = await load_config() if args.mount or config["mounts"].keys() - guarded else load_config
+            read_drive_config = bool(args.mount or config["mounts"].keys() - guarded)
+            ini = load_config
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     color = not os.environ.get("NO_COLOR")
     terminal = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
-    return await execute_async(args, command, config, ini, known_hosts, copies, task_groups,
-                   terminal, color, None, volumes=config.pop("volumes", {}))
+    try:
+        return await execute_async(args, command, config, ini, known_hosts, copies, task_groups,
+                                   terminal, color, None, volumes=config.pop("volumes", {}),
+                                   read_drive_config=read_drive_config)
+    except argparse.ArgumentTypeError as exc:
+        parser.error(str(exc))
 
 
 async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups, terminal, color, store, attempted,
@@ -915,11 +926,12 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
             count = f"{number}/{args.attempts}" if args.attempts else str(number)
             prefix = f"SSH · attempt {count}"
             connection.state = (CONNECTING, "", None, prefix)
+            display.show(connection)
             try:
                 return await run_session(name, config, ini, known_hosts, command,
                                    args.forward_agent, terminal, color, attempted, copies=copies,
                                    store=store, debug=args.debug, task_copies=task_groups,
-                                   connect_label=connection, timings=args.timings, finish_connect=finish_connect,
+                                   timings=args.timings, finish_connect=finish_connect,
                                    **({"volumes": volumes} if volumes else {}),
                                    on_connect_end=record_connect_end, vm=vm, display=display, output=output,
                                    launch_diagnostics=launch_diagnostics)
@@ -961,9 +973,8 @@ def execute(args, command, config, ini, known_hosts, copies, task_groups, termin
 
 
 async def execute_async(args, command, config, ini, known_hosts, copies, task_groups, terminal, color, store, *,
-                        volumes=None):
+                        volumes=None, read_drive_config=False):
     attempted = Event()
-    allocating = True
     interrupted = False
     status = 1
     labels = preparation_labels(config, bool(copies), volumes)
@@ -972,23 +983,24 @@ async def execute_async(args, command, config, ini, known_hosts, copies, task_gr
     def report(message):
         launch_diagnostics.append(diagnostic_line(message, sys.stderr))
 
-    def interruption_message():
-        echo = allocating and terminal and sys.stdin.isatty() and termios.tcgetattr(sys.stdin)[3] & termios.ECHO
-        return cancel_footer(echo, color)
-
     async with TerminalOutput(terminal and sys.stdin.isatty()) as output:
         try:
             try:
-                async with (LiveDisplay(output, labels, color) as display,
-                            exporting_volumes(volumes, color, attempted, report=output.report) as exports,
-                            AsyncExitStack() as resources):
+                async with AsyncExitStack() as resources:
+                    display = await resources.enter_async_context(LiveDisplay(output, labels, color))
+                    if read_drive_config:
+                        try:
+                            ini = await display.step("Reading Drive configuration…", ini)
+                        except (ValueError, OSError) as exc:
+                            raise argparse.ArgumentTypeError(str(exc)) from exc
+                    exports = await resources.enter_async_context(
+                        exporting_volumes(volumes, color, attempted, report=output.report))
                     if store is None:
                         directory = resources.enter_context(private_directory())
                         store = Path(directory) / "sessions.json"
                     vm = VMSession(store, color, debug=args.debug, report=output.report_message)
                     try:
                         name, allocation_status = await allocate(args, color, store, display, output, launch_diagnostics)
-                        allocating = False
                         if name:
                             vm.capture()
                             status = await retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups,
@@ -1006,7 +1018,12 @@ async def execute_async(args, command, config, ini, known_hosts, copies, task_gr
                             report(outcome("SSH outcome unconfirmed",
                                 "The remote command may have run; it was not retried.", color=color))
                     finally:
+                        if interrupted or asyncio.current_task().cancelling():
+                            output.finish_startup_line()
+                        display.cleaning_up()
                         await finish_cleanup(vm.finish())
+            except argparse.ArgumentTypeError:
+                raise
             except LocalVolumeError as exc:
                 for failure in (exc, *exc.siblings):
                     if args.timings:
@@ -1023,13 +1040,15 @@ async def execute_async(args, command, config, ini, known_hosts, copies, task_gr
             finally:
                 for data in launch_diagnostics:
                     await output.report(data)
+            if not interrupted:
+                await output.finish()
+        except (asyncio.CancelledError, KeyboardInterrupt) as exc:
+            interrupted = True
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            status = 130
+        finally:
             if interrupted:
-                await output.report_message(interruption_message())
-            await output.finish()
-        except asyncio.CancelledError:
-            await output.report_message(interruption_message())
-            raise
-        except KeyboardInterrupt:
-            await output.report_message(interruption_message())
-            return 130
+                output.discard_cancelled_input()
+                await output.report_message(cancel_footer(color))
         return status if status >= 0 else 128 - status

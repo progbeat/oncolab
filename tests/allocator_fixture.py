@@ -20,7 +20,7 @@ def fake_colab(root):
     )
     launcher.chmod(0o755)
     (root / "allocator.py").write_text("""
-import json, os, sys, time
+import json, os, signal, sys, time
 from pathlib import Path
 if Path(sys.argv[1]).name == "colab":
     del sys.argv[1]
@@ -33,7 +33,11 @@ if sys.argv[3:4] == ["--stop"]:
     assert sys.argv[4] == "fixture-vm"
     if ready := os.environ.get("TEST_RELEASE_READY"):
         Path(ready).touch()
-        time.sleep(.4)
+        if gate := os.environ.get("TEST_RELEASE_GATE"):
+            while not Path(gate).exists():
+                time.sleep(.02)
+        else:
+            time.sleep(.4)
     if marker := os.environ.get("TEST_RELEASE_MARKER"):
         Path(marker).touch()
     sys.exit(int(os.environ.get("TEST_RELEASE_STATUS", "0")))
@@ -60,11 +64,20 @@ if mode == "cancel":
         time.sleep(40)
     except KeyboardInterrupt:
         sys.exit(130)
+store, name = sys.argv[3:5]
+def save_session():
+    Path(store).write_text(json.dumps({name: {"endpoint": "fixture-vm"}}))
+
 if gate := os.environ.get("TEST_ALLOCATION_GATE"):
+    if ready := os.environ.get("TEST_ALLOCATION_READY"):
+        def complete_on_cancel(*_):
+            save_session()
+            sys.exit(130)
+        signal.signal(signal.SIGINT, complete_on_cancel)
+        Path(ready).touch()
     while not Path(gate).exists():
         time.sleep(.02)
-store, name = sys.argv[3:5]
-Path(store).write_text(json.dumps({name: {"endpoint": "fixture-vm"}}))
+save_session()
 """)
     colab = tools / "bin/colab"
     (root / "colab").symlink_to(colab)

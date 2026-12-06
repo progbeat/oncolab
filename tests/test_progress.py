@@ -368,7 +368,7 @@ original = termios.tcgetattr(0)
 async def prepare():
     await asyncio.sleep(.2)
     modes = termios.tcgetattr(0)
-    assert modes[3] == (original[3] & ~(termios.ECHO | termios.ECHONL))
+    assert modes[3] == (original[3] & ~(termios.ECHO | termios.ECHONL)) | termios.NOFLSH
     await asyncio.sleep(.3)
 async def exercise():
     async with TerminalOutput(True) as output, LiveDisplay(output, (), False) as display:
@@ -416,7 +416,7 @@ async def main():
             resume = asyncio.get_running_loop().call_later(.3, resume_output)
             try:
                 run.pause_display()
-                await output.write_startup(b"native error\\n", None)
+                await output.write_startup(b"native error\\n")
                 await resumed.wait()
                 run.resume_display()
                 await asyncio.sleep(.15)

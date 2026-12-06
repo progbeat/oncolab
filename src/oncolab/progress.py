@@ -40,6 +40,7 @@ def preparation_labels(plan, has_copy=False, volumes=None):
     setup = plan.get("setup", {})
     labels.extend("  " + display_label(step["description"]) for step in setup.values())
     if mounts := plan.get("mounts"):
+        labels.append("Reading Drive configuration…")
         labels.extend("  " + label for label, _ in STANDARD_SETUP.values())
         labels.extend(("  Starting Drive mounts…", "  Receiving Drive config…", "  Removing temporary Drive config…"))
         claimed = {step.get("mount") for step in setup.values()}
@@ -199,14 +200,21 @@ class LiveDisplay:
         return self
 
     async def __aexit__(self, *_):
+        await self.stop(closing=True)
+
+    async def stop(self, *, closing=False):
         self.rows = []
         self.pause()
-        await self.output.finish_status()
+        if closing:
+            await self.output.finish_status()
+        else:
+            await self.output.clear()
 
     def schedule(self, delay=0):
         if self.timer:
             self.timer.cancel()
-        if self.output.fd is not None and not self.paused and not self.output.line_open:
+        if (self.output.fd is not None and not self.paused
+                and (not self.output.line_open or self.output.deferred)):
             self.timer = asyncio.get_running_loop().call_later(delay, self.draw)
 
     def draw(self):
@@ -236,12 +244,6 @@ class LiveDisplay:
             self.timer.cancel()
             self.timer = None
 
-    async def clear(self):
-        if self.timer:
-            self.timer.cancel()
-            self.timer = None
-        await self.output.clear()
-
     def resume(self, *, after_line=False):
         self.paused = False
         if self.rows:
@@ -250,18 +252,21 @@ class LiveDisplay:
     async def retain(self, rows):
         await self.output.report_in_order(lambda: completed_rows(rows, self.labels, self.color))
 
-    async def step(self, label, command, *, live=True):
-        if not live or self.output.fd is None:
-            return await command()
+    def show(self, label):
+        if self.output.fd is None:
+            return
         self.label_width = max(self.label_width, width(label() if callable(label) else label))
-        row = (0, label, monotonic(), None, None)
-        self.rows = [row]
+        self.rows = [(0, label, monotonic(), None, None)]
         self.schedule()
-        try:
-            return await command()
-        finally:
-            self.rows = []
-            await self.clear()
+
+    async def step(self, label, command):
+        self.show(label)
+        return await command()
+
+    def cleaning_up(self):
+        if self.rows and self.output.fd is not None:
+            self.show("Cleaning up…")
+            self.resume()
 
 
 async def progress_async(work, live, color, *, labels=(), setup=False, timings=False, display=None):
@@ -292,14 +297,15 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
         else:
             when = fields[0] if kind in ("setup-start", "setup-finish") else fields[1]
             clock_offset = min(clock_offset, received - when)
-            display.rows = timeline.rows(timings, clock_offset)
+            display.rows = timeline.rows(timings, clock_offset) or [
+                (0, SETTING_UP, timeline.local_start or received, None, None)]
             display.schedule()
 
-    async def finish_display():
+    async def finish_display(*, handoff=False):
         nonlocal finished
-        finished = True
-        display.rows = []
-        await display.clear()
+        if handoff:
+            finished = True
+            await display.stop()
         if timings and timeline is not None and timeline.status is not None:
             # A ready service may fail before handoff. Publish only new outcomes.
             rows = [row for row in timeline.rows(True) if row not in published]
@@ -322,7 +328,6 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
     async def run(_label, command):
         return await command()
 
-    run.step = display.step
     run.begin_setup = begin_setup
     run.pause_display = display.pause
     run.resume_display = lambda: display.resume(after_line=True)
@@ -339,4 +344,5 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
         try:
             await finish_display()
         finally:
-            display.resume()
+            if not finished:
+                display.resume()

@@ -10,6 +10,8 @@ from signal import SIG_BLOCK, SIG_SETMASK, SIGTTOU, pthread_sigmask
 
 from .diagnostics import diagnostic_bytes_async, diagnostic_line
 
+PREPARATION_INPUT = termios.ECHO | termios.ECHONL | termios.NOFLSH
+
 
 def same_terminal(first, second):
     with suppress(OSError):
@@ -32,10 +34,11 @@ class TerminalOutput:
         self.pending = b""
         self.pending_height = 0
         self.deferred = deque()
-        self.echo = 0
+        self.saved_input = None
         self.line_open = False
 
     async def __aenter__(self):
+        self.set_quiet_input(True)
         return self
 
     async def __aexit__(self, *_):
@@ -55,31 +58,28 @@ class TerminalOutput:
 
     def close(self):
         if self.fd is not None:
-            self.release_input()
+            self.set_quiet_input(False)
             os.close(self.fd)
             self.fd = None
         self.pending = b""
         self.height = 0
         self.deferred.clear()
 
-    def set_echo(self, enabled):
-        if self.fd is None:
+    def set_quiet_input(self, quiet):
+        if self.fd is None or quiet == (self.saved_input is not None):
             return
-        # Keep canonical editing and signals. Kernel echo would be another
-        # terminal writer and could move the cursor before we erase the frame.
-        # The output terminal can echo keys even when stdin is redirected.
+        # Keep canonical editing and signals while keeping the tty from
+        # echoing keys or discarding a partially written frame on Ctrl+C.
         previous = pthread_sigmask(SIG_BLOCK, {SIGTTOU})
         try:
             with suppress(OSError, termios.error):
                 if os.tcgetpgrp(self.fd) != os.getpgrp():
                     return
                 modes = termios.tcgetattr(self.fd)
-                mask = termios.ECHO | termios.ECHONL
-                echo = (modes[3] & mask) if not enabled else 0
-                if echo or self.echo:
-                    modes[3] = (modes[3] & ~mask) | (self.echo if enabled else 0)
-                    termios.tcsetattr(self.fd, termios.TCSANOW, modes)
-                    self.echo = echo
+                original = modes[3] & PREPARATION_INPUT
+                modes[3] = (modes[3] & ~PREPARATION_INPUT) | (termios.NOFLSH if quiet else self.saved_input)
+                termios.tcsetattr(self.fd, termios.TCSANOW, modes)
+                self.saved_input = original if quiet else None
         finally:
             pthread_sigmask(SIG_SETMASK, previous)
 
@@ -96,24 +96,25 @@ class TerminalOutput:
         finally:
             pthread_sigmask(SIG_SETMASK, previous)
 
-    def release_input(self):
-        if self.echo:
-            self.set_echo(True)
+    def discard_cancelled_input(self):
+        if self.fd is None or self.saved_input is None or self.saved_input & termios.NOFLSH:
+            return
+        # NOFLSH protects the drawing commands in the output queue. Discard
+        # the interrupted input separately so the caller cannot read it.
+        previous = pthread_sigmask(SIG_BLOCK, {SIGTTOU})
+        try:
+            with suppress(OSError, termios.error):
+                if os.tcgetpgrp(self.fd) == os.getpgrp():
+                    termios.tcflush(self.fd, termios.TCIFLUSH)
+        finally:
+            pthread_sigmask(SIG_SETMASK, previous)
 
-    def owns_echo(self, fd):
-        if self.echo:
-            with suppress(OSError):
-                return os.tcgetpgrp(fd) == os.getpgrp()
-        return False
-
-    def restore_echo_in(self, fd, modes):
-        if self.owns_echo(fd):
-            modes[3] |= self.echo
-
-    def handoff_input(self, fd):
-        # SSH's terminal scope now owns restoring the original input modes.
-        if self.owns_echo(fd):
-            self.echo = 0
+    def ssh_input_modes(self, fd, modes):
+        # The private SSH tty advertises the caller's original modes to the VM.
+        if self.fd is not None and self.saved_input is not None and same_terminal(self.fd, fd):
+            modes = modes.copy()
+            modes[3] = (modes[3] & ~PREPARATION_INPUT) | self.saved_input
+        return modes
 
     def write_frame(self, data, height):
         try:
@@ -140,8 +141,6 @@ class TerminalOutput:
     def draw_status(self, lines, columns):
         frame = self.erase() if self.height or lines else ""
         if lines:
-            if not self.echo:
-                self.set_echo(False)
             frame += "\r\n".join(lines)
             # Leave the cursor at the right edge without arming line wrap.
             if columns > 1:
@@ -190,20 +189,19 @@ class TerminalOutput:
             # The owner can finish draining on exit. Keep the erase ahead of
             # any report submitted while the tty is still blocked.
             return False
-        finally:
-            if not self.height and not self.pending:
-                self.release_input()
         return True
 
-    async def write_startup(self, data, until):
+    async def write_startup(self, data):
         if not self.defer_terminal(data):
             return False
-        await self.clear(wait=True, until=until)
+        # Continue reading the SSH handoff marker even if the tty is paused.
+        await self.clear()
         return self.fd is not None
 
-    @property
-    def at_line_boundary(self):
-        return not (self.line_open or self.pending or self.deferred)
+    def finish_startup_line(self):
+        if self.fd is not None and (self.line_open or self.deferred or self.pending):
+            # A durable write ends a partial native line, even with no text.
+            self.deferred.append((lambda: b"", False))
 
     def shares_stderr(self):
         return (self.fd is not None and sys.stderr is not None and sys.stderr.isatty()

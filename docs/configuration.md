@@ -46,8 +46,10 @@ redirected), a failed attempt ends the launch. Load the key into `ssh-agent`
 to allow retries without a passphrase prompt. Check for side effects before
 rerunning a command after a disconnect.
 
-When stdin and stdout are terminals, live progress clears when preparation
-ends, before command output or a launch failure message appears.
+When stdin and stdout are terminals, live progress clears before command output
+or a final launch error. If Ctrl+C interrupts preparation, progress stays visible
+through cleanup. Oncolab then clears it and prints `[cancelled]`. Once the command
+owns the terminal, Ctrl+C goes to the command as ordinary terminal input.
 Use `--timings` to keep the setup critical path on stderr, including failed
 steps. Setup time starts at SSH connection and includes runner startup and
 delivery of the plan.
