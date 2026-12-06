@@ -148,9 +148,10 @@ os.execv({ssh!r}, ["ssh", *map(fixture, args)])
             self.root / name for name in ("phase-gate", "phase-ready", "releasing", "release-gate", "released"))
         for phase, label in (("allocation", "Checking Colab sign-in"), ("connect", "Connecting via SSH"),
                              ("banner", "Connecting via SSH"), ("prompt", "fixture SSH startup: "), ("setup", "Fixture setup"),
+                             ("setup-after-prompt", "Fixture setup"),
                              ("handoff", "Setting up")):
             with self.subTest(phase=phase):
-                for path in (phase_ready, releasing, release_gate, released):
+                for path in (phase_gate, phase_ready, releasing, release_gate, released):
                     path.unlink(missing_ok=True)
                 env = dict(self.env, TEST_RELEASE_READY=str(releasing), TEST_RELEASE_GATE=str(release_gate),
                            TEST_RELEASE_MARKER=str(released))
@@ -160,6 +161,8 @@ os.execv({ssh!r}, ["ssh", *map(fixture, args)])
                 elif phase in ("connect", "banner", "prompt"):
                     env.update(TEST_SSH_GATE=str(phase_gate), TEST_SSH_READY=str(phase_ready),
                                TEST_STARTUP_BANNER={"banner": "1", "prompt": "partial"}.get(phase, ""))
+                elif phase == "setup-after-prompt":
+                    env.update(TEST_SSH_GATE=str(phase_gate), TEST_STARTUP_BANNER="partial")
                 elif phase == "handoff":
                     # Stop just before acknowledging the runner's finished setup.
                     script = """import asyncio, sys
@@ -181,11 +184,18 @@ raise SystemExit(cli.main())
                     argv = ["-c", script, str(phase_ready), *argv[1:]]
                 profile = Path(self.cli[2])
                 profile.write_text(f'workdir = "{self.root}"\n' + (
-                    '[setup.wait]\ndescription = "Fixture setup"\nrun = ["sleep", "30"]\n' if phase == "setup" else ""))
+                    '[setup.wait]\ndescription = "Fixture setup"\nrun = ["sleep", "30"]\n'
+                    if phase.startswith("setup") else ""))
                 with forked_pty(argv, size=(24, 100), env=env) as (pid, fd):
-                    data = read_pty(fd, label.encode(), timeout=7)
-                    self.assertIn(label.encode(), data)
-                    if phase != "setup":
+                    data = bytearray()
+                    if phase == "setup-after-prompt":
+                        data.extend(read_pty(fd, b"fixture SSH startup: ", timeout=3))
+                        self.assertIn(b"fixture SSH startup: ", data)
+                        phase_gate.touch()
+                    frame = read_pty(fd, label.encode(), timeout=7)
+                    self.assertIn(label.encode(), frame, data)
+                    data.extend(frame)
+                    if not phase.startswith("setup"):
                         asyncio.run(wait_file(phase_ready, 4))
                     if phase == "handoff":
                         frame = read_pty(fd, label.encode(), timeout=3)
@@ -214,7 +224,8 @@ raise SystemExit(cli.main())
                 self.assertTrue(released.exists())
                 self.assertNotIn(b"^C", data)
                 self.assertEqual(data.count(b"[cancelled]"), 1, data)
-                expected = {"banner": ["fixture SSH startup"], "prompt": ["fixture SSH startup:"]}.get(phase, [])
+                expected = {"banner": ["fixture SSH startup"], "prompt": ["fixture SSH startup:"],
+                            "setup-after-prompt": ["fixture SSH startup:"]}.get(phase, [])
                 expected.append("[cancelled]")
                 self.assertEqual([line.rstrip() for line in self.screen(data) if line.strip()], expected)
 
@@ -355,6 +366,7 @@ signal.pause()
             (b"Connecting via SSH", True, True, False),
             (b"Connecting via SSH", True, True, True),
             (b"fixture SSH startup", True, True, False),
+            (b"fixture SSH startup: ", True, False, False),
             (b"Checking Colab sign-in", True, False, False),
             (b"Connecting via SSH", False, False, True),
             (b"fixture SSH startup: ", False, False, True),
@@ -397,6 +409,8 @@ signal.pause()
                 visible = "\n".join(line.rstrip() for line in self.screen(data))
                 if not silent:
                     self.assertIn("hello", visible)
+                if success and banner == "partial":
+                    self.assertEqual(visible.rstrip().splitlines(), ["fixture SSH startup:", "hello"])
                 if timings:
                     self.assertRegex(visible, r"(?m)^✓ Connecting via SSH… +\d+\.\ds$")
                     self.assertRegex(visible, r"(?m)^✓ Setting up… +\d+\.\ds$")

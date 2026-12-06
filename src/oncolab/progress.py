@@ -195,6 +195,7 @@ class LiveDisplay:
         self.rows = []
         self.timer = None
         self.paused = False
+        self.setting_up = False
 
     async def __aenter__(self):
         return self
@@ -214,13 +215,16 @@ class LiveDisplay:
         if self.timer:
             self.timer.cancel()
         if (self.output.fd is not None and not self.paused
-                and (not self.output.line_open or self.output.deferred)):
+                and (self.setting_up or not self.output.line_open or self.output.deferred)):
             self.timer = asyncio.get_running_loop().call_later(delay, self.draw)
 
     def draw(self):
         self.timer = None
         if self.output.fd is None:
             return
+        if self.setting_up and self.output.line_open:
+            # After authentication, setup can start progress on a fresh line.
+            self.output.finish_startup_line()
         if not self.output.ready_for_status():
             self.schedule(.1)
             return
@@ -305,6 +309,7 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
         nonlocal finished
         if handoff:
             finished = True
+            display.output.finish_startup_line()
             await display.stop()
         if timings and timeline is not None and timeline.status is not None:
             # A ready service may fail before handoff. Publish only new outcomes.
@@ -322,6 +327,7 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
         if timeline is not None:
             timeline.local_start = when
             if live:
+                display.setting_up = True
                 display.rows = timeline.rows(timings)
                 display.schedule()
 
@@ -344,5 +350,6 @@ async def progress_async(work, live, color, *, labels=(), setup=False, timings=F
         try:
             await finish_display()
         finally:
+            display.setting_up = False
             if not finished:
                 display.resume()

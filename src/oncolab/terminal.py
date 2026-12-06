@@ -199,7 +199,8 @@ class TerminalOutput:
         return self.fd is not None
 
     def finish_startup_line(self):
-        if self.fd is not None and (self.line_open or self.deferred or self.pending):
+        if (self.fd is not None and (self.line_open or self.deferred or self.pending)
+                and (not self.deferred or self.deferred[-1][1])):
             # A durable write ends a partial native line, even with no text.
             self.deferred.append((lambda: b"", False))
 
