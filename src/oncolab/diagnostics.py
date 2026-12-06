@@ -11,6 +11,10 @@ import sys
 DIAGNOSTIC_SECONDS = 5
 
 
+def diagnostic_line(message, stream, end="\n"):
+    return (message + end).encode(getattr(stream, "encoding", None) or "utf-8", "replace")
+
+
 def diagnostic_bytes(data, stream=None, *, deadline=None):
     return asyncio.run(diagnostic_bytes_async(data, stream, deadline=deadline))
 

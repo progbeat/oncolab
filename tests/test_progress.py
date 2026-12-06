@@ -8,11 +8,12 @@ import termios
 import unittest
 from unittest.mock import patch
 
+from pyte import ByteStream, Screen
 from wcwidth import width
 
 from oncolab.diagnostics import outcome
 from oncolab.duration import format_duration
-from oncolab.progress import WAITING, SetupTimeline, display_label
+from oncolab.progress import WAITING, LiveDisplay, SetupTimeline, display_label
 from oncolab.remote import Lifecycle
 
 from process_fixture import forked_pty, read_pty, run_command, wait_pty_exit
@@ -139,11 +140,11 @@ assert asyncio.run(diagnostic_bytes_async(b'diagnostic\n'))
         from types import SimpleNamespace
         from oncolab import cli
 
-        with patch.object(cli, "run_allocator", side_effect=cli.AllocationError("no session")), patch.object(
-            cli, "diagnostic_bytes_async"
+        with patch.object(cli, "run_allocator", side_effect=cli.AllocationError("no session")), patch(
+            "oncolab.progress.diagnostic_bytes_async"
         ) as write:
             with self.assertRaisesRegex(cli.AllocationError, "no session"):
-                asyncio.run(cli.allocate(SimpleNamespace(timings=True), False, False, None, ()))
+                asyncio.run(cli.allocate(SimpleNamespace(timings=True), False, False, None, LiveDisplay(False, (), False)))
         self.assertRegex(write.await_args.args[0].decode(), r"✗ Creating Colab VM… +\d+\.\ds")
 
     def test_setup_checks_follow_readiness_and_drop_eliminated_branches(self):
@@ -328,21 +329,21 @@ print("READY_FOR_COMMAND")
                 self.assertRegex(plain, r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Waiting to retry…[^\r\n]*\d\.\ds")
                 self.assertRegex(rendered, rb"\x1b\[J[^\r\n]*READY_FOR_COMMAND")
 
-    def test_preparation_preserves_native_typeahead_and_repaints_the_status(self):
+    def test_preparation_preserves_typeahead_and_restores_echo(self):
         script = """
 import asyncio, os, sys, termios
-from types import SimpleNamespace
 from unittest.mock import patch
-from oncolab import cli
-from oncolab.progress import run_step
+from oncolab.progress import LiveDisplay
 
 original = termios.tcgetattr(0)
-async def allocator(*args):
-    async def prepare():
-        assert termios.tcgetattr(0) == original
-        await asyncio.sleep(.6)
-        return 0
-    return await run_step("Waiting to retry…", prepare, True, False)
+async def prepare():
+    await asyncio.sleep(.2)
+    modes = termios.tcgetattr(0)
+    assert modes[3] == (original[3] & ~(termios.ECHO | termios.ECHONL))
+    await asyncio.sleep(.3)
+async def exercise():
+    async with LiveDisplay(True, (), False) as display:
+        await display.step("Waiting to retry…", prepare)
 frames = []
 write = os.write
 def record(fd, data):
@@ -350,8 +351,9 @@ def record(fd, data):
         frames.append(data)
     return write(fd, data)
 
-with patch.object(cli, "run_allocator", allocator), patch.object(os, "write", record):
-    asyncio.run(cli.allocate(SimpleNamespace(timings=False), True, False, None, ()))
+with patch.object(os, "write", record):
+    asyncio.run(exercise())
+assert termios.tcgetattr(0) == original
 visible = [i for i, frame in enumerate(frames) if b"Waiting to retry" in frame]
 assert frames[visible[0]].startswith(b"\\r\\x1b[J")
 assert len(visible) >= 2
@@ -360,31 +362,29 @@ for frame in frames[visible[0]:visible[-1]]:
 print("COMMAND READ", repr(sys.stdin.readline()))
 """
         rendered = self.render_progress(script, 100, type_after=(b"Waiting to retry", b"old\x15typed-before-command\n"))
-        echoed, subsequent_frames = rendered.split(b"typed-before-command\r\n", 1)
-        self.assertIn(b"Waiting to retry", echoed)
-        self.assertIn(b"Waiting to retry", subsequent_frames)
-        self.assertIn(b"COMMAND READ 'typed-before-command\\n'", subsequent_frames)
+        self.assertNotIn(b"typed-before-command\r\n", rendered)
+        self.assertIn(b"\x1b[JCOMMAND READ 'typed-before-command\\n'", rendered)
 
-    def test_setup_repaints_the_live_status_after_echo_wraps(self):
+    def test_setup_erases_before_native_output_after_terminal_backpressure(self):
         script = """
-import asyncio, sys, termios
+import asyncio, termios
 from time import monotonic
 from oncolab.progress import progress_async
 async def work(run):
-    run.setup_event("setup-start", monotonic())
+    run.begin_setup(monotonic())
     await asyncio.sleep(.15)
     termios.tcflow(1, termios.TCOOFF)
-    await asyncio.sleep(.2)
-    termios.tcflow(1, termios.TCOON)
-    print("RESUMED", flush=True)
-    await asyncio.sleep(.2)
+    asyncio.get_running_loop().call_later(.3, termios.tcflow, 1, termios.TCOON)
+    await run.write_startup(b"native error\\n")
+    await asyncio.sleep(.15)
 asyncio.run(progress_async(work, True, False, setup=True, labels=["Setting up…"]))
-print("READ", sys.stdin.readline().strip())
+print("command")
 """
-        rendered = self.render_progress(script, 40, type_after=(b"Setting up", b"ab\n"))
-        subsequent = rendered.split(b"ab\r\n", 1)[1]
-        self.assertIn(b"Setting up", subsequent.split(b"RESUMED", 1)[1])
-        self.assertIn(b"\x1b[JREAD ab", subsequent)
+        rendered = self.render_progress(script, 80)
+        self.assertIn(b"Starting remote setup", rendered)
+        terminal = Screen(80, 24)
+        ByteStream(terminal).feed(rendered)
+        self.assertEqual([line.strip() for line in terminal.display if line.strip()], ["native error", "command"])
 
     @staticmethod
     def without_ansi(value):

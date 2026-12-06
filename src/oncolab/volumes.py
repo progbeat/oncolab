@@ -96,9 +96,10 @@ class LocalVolumeError(OSError):
 
 
 class LocalVolumes:
-    def __init__(self, plans, color):
+    def __init__(self, plans, color, *, report=None):
         self.plans = plans
         self.color = color
+        self.report = report
         self.ports = {}
         self.exports = {}
         self.resources = AsyncExitStack()
@@ -221,7 +222,7 @@ class LocalVolumes:
                 if last_error:
                     detail += f" Last RC error: {last_error}"
             message = outcome("Local volume writeback unconfirmed", f"Could not verify writes for {name!r}. {detail}", color=self.color)
-            await diagnostic_bytes_async((message + "\n").encode())
+            await (self.report or diagnostic_bytes_async)((message + "\n").encode())
             await stop_process(child)
 
     async def close_export(self, name, child, control):
@@ -232,11 +233,11 @@ class LocalVolumes:
 
 
 @asynccontextmanager
-async def exporting_volumes(plans, color, dispatched=None):
+async def exporting_volumes(plans, color, dispatched=None, *, report=None):
     if not plans:
         yield None
         return
-    volumes = LocalVolumes(plans, color)
+    volumes = LocalVolumes(plans, color, report=report)
     async with volumes.resources:
         failure = None
         try:

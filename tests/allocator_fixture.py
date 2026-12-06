@@ -60,6 +60,9 @@ if mode == "cancel":
         time.sleep(40)
     except KeyboardInterrupt:
         sys.exit(130)
+if gate := os.environ.get("TEST_ALLOCATION_GATE"):
+    while not Path(gate).exists():
+        time.sleep(.02)
 store, name = sys.argv[3:5]
 Path(store).write_text(json.dumps({name: {"endpoint": "fixture-vm"}}))
 """)

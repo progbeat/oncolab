@@ -750,7 +750,9 @@ class CLI(unittest.IsolatedAsyncioTestCase):
         options = SimpleNamespace(attempts=2, retry_backoff=1, timings=True, forward_agent=False, debug=False)
         with (patch.object(cli, "monotonic", lambda: elapsed), patch.object(cli, "run_session", fail),
               patch.object(asyncio, "sleep", advance), patch("sys.stderr", new_callable=io.StringIO) as stderr):
-            await cli.retry_ssh("vm", options, {}, None, None, ["true"], (), {}, False, False, None, Event())
+            async with cli.LiveDisplay(False, (), False) as display:
+                await cli.retry_ssh("vm", options, {}, None, None, ["true"], (), {}, False, False, None, Event(),
+                                    display=display)
         self.assertRegex(stderr.getvalue(), r"✗ Connecting via SSH… +7\.0s")
 
     async def test_standard_installer_reports_its_own_error(self):

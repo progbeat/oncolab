@@ -6,13 +6,14 @@ import shlex
 import shutil
 import sys
 import tempfile
+import termios
 import unittest
 from pathlib import Path
 
 import pyte
 
 from allocator_fixture import fake_colab, fake_runtime
-from process_fixture import forked_pty, read_pty, run_command, wait_pty_exit
+from process_fixture import forked_pty, read_pty, run_command, wait_file, wait_pty_exit
 
 
 @unittest.skipUnless(shutil.which("sshd"), "requires OpenSSH server")
@@ -35,7 +36,7 @@ class InteractiveOutput(unittest.TestCase):
         ssh = shutil.which("ssh")
         wrapper = self.root / "ssh"
         wrapper.write_text(f"""#!{sys.executable}
-import os, sys
+import os, signal, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 proxy = {self.proxy!r}
@@ -44,6 +45,22 @@ if "-O" not in args:
     if os.environ.get("TEST_INITIAL_SSH_TIMEOUT") and not attempts.exists():
         args[:0] = ["-o", "ConnectTimeout=1"]
         proxy = "sleep 5"
+    banner = os.environ.get("TEST_STARTUP_BANNER")
+    if banner and banner != "after_gate":
+        suffix = ": " if banner == "partial" else "\\n"
+        print("fixture SSH startup", end=suffix, file=sys.stderr, flush=True)
+    if gate := os.environ.get("TEST_SSH_GATE"):
+        if ready := os.environ.get("TEST_SSH_READY"):
+            Path(ready).touch()
+        signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
+        while not Path(gate).exists():
+            time.sleep(.02)
+    if banner == "after_gate":
+        print("fixture SSH startup", file=sys.stderr, flush=True)
+        time.sleep(.15)
+    if os.environ.get("TEST_NATIVE_FAILURE"):
+        print("fixture SSH diagnostic", file=sys.stderr, flush=True)
+        raise SystemExit(255)
     with attempts.open("a") as log:
         print("attempt", file=log)
 if kex := os.environ.get("TEST_CLIENT_KEX"):
@@ -72,15 +89,186 @@ os.execv({ssh!r}, ["ssh", *map(fixture, args)])
         pyte.ByteStream(terminal).feed(data)
         return terminal.display
 
-    def launch(self, options, command):
-        with forked_pty([*self.cli, *options, "--", *command], size=(24, 100), env=self.env) as (pid, fd):
+    def launch(self, options, command, *, stdin=None):
+        argv = [*self.cli, *options, "--", *command]
+        if stdin:
+            argv = self.with_stdin(argv, stdin)
+        with forked_pty(argv, size=(24, 100), env=self.env) as (pid, fd):
             data = bytes(read_pty(fd, timeout=10))
             return asyncio.run(wait_pty_exit(pid)), data
 
+    @staticmethod
+    def with_stdin(argv, stdin):
+        command = f"exec {shlex.join(argv)} <{shlex.quote(stdin)}"
+        return ["-c", f"import os; os.execl('/bin/sh', 'sh', '-c', {command!r})"]
+
+    @staticmethod
+    def with_terminal_path(argv, path):
+        script = ("import os, sys; from pathlib import Path; "
+                  "Path(sys.argv[1]).write_text(os.ttyname(1)); os.execv(sys.argv[2], sys.argv[2:])")
+        return ["-c", script, str(path), *argv]
+
     def test_echo_prints_only_hello(self):
-        code, data = self.launch([], ["echo", "hello"])
-        self.assertEqual(code, 0, data)
-        self.assertEqual(self.screen(data), ["hello".ljust(100), *[" " * 100] * 23])
+        for stdin in (None, "/dev/null"):
+            with self.subTest(stdin=stdin):
+                code, data = self.launch([], ["echo", "hello"], stdin=stdin)
+                self.assertEqual(code, 0, data)
+                self.assertEqual(self.screen(data), ["hello".ljust(100), *[" " * 100] * 23])
+                if stdin:
+                    self.assertEqual(data, b"hello\r\n")
+
+    def test_timings_are_retained_only_before_hello(self):
+        for stdin in (None, "/dev/null"):
+            with self.subTest(stdin=stdin):
+                code, data = self.launch(["--timings"], ["echo", "hello"], stdin=stdin)
+                self.assertEqual(code, 0, data)
+                lines = [line.rstrip() for line in self.screen(data) if line.strip()]
+                self.assertEqual(lines[-1], "hello")
+                self.assertEqual([line.strip().split("…")[0] for line in lines[:-1]],
+                                 ["✓ Creating Colab VM", "✓ Connecting via SSH", "✓ Setting up", "✓ Starting remote setup"])
+
+    def test_ctrl_c_clears_connecting_screen(self):
+        self.env["TEST_INITIAL_SSH_TIMEOUT"] = "1"
+        for stdin in (None, "/dev/tty"):
+            with self.subTest(stdin=stdin):
+                (self.root / "ssh-attempts").unlink(missing_ok=True)
+                argv = [*self.cli, "--", "echo", "hello"]
+                if stdin:
+                    argv = self.with_stdin(argv, stdin)
+                with forked_pty(argv, size=(24, 100), env=self.env) as (pid, fd):
+                    before = read_pty(fd, b"Connecting via SSH", timeout=5)
+                    self.assertIn(b"Connecting via SSH", before)
+                    os.write(fd, b"\x03")
+                    after = read_pty(fd, timeout=8)
+                    self.assertEqual(asyncio.run(wait_pty_exit(pid)), 130)
+                self.assertEqual(self.screen(before + after), ["[cancelled]".ljust(100), *[" " * 100] * 23])
+
+    def test_ctrl_c_clears_the_frame_when_terminal_output_was_paused(self):
+        self.env["TEST_INITIAL_SSH_TIMEOUT"] = "1"
+        self.env["TEST_SSH_GATE"] = str(self.root / "gate")
+        path = self.root / "tty"
+        argv = self.with_terminal_path([*self.cli, "--", "echo", "hello"], path)
+        for banner in (False, True):
+            with self.subTest(banner=banner):
+                self.env["TEST_STARTUP_BANNER"] = "1" if banner else ""
+                with forked_pty(argv, size=(24, 100), env=self.env) as (pid, fd):
+                    data = read_pty(fd, b"fixture SSH startup", timeout=5) if banner else bytearray()
+                    if banner:
+                        self.assertIn(b"fixture SSH startup", data)
+                    frame = read_pty(fd, b"Connecting via SSH", timeout=5)
+                    self.assertIn(b"Connecting via SSH", frame)
+                    data.extend(frame)
+                    with open(path.read_text(), "wb", buffering=0) as terminal:
+                        termios.tcflow(terminal, termios.TCOOFF)
+                        try:
+                            footer = b"[cancelled]"
+                            os.write(fd, b"\x03")
+                            data.extend(read_pty(fd, footer, timeout=3))
+                            self.assertIn(footer, data)
+                        finally:
+                            termios.tcflow(terminal, termios.TCOON)
+                    data.extend(read_pty(fd, timeout=8))
+                    self.assertEqual(asyncio.run(wait_pty_exit(pid)), 130)
+                expected = ["fixture SSH startup", "[cancelled]"] if banner else ["[cancelled]"]
+                self.assertEqual([line.rstrip() for line in self.screen(data) if line.strip() not in ("", "^C")], expected)
+
+    def test_paused_progress_does_not_gate_dispatch_or_vm_release(self):
+        tty_path, ran, releasing, gate = (self.root / name for name in ("tty", "ran", "releasing", "resume"))
+        self.env["TEST_SSH_GATE"] = str(gate)
+        for active, success, timings, silent in (
+            (b"Connecting via SSH", True, True, False),
+            (b"Connecting via SSH", True, True, True),
+            (b"fixture SSH startup", True, True, False),
+            (b"Checking Colab sign-in", True, False, False),
+            (b"Connecting via SSH", False, False, True),
+            (b"fixture SSH startup: ", False, False, True),
+        ):
+            with self.subTest(active=active, success=success, timings=timings, silent=silent):
+                (self.root / "ssh-attempts").unlink(missing_ok=True)
+                ran.unlink(missing_ok=True)
+                gate.unlink(missing_ok=True)
+                releasing.unlink(missing_ok=True)
+                self.env["TEST_ALLOCATION_GATE"] = str(gate) if b"sign-in" in active else ""
+                banner = {b"fixture SSH startup": "1", b"fixture SSH startup: ": "partial"}.get(active, "")
+                if success and timings and active == b"Connecting via SSH":
+                    banner = "after_gate"
+                self.env["TEST_STARTUP_BANNER"] = banner
+                if not success:
+                    self.env.update(TEST_NATIVE_FAILURE="1", TEST_RELEASE_READY=str(releasing), TEST_RELEASE_STATUS="1")
+                options = ["--timings"] if timings else []
+                payload = f"touch {shlex.quote(str(ran))}" + ("" if silent else " && echo hello")
+                command = [*self.cli, *options, "--", "sh", "-c", payload]
+                if not success:
+                    command = ["/bin/sh", "-c", f"exec {shlex.join(command)} 2>/dev/tty"]
+                argv = self.with_terminal_path(command, tty_path)
+                with forked_pty(argv, size=(24, 100), env=self.env) as (pid, fd):
+                    data = read_pty(fd, active, timeout=5)
+                    self.assertIn(active, data)
+                    with open(tty_path.read_text(), "wb", buffering=0) as terminal:
+                        termios.tcflow(terminal, termios.TCOOFF)
+                        try:
+                            gate.touch()
+                            asyncio.run(wait_file(ran if success else releasing, 3))
+                            if silent:
+                                status = asyncio.run(wait_pty_exit(pid))
+                        finally:
+                            termios.tcflow(terminal, termios.TCOON)
+                    data.extend(read_pty(fd, timeout=8))
+                    if not silent:
+                        status = asyncio.run(wait_pty_exit(pid))
+                    self.assertEqual(status, 0 if success else 255)
+                    self.assertTrue(termios.tcgetattr(fd)[3] & termios.ECHO)
+                visible = "\n".join(line.rstrip() for line in self.screen(data))
+                if not silent:
+                    self.assertIn("hello", visible)
+                if timings:
+                    self.assertRegex(visible, r"(?m)^✓ Connecting via SSH… +\d+\.\ds$")
+                    self.assertRegex(visible, r"(?m)^✓ Setting up… +\d+\.\ds$")
+                    if not silent:
+                        self.assertEqual(visible.rstrip().splitlines()[-1], "hello")
+                    if active == b"fixture SSH startup":
+                        self.assertRegex(visible, r"(?m)^fixture SSH startup$")
+                elif b"fixture SSH startup" not in active:
+                    self.assertNotIn(active.decode(), visible)
+                if not success:
+                    self.assertIn("fixture SSH diagnostic", visible)
+                    self.assertIn("SSH exited with status 255.", visible)
+                    self.assertIn("[VM release unconfirmed]", visible)
+                    if active == b"fixture SSH startup: ":
+                        self.assertIn("fixture SSH startup: fixture SSH diagnostic", visible)
+
+    def test_direct_ssh_fallback_keeps_timings_before_command_output(self):
+        path, gate, ran, allocation, ssh_ready = (
+            self.root / name for name in ("tty", "gate", "ran", "allocation", "ssh-ready"))
+        self.env.update(TEST_SSH_GATE=str(gate), TEST_SSH_READY=str(ssh_ready))
+        script = "from oncolab import cli; cli.open_progress_terminal = lambda *_: None; cli.main()"
+        command = [sys.executable, "-c", script, *self.cli[1:], "--timings", "--", "sh", "-c",
+                   f"touch {shlex.quote(str(ran))} && echo payload"]
+        for during_allocation in (False, True):
+            with self.subTest(during_allocation=during_allocation):
+                for pending in (gate, ran, allocation, ssh_ready):
+                    pending.unlink(missing_ok=True)
+                self.env["TEST_ALLOCATION_GATE"] = str(allocation) if during_allocation else ""
+                with forked_pty(self.with_terminal_path(command, path), size=(24, 100), env=self.env) as (pid, fd):
+                    marker = ("Checking Colab sign-in" if during_allocation else "✓ Creating Colab VM").encode()
+                    data = read_pty(fd, marker, timeout=5)
+                    self.assertIn(marker, data)
+                    with open(path.read_text(), "wb", buffering=0) as terminal:
+                        termios.tcflow(terminal, termios.TCOOFF)
+                        try:
+                            if during_allocation:
+                                allocation.touch()
+                                asyncio.run(wait_file(ssh_ready, 3))
+                                termios.tcflow(terminal, termios.TCOON)
+                            gate.touch()
+                            asyncio.run(wait_file(ran, 3))
+                        finally:
+                            termios.tcflow(terminal, termios.TCOON)
+                    data.extend(read_pty(fd, timeout=8))
+                    self.assertEqual(asyncio.run(wait_pty_exit(pid)), 0)
+                visible = [line.strip() for line in self.screen(data) if line.strip()]
+                self.assertEqual(visible[-1], "payload")
+                self.assertFalse(any("Checking Colab sign-in" in line for line in visible))
 
     def test_keeps_remote_pty_stderr_and_exit_status(self):
         code, data = self.launch([], ["sh", "-c", "test -t 0 && test -t 1 && test -t 2 || exit 99; "

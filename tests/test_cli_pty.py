@@ -454,6 +454,7 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", accept):
         from contextlib import ExitStack
         from unittest.mock import AsyncMock, Mock, patch
         from oncolab.cli import interactive_ssh, open_progress_terminal
+        from oncolab.progress import LiveDisplay
 
         for reason, expected in (("copy", None), ("disconnect", 255), ("hangup", 37)):
             with self.subTest(reason=reason), ExitStack() as resources:
@@ -467,16 +468,30 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", accept):
                     while True:
                         os.write(channels[0], b"x" * 4096)
                 failure = None
-                display = Mock(finish_display=AsyncMock())
+                display = Mock(finish_display=AsyncMock(), pause_display=AsyncMock(return_value=True),
+                               write_startup=AsyncMock(return_value=False))
                 # Only the outer terminal is full. The child must be able to
                 # finish its write and exit even with a small private PTY queue.
                 script = "import time; print('output', flush=True); "
                 if reason == "copy":
                     failure = asyncio.get_running_loop().create_future()
-                    display.pause_display.side_effect = lambda: failure.done() or failure.set_result("input disappeared")
+                    def fail_copy(*_):
+                        if not failure.done():
+                            failure.set_result("input disappeared")
+                        return False
+                    display.write_startup.side_effect = fail_copy
                     script += "time.sleep(30)"
                 elif reason == "hangup":
-                    display.pause_display.side_effect = outer.close
+                    live = LiveDisplay(True, (), False)
+                    resources.callback(live.close)
+                    live.height = 1
+
+                    async def hangup(data, disconnected):
+                        outer.close()
+                        return await live.write_startup(data, disconnected)
+
+                    display.write_startup.side_effect = hangup
+                    display.defer_terminal.side_effect = live.defer_terminal
                     script = ("import os, signal\nsignal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
                               "try:\n while True: os.write(1, b'Z' * 8192)\nexcept OSError: raise SystemExit(37)")
                 else:

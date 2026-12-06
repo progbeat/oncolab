@@ -32,8 +32,9 @@ async def stop_vm(endpoint):
 
 
 class VMSession:
-    def __init__(self, store, color, *, debug=False):
+    def __init__(self, store, color, *, debug=False, report=write_diagnostic_async):
         self.store, self.color, self.debug = store, color, debug
+        self.report = report
         self.endpoint = None
         self.stopping = None
 
@@ -76,4 +77,4 @@ class VMSession:
         message = check_vm(self.endpoint)
         if detail:
             message += f"\n  {detail}"
-        await write_diagnostic_async(outcome("VM release unconfirmed", message, color=self.color))
+        await self.report(outcome("VM release unconfirmed", message, color=self.color))
