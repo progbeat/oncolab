@@ -50,9 +50,14 @@ if "-O" not in args:
         suffix = ": " if banner == "partial" else "\\n"
         print("fixture SSH startup", end=suffix, file=sys.stderr, flush=True)
     if gate := os.environ.get("TEST_SSH_GATE"):
+        def interrupt(*_):
+            if marker := os.environ.get("TEST_SSH_INTERRUPTED"):
+                Path(marker).touch()
+            raise SystemExit(130)
+
+        signal.signal(signal.SIGINT, interrupt)
         if ready := os.environ.get("TEST_SSH_READY"):
             Path(ready).touch()
-        signal.signal(signal.SIGINT, lambda *_: sys.exit(130))
         while not Path(gate).exists():
             time.sleep(.02)
     if banner == "after_gate":
@@ -146,11 +151,13 @@ os.execv({ssh!r}, ["ssh", *map(fixture, args)])
     def test_ctrl_c_clears_the_frame_when_terminal_output_was_paused(self):
         self.env["TEST_INITIAL_SSH_TIMEOUT"] = "1"
         self.env["TEST_SSH_GATE"] = str(self.root / "gate")
-        path = self.root / "tty"
+        path, ready, interrupted = (self.root / name for name in ("tty", "ssh-ready", "ssh-interrupted"))
         argv = self.with_terminal_path([*self.cli, "--", "echo", "hello"], path)
         for banner in (False, True):
             with self.subTest(banner=banner):
                 self.env["TEST_STARTUP_BANNER"] = "1" if banner else ""
+                if banner:
+                    self.env.update(TEST_SSH_READY=str(ready), TEST_SSH_INTERRUPTED=str(interrupted))
                 with forked_pty(argv, size=(24, 100), env=self.env) as (pid, fd):
                     data = read_pty(fd, b"fixture SSH startup", timeout=5) if banner else bytearray()
                     if banner:
@@ -158,13 +165,18 @@ os.execv({ssh!r}, ["ssh", *map(fixture, args)])
                     frame = read_pty(fd, b"Connecting via SSH", timeout=5)
                     self.assertIn(b"Connecting via SSH", frame)
                     data.extend(frame)
+                    if banner:
+                        asyncio.run(wait_file(ready, 3))
                     with open(path.read_text(), "wb", buffering=0) as terminal:
                         termios.tcflow(terminal, termios.TCOOFF)
                         try:
-                            footer = b"[cancelled]"
                             os.write(fd, b"\x03")
-                            data.extend(read_pty(fd, footer, timeout=3))
-                            self.assertIn(footer, data)
+                            if banner:
+                                asyncio.run(wait_file(interrupted, 3))
+                            else:
+                                footer = b"[cancelled]"
+                                data.extend(read_pty(fd, footer, timeout=3))
+                                self.assertIn(footer, data)
                         finally:
                             termios.tcflow(terminal, termios.TCOON)
                     data.extend(read_pty(fd, timeout=8))

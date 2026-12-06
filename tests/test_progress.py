@@ -406,12 +406,23 @@ async def main():
         async def work(run):
             run.begin_setup(monotonic())
             await asyncio.sleep(.15)
+            resumed = asyncio.Event()
+
+            def resume_output():
+                termios.tcflow(1, termios.TCOON)
+                resumed.set()
+
             termios.tcflow(1, termios.TCOOFF)
-            asyncio.get_running_loop().call_later(.3, termios.tcflow, 1, termios.TCOON)
-            run.pause_display()
-            await output.write_startup(b"native error\\n", None)
-            run.resume_display()
-            await asyncio.sleep(.15)
+            resume = asyncio.get_running_loop().call_later(.3, resume_output)
+            try:
+                run.pause_display()
+                await output.write_startup(b"native error\\n", None)
+                await resumed.wait()
+                run.resume_display()
+                await asyncio.sleep(.15)
+            finally:
+                resume.cancel()
+                termios.tcflow(1, termios.TCOON)
 
         await progress_async(work, True, False, setup=True, display=display)
 
