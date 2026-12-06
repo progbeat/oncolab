@@ -1,29 +1,62 @@
-"""Run with the installed Colab CLI's Python so OAuth stays in its environment."""
+"""Own Colab API operations in the installed Colab CLI's Python.
+
+Authentication, allocation identity, HTTP retries, and release requests belong here.
+The caller decides when to release a handed-off VM.
+"""
+
+import errno
 import json
 import math
 import os
 import re
+import signal
 import sys
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from http import HTTPStatus
 from pathlib import Path
-from signal import SIGINT, SIG_IGN, signal
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+# The worker is started with -I in the Colab CLI interpreter.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from oncolab.diagnostics import outcome
+from oncolab.duration import format_duration
+
+ALLOCATION_FAILED = 10
+
 API = "https://colab.research.google.com/tun/m"
 LOGIN = "No usable Colab credentials. Run 'colab sessions' in a terminal to sign in."
+PROXY_SETTINGS = "Check HTTPS_PROXY, ALL_PROXY, and your proxy credentials."
+
+
+# The worker runs as a standalone script in the Colab CLI environment.
+# Only this worker writes to the private release diagnostic descriptor.
+# Leave 1 and 2 for interpreter and unhandled failures.
+STOP_INVALID, STOP_AUTH, STOP_UNCONFIRMED = 20, 21, 24
+STOP_DETAILS = {
+    STOP_INVALID: "Invalid release request",
+    STOP_AUTH: "Could not load Colab credentials",
+    STOP_UNCONFIRMED: "Release was not confirmed",
+}
 
 
 class Failure(Exception):
-    def __init__(self, message, *, retry=False, delay=0, uncertain=False, detail=None, retry_after_hint=False):
+    def __init__(self, message, *, retry=False, delay=0, uncertain=False, detail=None, retry_after_hint=False,
+                 refresh_before_stop=False):
         super().__init__(message)
         self.retry = retry
         self.delay = delay
         self.uncertain = uncertain
         self.detail = detail or message
         self.retry_after_hint = retry_after_hint
+        self.refresh_before_stop = refresh_before_stop
+
+
+class EndpointGone(Failure):
+    """The release endpoint reported that the VM is already absent."""
 
 
 def emit(**event):
@@ -59,27 +92,55 @@ def identity_unavailable():
                    detail="sign-in service unavailable")
 
 
+def connection_cause(exc):
+    from urllib3.exceptions import MaxRetryError, ProxyError
+
+    cause = exc.args[0] if exc.args else None
+    if isinstance(cause, MaxRetryError):
+        cause = cause.reason
+    return cause.original_error if isinstance(cause, ProxyError) else cause
+
+
+def proxy_failure(exc, *, uncertain=False):
+    from requests.exceptions import ProxyError, Timeout
+    from urllib3.exceptions import NewConnectionError, TimeoutError as UrllibTimeout
+
+    if not isinstance(exc, ProxyError):
+        # Google Auth's TransportError wraps the Requests exception.
+        exc = exc.__cause__ or (exc.args[0] if exc.args else None)
+    if not isinstance(exc, ProxyError):
+        return None
+    if getattr(exc.response, "status_code", None) == 407:
+        return Failure(f"HTTP 407 Proxy Authentication Required. {PROXY_SETTINGS}")
+    cause = connection_cause(exc)
+    # CONNECT refusals can arrive as a plain OSError without a response.
+    # Retry only when the transport identifies a temporary failure.
+    retry = isinstance(cause, (Timeout, UrllibTimeout, TimeoutError, ConnectionError))
+    return Failure(f"Connection to the network proxy failed. {PROXY_SETTINGS}", retry=retry,
+                   uncertain=uncertain and not isinstance(cause, NewConnectionError), detail="network proxy error")
+
+
 def credential_session(auth, authorized_session, refresh_error=(), transport_error=()):
-    temporary_failure = False
+    refresh_failure = None
 
     def need_login(*args, **kwargs):
-        raise identity_unavailable() if temporary_failure else Failure(LOGIN)
+        raise refresh_failure or Failure(LOGIN)
 
     # Colab catches failures refreshing expired cached credentials before
-    # calling its login flow. Preserve a transient failure, without asking
+    # calling its login flow. Preserve the cause, without asking
     # for input or rewriting its credential/keyring implementation.
     credential_type = getattr(auth, "Credentials", None)
     refresh = getattr(credential_type, "refresh", None)
 
     def observe_refresh(credentials, request):
-        nonlocal temporary_failure
+        nonlocal refresh_failure
         try:
             return refresh(credentials, request)
         except refresh_error as exc:
-            temporary_failure = exc.retryable
+            refresh_failure = identity_unavailable() if exc.retryable else None
             raise
-        except transport_error:
-            temporary_failure = True
+        except transport_error as exc:
+            refresh_failure = proxy_failure(exc) or identity_unavailable()
             raise
 
     original = auth._run_remote_flow
@@ -91,6 +152,22 @@ def credential_session(auth, authorized_session, refresh_error=(), transport_err
         # Lookup GETs can refresh and resend authentication just as colab
         # does. A write must never be implicitly replayed by the library.
         return session, authorized_session(session.credentials, max_refresh_attempts=0)
+    except Failure:
+        raise
+    except Exception as exc:
+        if isinstance(exc, transport_error) and (failure := proxy_failure(exc)):
+            raise failure from None
+        # Auth exceptions may contain credential material. Only use typed fields.
+        detail = type(exc).__name__
+        if isinstance(exc, json.JSONDecodeError):
+            detail += f" at line {exc.lineno}, column {exc.colno}"
+        elif isinstance(exc, UnicodeDecodeError):
+            detail += f" at byte {exc.start}"
+        elif isinstance(exc, OSError) and isinstance(exc.errno, int) and exc.errno in errno.errorcode:
+            detail += f": [Errno {exc.errno}] {os.strerror(exc.errno)}"
+        failure = Failure(f"Colab CLI authentication: {detail}. "
+                          "Run 'colab sessions' for the Colab CLI diagnostic.")
+        raise failure.with_traceback(exc.__traceback__) from None
     finally:
         auth._run_remote_flow = original
         if refresh is not None:
@@ -117,7 +194,9 @@ class Allocation:
 
     def request(self, method, path, *, params=None, token=None, timeout=None):
         from google.auth.exceptions import RefreshError, TransportError
-        from requests.exceptions import ChunkedEncodingError, ConnectionError, ProxyError, SSLError, Timeout
+        from requests.exceptions import (ChunkedEncodingError, ConnectTimeout, ConnectionError,
+                                         ContentDecodingError, ProxyError, SSLError, Timeout)
+        from urllib3.exceptions import NewConnectionError, ReadTimeoutError
 
         timeout = self.request_timeout if timeout is None else timeout
         headers = {"Accept": "application/json", "X-Colab-Client-Agent": "colab-cli"}
@@ -129,44 +208,56 @@ class Allocation:
                                             timeout=(min(4, timeout), timeout), max_allowed_time=timeout,
                                             allow_redirects=False)
         except RefreshError as exc:
-            if exc.retryable:
-                failure = identity_unavailable()
-                failure.uncertain = method == "POST"
-                raise failure from None
-            raise Failure(LOGIN, uncertain=method == "POST") from None
+            # Automatic after-response refresh is disabled for POST. A
+            # credential failure here happened before the write was sent.
+            raise (identity_unavailable() if exc.retryable else Failure(LOGIN)) from None
+        except TransportError as exc:
+            raise (proxy_failure(exc) or
+                   Failure("Could not reach Google Colab", retry=True, detail="network error")) from None
+        except ConnectTimeout:
+            raise Failure("Colab connection timed out", retry=True, detail="connection timed out") from None
         except SSLError:
-            raise Failure("Could not establish secure TLS with Colab; check the trusted certificates.",
+            raise Failure("TLS connection to Colab failed", uncertain=method == "POST") from None
+        except (ChunkedEncodingError, ContentDecodingError) as exc:
+            raise Failure(f"Colab response transfer failed ({type(exc).__name__})", retry=True,
                           uncertain=method == "POST") from None
-        except (Timeout, ConnectionError, TransportError, ChunkedEncodingError) as exc:
-            if isinstance(exc, ProxyError) and "407" in str(exc):
-                raise Failure("Your network proxy requires authentication; check its configuration.") from None
-            message = "Colab request timed out" if isinstance(exc, Timeout) else "Could not reach Google Colab"
-            raise Failure(message, retry=True, uncertain=method == "POST",
-                          detail="time out" if isinstance(exc, Timeout) else "network error") from None
+        except ProxyError as exc:
+            raise proxy_failure(exc, uncertain=method == "POST") from None
+        except (Timeout, ConnectionError) as exc:
+            cause = connection_cause(exc)
+            timed_out = isinstance(exc, Timeout) or isinstance(cause, ReadTimeoutError)
+            raise Failure("Colab request timed out" if timed_out else "Could not reach Google Colab",
+                          retry=True, uncertain=method == "POST" and not isinstance(cause, NewConnectionError),
+                          detail="request timed out" if timed_out else "network error") from None
         code = response.status_code
+        if code == 407:
+            raise Failure(f"HTTP 407 Proxy Authentication Required. {PROXY_SETTINGS}")
         if not 200 <= code < 300:
-            reason = {400: "invalid request or accelerator not available to this account",
-                      401: LOGIN, 403: "Access denied; check the signed-in account",
-                      412: "Allocation refused (session, usage or capacity limit); check 'colab sessions'",
-                      429: "Colab is rate limiting requests", 502: "Colab gateway error",
-                      503: "Colab service unavailable", 504: "Colab gateway timed out"}.get(code, "unexpected response")
-            if code == 400 and path == "/assign" and self.params["variant"] != "DEFAULT":
-                reason = f"Colab rejected {self.params['accelerator']}; try another accelerator or omit --gpu/--tpu"
-            retry_details = {502: "502 gateway error", 503: "503 unavailable", 504: "504 gateway timeout"}
+            release_request = path.startswith("/unassign/")
+            if release_request and code in (404, 410):
+                raise EndpointGone(f"HTTP {code}")
+            try:
+                status = f"HTTP {code} {HTTPStatus(code).phrase}"
+            except ValueError:
+                status = f"HTTP {code}"
+            retry_details = {500: "500 server error", 502: "502 gateway error", 503: "503 unavailable", 504: "504 gateway timeout"}
             delay = retry_after(response.headers.get("Retry-After", ""))
             if path == "/assign" and delay and (code in retry_details or code == 429):
                 self.reconcile_after = max(self.reconcile_after, monotonic() + delay)
             if not math.isfinite(delay):
-                raise Failure(f"HTTP {code}: {reason}; server holdoff is too large to schedule",
+                raise Failure(f"{status}; server holdoff is too large to schedule",
                               uncertain=method == "POST" and code >= 500)
             show_holdoff = code == 429 or delay > 120
-            if show_holdoff and not delay:
-                reason += "; wait before trying again"
             # Respect a long server holdoff without making a normal command
             # wait for hours, and never start another request before it ends.
-            raise Failure(f"HTTP {code}: {reason}", retry=code in retry_details,
+            # An explicit throttling response refuses this stop; it is not
+            # an ambiguous write failure. Retry only inside the release deadline.
+            reconciling = method == "GET" and path == "/assign" and self.uncertain
+            can_retry = code in retry_details or (code == 429 and (release_request or reconciling))
+            raise Failure(status, retry=can_retry,
                           delay=delay, retry_after_hint=show_holdoff and bool(delay),
-                          uncertain=method == "POST" and code >= 500, detail=retry_details.get(code))
+                          uncertain=method == "POST" and code >= 500, detail=retry_details.get(code),
+                          refresh_before_stop=code == 401 and method == "POST" and release_request)
         raw = response.text.removeprefix(")]}'\n")
         try:
             data = json.loads(raw) if raw.strip() else {}
@@ -194,12 +285,13 @@ class Allocation:
         token = data.get("token")
         if not isinstance(token, str) or not token:
             raise Failure("Google Colab did not return an allocation token")
-        previous = self.uncertain
+        # A fresh token authorizes another POST for this same notebook.
+        previously_uncertain = self.uncertain
         self.uncertain = True
         try:
             data = self.request("POST", "/assign", params=self.params, token=token)
         except Failure as exc:
-            self.uncertain = previous or exc.uncertain
+            self.uncertain = previously_uncertain or exc.uncertain
             raise
         endpoint = data.get("endpoint")
         if not isinstance(endpoint, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", endpoint):
@@ -224,6 +316,8 @@ class Allocation:
                 if not exc.retry or (attempts and (number >= attempts or exc.delay > 120)):
                     raise
                 delay = max(exc.delay, min(120, backoff * 2 ** min(number - 1, 16)))
+                if not delay:
+                    continue
                 emit(label="Waiting to retry…", prefix=prefix, detail=exc.detail, deadline=monotonic() + delay)
                 # Keep each platform sleep well within its system time range.
                 while delay > 3600:
@@ -234,34 +328,91 @@ class Allocation:
     def cleanup(self):
         if not self.endpoint and not self.uncertain:
             return
+        if self.endpoint:
+            return self.stop(self.endpoint)
         emit(label="Checking Colab VM…", detail="checking whether allocation completed")
+        # Reconcile only part of the deadline, reserving the rest for
+        # stopping an exact VM.
+        deadline = monotonic() + 10
+        while (remaining := deadline - 5.5 - monotonic()) > 0:
+            holdoff = self.reconcile_after - monotonic()
+            if holdoff >= remaining:
+                break
+            if holdoff > 0:
+                sleep(holdoff)
+                continue
+            try:
+                self.lookup(timeout=min(1.5, remaining))
+            except Failure:
+                pass
+            if self.endpoint:
+                break
+            sleep(max(0, min(.45, deadline - 5.5 - monotonic())))
         if not self.endpoint:
-            # Allow late allocation to become visible, then reserve time
-            # for both release calls inside the supervisor's 11-second grace.
-            deadline = monotonic() + 5.5
-            while (remaining := deadline - monotonic()) > 0:
-                holdoff = self.reconcile_after - monotonic()
-                if holdoff >= remaining:
+            return "Colab did not confirm a VM ID; no identified VM could be stopped."
+        self.stop(self.endpoint, timeout=max(0, deadline - monotonic()))
+
+    def refresh_credentials(self, timeout):
+        from google.auth.exceptions import RefreshError, TransportError
+        from google.auth.transport.requests import Request
+        from requests import Session
+
+        deadline = monotonic() + timeout
+        with Session() as session:
+            transport = Request(session)
+
+            def request(url, method="GET", body=None, headers=None, timeout=120, **kwargs):
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise TransportError("Colab credential refresh deadline elapsed")
+                return transport(url, method, body, headers, min(timeout, remaining), **kwargs)
+
+            try:
+                # The read and write sessions share this credential object.
+                # Never reopen the login flow or select a different account.
+                self.session.credentials.refresh(request)
+            except (RefreshError, TransportError):
+                return False
+        return True
+
+    def stop(self, endpoint, *, timeout=10):
+        """Release this endpoint using the same token exchange as colab stop."""
+        deadline = monotonic() + timeout
+        path = "/unassign/" + endpoint
+        for attempt in range(2):
+            if (remaining := deadline - monotonic()) <= 0:
+                break
+            try:
+                token = self.request("GET", path, timeout=min(3, remaining)).get("token")
+                if not isinstance(token, str) or not token:
+                    raise Failure("Colab did not return a release token")
+                if (remaining := deadline - monotonic()) <= 0:
                     break
-                if holdoff > 0:
-                    sleep(holdoff)
-                    continue
-                try:
-                    self.lookup(timeout=min(1.5, remaining))
-                except Failure:
-                    pass
-                if self.endpoint:
-                    break
-                sleep(max(0, min(.45, deadline - monotonic())))
-        if not self.endpoint:
-            emit(error="Could not confirm allocation; check 'colab sessions'.", unconfirmed=True)
-            return
-        path = "/unassign/" + self.endpoint
-        release = self.request("GET", path, timeout=2)
-        token = release.get("token")
-        if not isinstance(token, str) or not token:
-            raise Failure("Google Colab did not return a release token")
-        self.request("POST", path, token=token, timeout=2)
+                self.request("POST", path, token=token, timeout=min(3, remaining))
+                return
+            except EndpointGone:
+                return
+            except Failure as exc:
+                if attempt or exc.uncertain or not (exc.retry or exc.refresh_before_stop):
+                    raise
+                delay = exc.delay if exc.refresh_before_stop else max(.25, exc.delay)
+                if delay >= deadline - monotonic():
+                    raise
+                if delay:
+                    sleep(delay)
+                if exc.refresh_before_stop:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0 or not self.refresh_credentials(min(3, remaining)):
+                        raise
+        raise Failure("Colab release request timed out")
+
+
+def valid_endpoint(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value)
+
+
+def check_vm(endpoint):
+    return f"Check whether VM {endpoint!r} is still active in Colab."
 
 
 def save_session(store, name, result, allocation):
@@ -286,53 +437,104 @@ def save_session(store, name, result, allocation):
     pending.replace(store)
 
 
-def debug_error(exc, debug):
-    if debug:
-        from traceback import extract_tb
-        # No exception repr, request URL, response body or frame locals.
-        emit(debug=type(exc).__name__)
-        for frame in extract_tb(exc.__traceback__):
-            emit(debug=f"  {Path(frame.filename).name}:{frame.lineno} in {frame.name}")
-
-
-def main():
-    store, name, accelerator, variant, high_mem, attempts, debug, timeout, backoff = sys.argv[1:]
-    backend = None
-    status = 1
+def stop_owned_vm(endpoint, diagnostic=None):
+    release_deadline = monotonic() + 13
+    auth_deadline = release_deadline - 10
+    status = STOP_AUTH
     try:
+        while True:
+            try:
+                session, writer = connect()
+                break
+            except Failure as exc:
+                delay = max(.25, exc.delay)
+                if not exc.retry or delay >= auth_deadline - monotonic():
+                    raise
+                sleep(delay)
+                if monotonic() >= auth_deadline:
+                    raise
+        status = STOP_UNCONFIRMED
+        backend = Allocation(session, "NONE", "DEFAULT", False, write_session=writer)
+        backend.stop(endpoint, timeout=min(10, max(0, release_deadline - monotonic())))
+    except Failure as exc:
+        if diagnostic is not None:
+            print(exc, file=diagnostic)
+        return status
+    except (OSError, ValueError):
+        return status
+    return 0
+
+
+def main(diagnostic=None):
+    if len(sys.argv) == 4 and sys.argv[1] == "--stop":
+        endpoint, fd = sys.argv[2:]
+        if not valid_endpoint(endpoint):
+            return STOP_INVALID
+        with os.fdopen(int(fd), "w") as report:
+            os.set_inheritable(report.fileno(), False)
+            return stop_owned_vm(endpoint, report)
+    store, name, accelerator, variant, high_mem, attempts, debug, timeout, backoff = sys.argv[1:10]
+    use_color = sys.argv[10:] == ["1"]
+    backend = None
+    status = ALLOCATION_FAILED
+    label = "VM creation failed"
+    message = uncertain = None
+    details = []
+    def debug_error(exc):
+        if debug == "1":
+            from traceback import extract_tb
+            details.append(type(exc).__name__)
+            details.extend(f"  {Path(frame.filename).name}:{frame.lineno} in {frame.name}" for frame in extract_tb(exc.__traceback__))
+    try:
+        backend = Allocation(None, accelerator, variant, high_mem == "1", float(timeout), authenticate=connect)
+        result = backend.run(int(attempts), float(backoff))
+        label = "Could not save Colab session"
         try:
-            backend = Allocation(None, accelerator, variant, high_mem == "1", float(timeout),
-                                 authenticate=connect)
-            result = backend.run(int(attempts), float(backoff))
             save_session(store, name, result, backend)
+        except OSError as exc:
+            message = str(exc)
+        else:
             status = 0
-        finally:
-            # Stop taking SIGINT before reporting an error, not after it.
-            # Otherwise a cancellation during error reporting can bypass
-            # reconciliation of a POST whose result is still uncertain.
-            signal(SIGINT, SIG_IGN)
     except KeyboardInterrupt:
         status = 130
     except Failure as exc:
-        if exc.retry_after_hint:
-            emit(error=str(exc), retry_after=exc.delay)
-        else:
-            emit(error=str(exc))
-        debug_error(exc, debug == "1")
+        message = str(exc)
+        if exc.retry_after_hint and 0 < exc.delay < math.inf:
+            message += f"; retry after {format_duration(exc.delay, round_up=True)}"
+        debug_error(exc)
     except Exception as exc:
-        emit(error="Unexpected error while creating a Colab VM. Use --debug for details.")
-        debug_error(exc, debug == "1")
+        message = "Unexpected internal error. Use --debug for details."
+        debug_error(exc)
     finally:
-        if backend and status != 0:
+        if backend and status and not os.path.isfile(store):
+            # Until handoff only this worker knows the allocation. Its parent
+            # enforces the stop deadline even if Ctrl+C arrives during cleanup.
+            previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
             try:
-                backend.cleanup()
+                uncertain = backend.cleanup()
             except Exception as exc:
-                emit(error=f"Could not verify release of VM {backend.endpoint!r}; check 'colab sessions'.", unconfirmed=True)
-                debug_error(exc, debug == "1")
+                uncertain = check_vm(backend.endpoint) if backend.endpoint else "Colab did not confirm a VM ID."
+                if isinstance(exc, Failure):
+                    uncertain += f" {exc}"
+                debug_error(exc)
             finally:
-                Path(store).unlink(missing_ok=True)
+                signal.signal(signal.SIGINT, previous)
+        if uncertain and backend.endpoint:
+            details.insert(0, outcome("VM release unconfirmed", uncertain, color=use_color, terminal=use_color))
+        elif message and uncertain:
+            label, message = "VM creation unconfirmed", f"{message.rstrip('.')}. {uncertain}"
+        elif uncertain:
+            label, message = "VM status unconfirmed", uncertain
+        if message:
+            print(outcome(label, message, color=use_color, terminal=use_color), file=diagnostic or sys.stderr)
+        for line in details:
+            print(line, file=diagnostic or sys.stderr)
     return status
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # The Colab libraries can write arbitrary HTTP and credential diagnostics.
+    # Only the worker's own user-facing messages belong on the CLI's stderr.
+    with os.fdopen(os.dup(2), "w") as diagnostic, open(os.devnull, "wb") as quiet:
+        os.dup2(quiet.fileno(), 2)
+        sys.exit(main(diagnostic))

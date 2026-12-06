@@ -1,16 +1,30 @@
-import subprocess as sp
+"""Render progress from events supplied by the running operation.
+
+Live rows, elapsed times, and retained summaries belong here. Progress
+must not decide whether a command ran or whether a VM was released.
+"""
+
+import asyncio
+import os
 import sys
+import termios
+from contextlib import suppress
+from itertools import islice
+from time import monotonic
+
+from wcwidth import clip, width, wrap
 
 from .duration import format_duration
+from .standard import STANDARD_SETUP
+from .terminal import TerminalOutput
 
 ALLOCATING = "Creating Colab VM…"
 CHECKING_LOGIN = "Checking Colab sign-in…"
 WAITING = "Waiting to retry…"
 CONNECTING = "Connecting via SSH…"
-STARTING_RUNNER = "Preparing remote command…"
 SETTING_UP = "Setting up…"
+STARTING_SETUP = "Starting remote setup…"
 COPYING = "Copying files…"
-DRIVE_PREPARATION = ("Preparing FUSE…", "Preparing rclone…", "Starting Drive mounts…")
 
 
 def display_label(label):
@@ -18,28 +32,37 @@ def display_label(label):
                    for char in label)
 
 
-def preparation_labels(plan, has_copy=False):
-    labels = [ALLOCATING, CHECKING_LOGIN, WAITING, CONNECTING, STARTING_RUNNER, SETTING_UP]
+def preparation_labels(plan, has_copy=False, volumes=None):
+    labels = [ALLOCATING, CHECKING_LOGIN, WAITING, CONNECTING, SETTING_UP, "  " + STARTING_SETUP,
+              "  Receiving setup environment…", "  Receiving command data…"]
     if has_copy:
         labels.append("  " + COPYING)
     setup = plan.get("setup", {})
     labels.extend("  " + display_label(step["description"]) for step in setup.values())
     if mounts := plan.get("mounts"):
-        labels.extend("  " + label for label in (*DRIVE_PREPARATION, "Receiving Drive config…"))
+        labels.append("Reading Drive configuration…")
+        labels.extend("  " + label for label, _ in STANDARD_SETUP.values())
+        labels.extend(("  Starting Drive mounts…", "  Receiving Drive config…", "  Removing temporary Drive config…"))
         claimed = {step.get("mount") for step in setup.values()}
         labels.extend(display_label(f"  Mounting {name.removeprefix('mounts.')}…") for name in mounts if name not in claimed)
+    for name, volume in (volumes or {}).items():
+        labels.extend((display_label(f"Starting local NFS export {name}…"),
+                       display_label(f"  Connecting NFS export for {volume['target']}…")))
     return labels
 
 
 class SetupTimeline:
     """Track readiness through the actual graph, not job duration estimates."""
 
-    def __init__(self):
+    def __init__(self, local_start=None):
+        self.local_start = local_start
+        self.local_end = self.plan_ready = None
         self.started = self.finished = None
         self.status = None
         self.jobs = {}
         self.starts = {}
         self.ends = {}
+        self.ready_at = {}
 
     def event(self, kind, *fields):
         if kind == "setup-start":
@@ -53,423 +76,281 @@ class SetupTimeline:
         elif kind == "setup-done":
             key, ended, status = fields
             self.ends[key] = (ended, status)
+            if status == 0:
+                self.ready_at[key] = ended
+        elif kind == "service-exit":
+            key, ended, status = fields
+            if key in self.ready_at:
+                self.ends[key] = (ended, status)
         elif kind == "setup-finish":
             self.finished, self.status = fields
         else:
             raise ValueError("Invalid setup progress event")
 
     def candidates(self):
-        if any(status for _, status in self.ends.values()):
-            return set()  # No completed job can belong to a successful setup.
         def blockers(keys):
             # An unfinished prerequisite necessarily becomes ready no earlier
             # than the observed completed ones. At a resolved join, the last
             # successful prerequisite determines readiness.
             outstanding = [key for key in keys if key not in self.ends]
-            if outstanding:
+            if outstanding or not keys:
                 return outstanding
-            success = [key for key in keys if self.ends[key][1] == 0]
-            return [max(success, key=lambda key: self.ends[key][0])] if success else []
+            return [max(keys, key=lambda key: self.ready_at.get(key, self.ends[key][0]))]
 
-        keep = set()
-        todo = blockers(self.jobs)
+        failures = [key for key, (_, status) in self.ends.items() if status]
+        todo = failures or blockers(self.jobs)
         visited = set()
         while todo:
             key = todo.pop()
             if key in visited:
                 continue
             visited.add(key)
-            if key in self.ends and self.ends[key][1] == 0:
-                keep.add(key)
             todo.extend(blockers(self.jobs[key][1]))
-        return keep
+        return {key for key in visited if key in self.ends and self.ends[key][1] is not None}
 
-    def rows(self, timings):
-        if self.started is None:
+    def rows(self, timings, offset=0):
+        if self.started is None and self.local_start is None:
             return []
-        if self.finished is not None and (not timings or self.status != 0):
+        if self.finished is not None and (not timings or self.status is None):
             return []
-        rows = [(0, "Setting up…", self.started, self.finished)]
+        if self.local_start is None:
+            rows = [(0, SETTING_UP, self.started + offset,
+                     self.finished + offset if self.finished is not None else None, self.status)]
+        else:
+            rows = [(0, SETTING_UP, self.local_start, self.local_end, self.status)]
         keep = self.candidates() if timings else set()
-        jobs = [key for key in self.starts if key in keep or key not in self.ends]
+        jobs = [key for key in self.starts if key in keep or self.finished is None and key not in self.ends]
         for key in jobs:
             label, _ = self.jobs[key]
             if label:
-                rows.append((2, label, self.starts[key], self.ends[key][0] if key in self.ends else None))
+                ended, status = self.ends.get(key, (None, None))
+                if key == "plan" and self.local_start is not None:
+                    rows.append((2, label, self.local_start, self.plan_ready, status))
+                else:
+                    rows.append((2, label, self.starts[key] + offset,
+                                 ended + offset if ended is not None else None, status))
+        if self.local_start is not None and self.started is None and (self.local_end is None or self.status):
+            rows.append((2, STARTING_SETUP, self.local_start, self.local_end, self.status))
         return rows
 
 
-def completed_steps(rows, labels, color):
-    """Write the retained transcript apart from both live UI and stdout."""
-    import os
-    import termios
-    from contextlib import suppress
+def styled(value, code, color):
+    return f"\x1b[{code}m{value}\x1b[0m" if color and value else value
 
-    try:
-        from prompt_toolkit.utils import get_cwidth
-    except ImportError:  # A noninteractive VM does not need prompt_toolkit.
-        from unicodedata import combining, east_asian_width
 
-        def get_cwidth(value):
-            return sum((2 if east_asian_width(char) in "WF" else 1)
-                       for char in value if not combining(char))
+def format_row(row, label_width, columns, now, color, height=1):
+    indent, source, started, ended, status = row
+    label = source() if callable(source) else source
+    waiting = label == WAITING
+    timer = format_duration((now if ended is None else ended) - started).rjust(6)
+    available = max(1, columns - indent - len(timer) - 5)
+    if width(label) > available:
+        label = clip(label, 0, available - 1).rstrip() + "…"
+    padding = " " * max(0, min(available, label_width - indent) - width(label))
+    if ended is None:
+        frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+        mark = frames[int(now * 10) % len(frames)]
+    else:
+        mark = styled("✗" if status else "✓", 31 if status else 32, color)
+    line = " " * indent + mark + " " + styled(label, 2, color) + padding + "  " + styled(timer, 36, color)
+    if callable(source):
+        prefix, detail = source.details()
+        extra = styled(display_label(prefix), 2, color) + styled(display_label(detail), 33 if waiting else 2, color)
+        if extra:
+            if width(line) + 2 + width(extra) < columns:
+                return [line + "  " + extra]
+            details = wrap(extra, max(1, columns - 1), break_on_hyphens=False)
+            return [*details[:height - 1], line]
+    return [line]
 
+
+def completed_rows(rows, labels, color):
     stream = sys.stderr
     if stream is None:
-        return
-    rows = [(indent, display_label(label), started, ended) for indent, label, started, ended in rows]
-    terminal = stream.isatty()
-    tty = terminal and os.environ.get("TERM", "dumb") != "dumb"
-    color = color and tty
-    width = max((get_cwidth(label) for label in labels), default=1)
-    try:
-        fd = stream.fileno()
-    except (AttributeError, OSError, ValueError):
-        fd = None
+        return b""
+    tty = stream.isatty() and os.environ.get("TERM", "dumb") != "dumb"
+    columns = sys.maxsize
     newline = "\n"
-    if terminal and fd is not None:
-        # Local OpenSSH puts a shared terminal in raw mode while the remote
-        # relay sends these rows back. Raw LF advances without returning to
-        # column zero; supply CR only if the terminal won't add it itself.
-        with suppress(OSError, termios.error):
+    if stream.isatty():
+        with suppress(OSError, ValueError, termios.error):
+            fd = stream.fileno()
             flags = termios.tcgetattr(fd)[1]
             if not (flags & termios.OPOST and flags & termios.ONLCR):
                 newline = "\r\n"
-    with suppress(OSError, ValueError, sp.TimeoutExpired):
-        lines = bytearray()
-        for indent, label, started, ended in rows:
-            duration = format_duration(ended - started)
-            padding = width - indent - get_cwidth(label)
             if tty:
-                columns = os.get_terminal_size(stream.fileno()).columns
-                available = max(1, columns - indent - 3 - 2 - max(6, len(duration)))
-                if get_cwidth(label) > available:
-                    prefix = ""
-                    for char in label:
-                        if get_cwidth(prefix) + get_cwidth(char) >= available:
-                            break
-                        prefix += char
-                    label = prefix + "…"
-                padding = min(padding, available - get_cwidth(label))
-            mark = "\x1b[32m✓\x1b[0m" if color else "✓"
-            timer = f"{duration:>6}"
-            if color:
-                label = f"\x1b[2m{label}\x1b[0m"
-                timer = f"\x1b[36m{timer}\x1b[0m"
-            line = f"{' ' * indent}{mark} {label}{' ' * max(0, padding)}  {timer}{newline}"
-            if fd is None:
-                stream.write(line)
-                stream.flush()
-                continue
-            lines.extend(line.encode("utf-8"))
-        if lines:
-            # Any diagnostic sink can stop draining. Bound the write
-            # without changing the caller's shared file descriptor flags
-            # or buffering data Python would retry at process shutdown.
-            sp.run(["/bin/cat"], input=bytes(lines), stdout=fd, stderr=sp.DEVNULL, timeout=.2)
+                columns = os.get_terminal_size(fd).columns or 80
+    label_width = max(map(width, labels), default=1)
+    return "".join(line + newline for row in rows
+                   for line in format_row(row, label_width, columns, 0, color and tty)).encode()
 
 
-def setup_summary_socket(path):
-    """A separate SSH stream keeps retained rows off the command's PTY."""
-    import json
-    import os
-    import socket
-    from contextlib import suppress
+class LiveDisplay:
+    """Render preparation progress and clear it when its scope exits."""
 
-    listener = None
-    bound = False
+    def __init__(self, output, labels, color):
+        self.output = output
+        self.labels = labels
+        self.color = color
+        self.label_width = max(map(width, labels), default=1)
+        self.rows = []
+        self.timer = None
+        self.paused = False
+        self.setting_up = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        await self.stop(closing=True)
+
+    async def stop(self, *, closing=False):
+        self.rows = []
+        self.pause()
+        if closing:
+            await self.output.finish_status()
+        else:
+            await self.output.clear()
+
+    def schedule(self, delay=0):
+        if self.timer:
+            self.timer.cancel()
+        if (self.output.fd is not None and not self.paused
+                and (self.setting_up or not self.output.line_open or self.output.deferred)):
+            self.timer = asyncio.get_running_loop().call_later(delay, self.draw)
+
+    def draw(self):
+        self.timer = None
+        if self.output.fd is None:
+            return
+        if self.setting_up and self.output.line_open:
+            # After authentication, setup can start progress on a fresh line.
+            self.output.finish_startup_line()
+        if not self.output.ready_for_status():
+            self.schedule(.1)
+            return
+        try:
+            columns, height = os.get_terminal_size(self.output.fd)
+        except OSError:
+            return
+        columns, height = columns or 80, height or 24
+        now = monotonic()
+        visible = (line for row in self.rows for line in
+                   format_row(row, self.label_width, columns, now, self.color, height))
+        lines = [clip(line, 0, columns - 1) if width(line) >= columns else line
+                 for line in islice(visible, height)]
+        self.output.draw_status(lines, columns)
+        if lines or self.output.height or self.output.pending:
+            self.schedule(.1)
+
+    def pause(self):
+        self.paused = True
+        if self.timer:
+            self.timer.cancel()
+            self.timer = None
+
+    def resume(self, *, after_line=False):
+        self.paused = False
+        if self.rows:
+            self.schedule(.1 if after_line else 0)
+
+    async def retain(self, rows):
+        await self.output.report_in_order(lambda: completed_rows(rows, self.labels, self.color))
+
+    def show(self, label):
+        if self.output.fd is None:
+            return
+        self.label_width = max(self.label_width, width(label() if callable(label) else label))
+        self.rows = [(0, label, monotonic(), None, None)]
+        self.schedule()
+
+    async def step(self, label, command):
+        self.show(label)
+        return await command()
+
+    def cleaning_up(self):
+        if self.rows and self.output.fd is not None:
+            self.output.finish_startup_line()
+            self.show("Cleaning up…")
+            self.resume()
+
+
+async def progress_async(work, live, color, *, labels=(), setup=False, timings=False, display=None):
+    if display is None:
+        async with TerminalOutput(live) as output, LiveDisplay(output, labels, color) as owned:
+            return await progress_async(work, live, color, setup=setup, timings=timings, display=owned)
+    if not setup:
+        return await work(display.step)
+
+    timeline = SetupTimeline() if live or timings else None
+    clock_offset = float("inf")
+    published = set()
+    finished = False
+
+    def setup_event(kind, *fields):
+        nonlocal clock_offset
+        received = monotonic()
+        if kind == "setup-finish":
+            timeline.local_end = received
+        elif kind == "setup-done" and fields[0] == "plan":
+            timeline.plan_ready = received
+        timeline.event(kind, *fields)
+        if not live or finished:
+            return
+        if kind == "setup-job":
+            if fields[1]:
+                display.label_width = max(display.label_width, 2 + width(display_label(fields[1])))
+        else:
+            when = fields[0] if kind in ("setup-start", "setup-finish") else fields[1]
+            clock_offset = min(clock_offset, received - when)
+            display.rows = timeline.rows(timings, clock_offset) or [
+                (0, SETTING_UP, timeline.local_start or received, None, None)]
+            display.schedule()
+
+    async def finish_display(*, handoff=False):
+        nonlocal finished
+        if handoff:
+            finished = True
+            display.output.finish_startup_line()
+            await display.stop()
+        if timings and timeline is not None and timeline.status is not None:
+            # A ready service may fail before handoff. Publish only new outcomes.
+            rows = [row for row in timeline.rows(True) if row not in published]
+            if rows:
+                published.update(rows)
+                await display.retain(rows)
+
+    def end_setup(status):
+        if timeline is not None and timeline.local_start is not None and timeline.finished is None:
+            timeline.status = status
+            timeline.finished = timeline.local_end = monotonic()
+
+    def begin_setup(when):
+        if timeline is not None:
+            timeline.local_start = when
+            if live:
+                display.setting_up = True
+                display.rows = timeline.rows(timings)
+                display.schedule()
+
+    async def run(_label, command):
+        return await command()
+
+    run.begin_setup = begin_setup
+    run.pause_display = display.pause
+    run.resume_display = lambda: display.resume(after_line=True)
+    run.finish_display = finish_display
+    run.end_setup = end_setup
+    if timeline is not None:
+        run.setup_event = setup_event
     try:
-        if path:
-            try:
-                listener = socket.socket(socket.AF_UNIX)
-                listener.bind(path)
-                bound = True
-                os.chmod(path, 0o600)
-                listener.listen(1)
-                listener.settimeout(1)
-            except OSError:
-                if listener is not None:
-                    listener.close()
-                listener = None
-
-        def send(rows):
-            if listener is not None:
-                with suppress(OSError):
-                    peer, _ = listener.accept()
-                    with peer:
-                        peer.settimeout(.5)
-                        peer.sendall(json.dumps(rows).encode() + b"\n")
-                        # The local writer acknowledges after rendering to
-                        # stderr. Do not release a command into a stale frame.
-                        peer.recv(1)
-
-        yield send if path else None
+        return await work(run)
+    except (Exception, KeyboardInterrupt) as exc:
+        end_setup(getattr(exc, "status", 1))
+        raise
     finally:
-        if listener is not None:
-            listener.close()
-        if bound:
-            with suppress(OSError):
-                os.unlink(path)
-
-
-def progress(work, live, color, *, capture=False, labels=(), timed=True, idle=None, takeover=None,
-             setup=False, timings=False, summary_path=None):
-    import asyncio
-    from contextlib import ExitStack, contextmanager
-    from inspect import iscoroutinefunction
-    from os import killpg
-    from signal import SIGKILL
-    from time import monotonic
-
-    # The remote runner receives this function and the duration formatter without their modules.
-    refresh_interval = 0.1
-    timeline = SetupTimeline() if setup else None
-    with ExitStack() as outer, ExitStack() as stack:
-        send_summary = outer.enter_context(contextmanager(setup_summary_socket)(summary_path)) if summary_path else None
-        bar = None
-        if live:
-            from prompt_toolkit.filters import Condition
-            from prompt_toolkit.layout import ConditionalContainer, Dimension, FormattedTextControl, HSplit, Window
-            from prompt_toolkit.utils import get_cwidth
-            from prompt_toolkit.formatted_text import to_formatted_text
-            from prompt_toolkit.input import create_pipe_input
-            from prompt_toolkit.output.vt100 import Vt100_Output
-            from prompt_toolkit.shortcuts import ProgressBar
-            from prompt_toolkit.shortcuts.progress_bar import Formatter, ProgressBarCounter, SpinningWheel, Text
-            from prompt_toolkit.styles import Style
-
-            class Dots(SpinningWheel):
-                frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-
-                def format(self, progress_bar, progress, width):
-                    frame = self.frames[int(monotonic() / refresh_interval) % len(self.frames)]
-                    return [("class:spinning-wheel", frame)]
-
-            planned_width = max((get_cwidth(label) for label in labels), default=1)
-
-            def clipped(value, width):
-                if get_cwidth(value) <= width:
-                    return value
-                cells = 1
-                end = 0
-                for char in value:
-                    cells += get_cwidth(char)
-                    if cells > width:
-                        break
-                    end += 1
-                return value[:end] + "…" if width else ""
-
-            class ActiveLabel(Formatter):
-                def get_width(self, progress_bar):
-                    remaining = output.get_size().columns - 3
-                    if timed:
-                        remaining -= timer.get_width(progress_bar).preferred + 2
-                    return Dimension.exact(max(1, min(planned_width, remaining)))
-
-                def format(self, progress_bar, counter, width):
-                    value = "".join(t for _, t, *_ in to_formatted_text(counter.label))
-                    return [("class:label", clipped(value, width))]
-
-            class Timer(Formatter):
-                def __init__(self):
-                    self.width = 6
-
-                @staticmethod
-                def value(counter):
-                    ended = getattr(counter, "ended", None)
-                    return format_duration((monotonic() if ended is None else ended) - counter.started)
-
-                def get_width(self, progress_bar):
-                    self.width = max([self.width, *(len(self.value(c)) for c in progress_bar.counters)])
-                    return Dimension.exact(self.width)
-
-                def format(self, progress_bar, counter, width):
-                    return [("class:timer", self.value(counter).rjust(width))]
-
-            class SetupLabel(ActiveLabel):
-                def get_width(self, progress_bar):
-                    return Dimension.exact(super().get_width(progress_bar).preferred + 2)
-
-                def format(self, progress_bar, counter, width):
-                    indent = getattr(counter, "indent", 0)
-                    ended = getattr(counter, "ended", None)
-                    icon = [("class:check", "✓")] if ended is not None else Dots().format(progress_bar, counter, 1)
-                    return [("", " " * indent), *icon, ("", " "),
-                            *super().format(progress_bar, counter, max(0, width - 2 - indent))]
-
-            timer = Timer()
-            active_label = ActiveLabel()
-
-            def detail_parts(progress_bar):
-                for counter in progress_bar.counters:
-                    if parts := getattr(counter.label, "detail_parts", None):
-                        return parts()
-                    if detail := getattr(counter.label, "detail", None):
-                        return [("class:label", detail())]
-                return []
-
-            def detail_inline(progress_bar, detail):
-                remaining = (output.get_size().columns - 3 - 2
-                             - active_label.get_width(progress_bar).preferred
-                             - timer.get_width(progress_bar).preferred)
-                cells = sum(get_cwidth(value) for _, value in detail)
-                return cells and cells + 2 <= remaining
-
-            class Details(Formatter):
-                def get_width(self, progress_bar):
-                    if detail_inline(progress_bar, detail_parts(progress_bar)):
-                        return Dimension(min=0, weight=1)
-                    return Dimension.exact(0)
-
-                def format(self, progress_bar, counter, width):
-                    parts = detail_parts(progress_bar)
-                    return [("class:label", "  "), *parts] if width else []
-
-            class PreparationBar(ProgressBar):
-                @property
-                def app(self):
-                    return self._preparation_app
-
-                @app.setter
-                def app(self, application):
-                    # ProgressBar starts the renderer immediately after assigning
-                    # its app; set the interval before it starts the refresh task.
-                    application.refresh_interval = refresh_interval
-                    application.erase_when_done = True
-                    self._preparation_app = application
-                    if timed:
-                        # ProgressBar's built-in title has a fixed one-row height.
-                        # Add a separate wrapping window without touching the
-                        # column layout or the height of the progress rows.
-                        details = ConditionalContainer(
-                            Window(FormattedTextControl(self.wrapped_detail),
-                                   dont_extend_height=True, wrap_lines=True),
-                            filter=Condition(lambda: bool(self.wrapped_detail())),
-                        )
-                        application.layout.container = HSplit([details, application.layout.container])
-
-                def wrapped_detail(self):
-                    detail = detail_parts(self)
-                    if not detail or detail_inline(self, detail):
-                        return []
-                    width = max(1, output.get_size().columns - 1)
-                    spans = []
-                    cells = 0
-                    space = False
-                    for style, value in detail:
-                        for word in value.split(" "):
-                            if not word:
-                                space = True
-                                continue
-                            length = get_cwidth(word)
-                            if cells and space:
-                                if cells + 1 + length > width:
-                                    spans.append(("class:label", "\n"))
-                                    cells = 0
-                                else:
-                                    spans.append(("class:label", " "))
-                                    cells += 1
-                            spans.append((style, word))
-                            cells += length
-                            space = True
-                    # Window can wrap a single word longer than the terminal.
-                    return spans
-
-            keys = stack.enter_context(create_pipe_input())
-            output = Vt100_Output.from_pty(sys.stdout)
-            output.enable_cpr = False
-            bar = PreparationBar(
-                formatters=[*([SetupLabel()] if setup else [Dots(), Text(" "), active_label]),
-                            *([Text("  "), timer, Details()] if timed else [])],
-                style=Style.from_dict({"spinning-wheel": "ansigray", "label": "dim", "timer": "ansicyan",
-                                       "retry-reason": "ansiyellow", "check": "ansigreen"} if color else {}),
-                input=keys, output=output,
-            )
-            if idle:
-                # Avoid a blank first frame while the remote event loop
-                # schedules tasks, and a blank gap between task groups.
-                waiting = ProgressBarCounter(bar, None, idle, False, None)
-                waiting.started = monotonic()
-                bar.counters.append(waiting)
-            if takeover:
-                takeover()
-            stack.enter_context(bar)
-
-        def reserve(label):
-            if bar is not None:
-                nonlocal planned_width
-                width = get_cwidth(label if isinstance(label, str) else label())
-                planned_width = max(planned_width, width)
-
-        async def run(label, command, *, started_at=None):
-            reserve(label)
-            counter = None
-            if bar is not None and not setup:
-                # Publish the counter only after its monotonic timestamp is
-                # initialized; the renderer runs in its own thread.
-                counter = ProgressBarCounter(bar, None, label, not idle, None)
-                counter.started = monotonic() if started_at is None else started_at
-                if idle and bar.counters == [waiting]:
-                    bar.counters[:] = [counter]
-                else:
-                    bar.counters.append(counter)
-                bar.invalidate()
-            try:
-                if iscoroutinefunction(command):
-                    return await command()
-                if callable(command):
-                    return await asyncio.to_thread(command)
-                output = sp.PIPE if capture or live else None
-                proc = await asyncio.create_subprocess_exec(
-                    *command, stdin=sp.DEVNULL, stdout=output, stderr=output, start_new_session=True,
-                )
-                try:
-                    stdout, stderr = await proc.communicate()
-                except asyncio.CancelledError:
-                    try:
-                        killpg(proc.pid, SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    await proc.communicate()
-                    raise
-                return sp.CompletedProcess(command, proc.returncode, stdout, stderr)
-            finally:
-                if counter is not None:
-                    counter.done = True
-                    if idle:
-                        bar.counters[:] = [c for c in bar.counters if c is not counter] or [waiting]
-                    bar.invalidate()
-
-        def setup_event(kind, *fields):
-            timeline.event(kind, *fields)
-            if bar is not None:
-                if kind == "setup-finish":
-                    return  # The renderer is about to erase its last live frame.
-                if kind == "setup-job":
-                    if fields[1]:
-                        reserve("  " + display_label(fields[1]))
-                    return
-                counters = []
-                for indent, label, started, ended in timeline.rows(timings):
-                    counter = ProgressBarCounter(bar, None, label, False, None)
-                    counter.started, counter.ended, counter.indent = started, ended, indent
-                    counters.append(counter)
-                bar.counters[:] = counters
-                bar.invalidate()
-
-        run.reserve = reserve
-        if setup:
-            run.setup_event = setup_event
-        result = asyncio.run(work(run))
-        stack.close()
-        if timings and timeline is not None and timeline.status == 0:
-            rows = timeline.rows(True)
-            if send_summary is not None:
-                send_summary(rows)
-            else:
-                completed_steps(rows, labels, color)
-        return result
-
-
-def run_step(label, command, live, color, *, labels=(), timed=True, started_at=None):
-    return progress(lambda run: run(label, command, started_at=started_at), live, color, labels=labels, timed=timed)
+        try:
+            await finish_display()
+        finally:
+            display.setting_up = False
+            if not finished:
+                display.resume()
