@@ -60,7 +60,7 @@ if mode := os.environ.get("TEST_SSH_RETRY"):
     store = proxy[2]
     with log.open("a") as stream:
         print(store, file=stream)
-    if count < 2 and mode in {"transient", "unknown"}:
+    if count == 0 and mode in {"transient", "unknown"}:
         diagnosis = ("kex_exchange_identification: Connection closed by remote host"
                      if mode == "transient" else "redact me: token=secret-fixture")
         log_path.write_text(diagnosis)
@@ -320,10 +320,10 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", accept):
 
     async def test_ssh_retry_uses_status_and_same_vm(self):
         for mode, attempts, expected_calls, succeeded, message in (
-            ("transient", "0", 3, True, b""),
-            ("unknown", "0", 3, True, b""),
-            ("transient", "2", 2, False, b"kex_exchange_identification: Connection closed by remote host"),
-            ("auth", "2", 2, False, b'Load key "' + b"/long-path" * 60
+            ("transient", "0", 2, True, b""),
+            ("unknown", "0", 2, True, b""),
+            ("transient", "1", 1, False, b"kex_exchange_identification: Connection closed by remote host"),
+            ("auth", "4", 2, False, b'Load key "' + b"/long-path" * 60
              + b'/id_ed25519": invalid format\nroot@colab-runtime: Permission denied (publickey).'),
             ("proxy-auth", "2", 2, False, b""),
             ("proxy-renamed", "2", 2, False, b""),
@@ -419,7 +419,7 @@ with patch.object(asyncio.SelectorEventLoop, "sock_accept", accept):
                 self.assertIn("✓ Connecting via SSH…".encode(), result.stderr)
                 self.assertIn("✗ Starting remote setup…".encode(), result.stderr)
 
-    async def test_ctrl_c_during_unlimited_ssh_backoff_releases_vm(self):
+    async def test_ctrl_c_during_ssh_backoff_releases_vm(self):
         with self.launch_fixture() as (root, oncolab, env):
             released = root / "released"
             env.update(TEST_SSH_RETRY="unknown", TEST_SSH_FAILURE="1", COLAB_CLI_RETRY_BACKOFF="120",

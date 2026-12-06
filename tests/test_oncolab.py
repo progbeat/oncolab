@@ -227,7 +227,7 @@ mount = { source = "gdrive:b", target = "/mnt/b" }
                     plan(profile)
                 for unused in paths[:-1]:
                     unused.unlink()
-                self.assertEqual(plan(profile)[1], paths[-1])
+                self.assertEqual(plan(profile)[1], paths[-1].resolve())
                 with patch.dict(os.environ, {"RCLONE_CONFIG": str(root / "custom.conf")}):
                     self.assertEqual(plan(profile)[1], root / "custom.conf")
                     profile.write_text(mount + '[rclone]\nconfig = "override.conf"\n')

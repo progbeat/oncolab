@@ -24,9 +24,13 @@ when the remote command needs it and you trust the VM and its software.
 
 `--attempts N` sets separate attempt budgets for VM allocation and SSH
 connection to that VM. The default is four attempts each. Use `--attempts 1`
-to disable retries or `--attempts 0` to keep trying transient failures until
-you cancel. If Colab requests a delay longer than two minutes, a run with a
-finite budget stops. Wait the requested interval before starting again.
+to disable retries or `--attempts 0` to remove the configured limit. If Colab
+requests a delay longer than two minutes, a run with a finite budget stops.
+Wait the requested interval before starting again.
+
+OpenSSH uses status 255 for timeouts and permanent failures such as rejected
+keys. Oncolab allows one retry after status 255 and stops after the second
+such failure, including with `--attempts 0`.
 
 | Environment variable | Controls | Default |
 | --- | --- | --- |
@@ -34,7 +38,8 @@ finite budget stops. Wait the requested interval before starting again.
 | `COLAB_CLI_RETRY_BACKOFF` | Initial retry delay in seconds | 1 |
 | `COLAB_CLI_REQUEST_TIMEOUT` | Colab API request timeout in seconds | 120 |
 
-Oncolab retries while the setup plan and the command’s input are safe to send.
+Oncolab retries only before sending the setup plan, while the command’s input
+is safe to send.
 If SSH can prompt directly on the command’s terminal (for example, with stdout
 redirected), a failed attempt ends the launch. Load the key into `ssh-agent`
 to allow retries without a passphrase prompt. Check for side effects before
@@ -82,8 +87,10 @@ replacement in place.
 Exports last for the lifetime of the launcher. Writes are cached locally and
 may take time to reach the source directory. On orderly exit, oncolab waits
 for rclone's write queue to drain while rclone responds. An interruption or
-an unresponsive rclone can leave writes unconfirmed. Even after a VM-side
-`fsync`, verify important results in the local source directory.
+an unresponsive rclone can leave writes unconfirmed. Verify important results
+in the local source directory even if the command exits 0 or calls `fsync`.
+The previous recovery workflow that retained the cache or let you reconnect
+to the VM has been removed.
 
 ## Profiles
 

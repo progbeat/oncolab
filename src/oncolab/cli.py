@@ -800,7 +800,8 @@ def parse_args():
     hardware.add_argument("--tpu", metavar="MODEL",
                           help="Request a TPU: V5E1, V6E1 (subject to availability)")
     parser.add_argument("--attempts", type=int, metavar="N",
-                        help="Attempts per VM allocation and SSH connection (default 4; 0 until cancelled)")
+                        help="Attempt budgets for VM allocation and SSH (default 4, 0 removes the configured limit). "
+                             "SSH status 255 permits one retry at most.")
     parser.add_argument("--timings", action="store_true", help="Show preparation timings and the steps that delayed launch")
     parser.add_argument("--debug", action="store_true", help="Show more SSH and internal diagnostic details")
     parser.add_argument("--high-mem", action="store_true", help="Request a high-memory VM")
@@ -867,6 +868,7 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
     connection = AllocationLabel()
     wait = AllocationLabel()
     number = 0
+    ambiguous_failures = 0
     retain_failed_connect = False
     started = monotonic()
     timing_output = None
@@ -907,7 +909,10 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
                 record_connect_end(monotonic())
                 if attempted.is_set():
                     raise
-                if not exc.retry or (args.attempts and number >= args.attempts):
+                # OpenSSH uses 255 for both timeouts and permanent refusals.
+                if exc.status == 255:
+                    ambiguous_failures += 1
+                if not exc.retry or ambiguous_failures >= 2 or (args.attempts and number >= args.attempts):
                     await finish_connect(False)
                     await exc.report()
                     return exc.status

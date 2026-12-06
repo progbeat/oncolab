@@ -36,13 +36,22 @@ class InteractiveOutput(unittest.TestCase):
         wrapper = self.root / "ssh"
         wrapper.write_text(f"""#!{sys.executable}
 import os, sys
+from pathlib import Path
 args = sys.argv[1:]
+proxy = {self.proxy!r}
+if "-O" not in args:
+    attempts = Path({str(self.root / "ssh-attempts")!r})
+    if os.environ.get("TEST_INITIAL_SSH_TIMEOUT") and not attempts.exists():
+        args[:0] = ["-o", "ConnectTimeout=1"]
+        proxy = "sleep 5"
+    with attempts.open("a") as log:
+        print("attempt", file=log)
 if kex := os.environ.get("TEST_CLIENT_KEX"):
     args[:0] = ["-o", "KexAlgorithms=" + kex]
 
 def fixture(arg):
     if arg.startswith("ProxyCommand=") and arg != "ProxyCommand=false":
-        return "ProxyCommand=" + {self.proxy!r}
+        return "ProxyCommand=" + proxy
     if arg == "root@colab-runtime":
         return {(getpass.getuser() + '@colab-runtime')!r}
     return arg.replace("/dev/shm/oncolab-", "/tmp/oncolab-")
@@ -54,7 +63,7 @@ os.execv({ssh!r}, ["ssh", *map(fixture, args)])
         profile.write_text(f'workdir = "{self.root}"\n')
         self.env = dict(os.environ, HOME=directory, XDG_CONFIG_HOME=directory,
                         PATH=f"{self.root}:{os.environ['PATH']}", TERM="xterm-256color",
-                        LC_ALL="C", NO_COLOR="1", SSH_AUTH_SOCK="")
+                        LC_ALL="C", NO_COLOR="1", SSH_AUTH_SOCK="", COLAB_CLI_RETRY_BACKOFF="0")
         self.cli = [shutil.which("oncolab"), "--config", str(profile), "--attempts", "1"]
 
     @staticmethod
@@ -83,9 +92,29 @@ os.execv({ssh!r}, ["ssh", *map(fixture, args)])
         config = self.server.read_text().splitlines()
         self.server.write_text("\n".join("AuthorizedKeysFile none" if line.startswith("AuthorizedKeysFile ")
                                           else line for line in config) + "\n")
-        code, data = self.launch([], ["echo", "hello"])
+        released = self.root / "released"
+        self.env["TEST_RELEASE_MARKER"] = str(released)
+        code, data = self.launch(["--attempts", "0"], ["echo", "hello"])
         self.assertEqual(code, 255, data)
         self.assertIn(b"Permission denied (publickey)", data)
+        self.assertEqual((self.root / "ssh-attempts").read_text().splitlines(), ["attempt", "attempt"])
+        self.assertTrue(released.is_file())
+
+    def test_initial_ssh_timeout_can_retry(self):
+        self.env.update(TEST_INITIAL_SSH_TIMEOUT="1", COLAB_CLI_RETRY_BACKOFF=".25")
+        code, data = self.launch(["--debug", "--attempts", "0"], ["echo", "hello"])
+        self.assertEqual(code, 0, data)
+        self.assertIn(b"timed out", data)
+        self.assertIn(b"hello\r\n", data)
+        self.assertEqual((self.root / "ssh-attempts").read_text().splitlines(), ["attempt", "attempt"])
+
+    def test_started_command_is_never_replayed(self):
+        marker = self.root / "runs"
+        code, data = self.launch(["--attempts", "0"], ["sh", "-c",
+                                f"echo ran >> {shlex.quote(str(marker))}; exit 255"])
+        self.assertEqual(code, 255, data)
+        self.assertEqual(marker.read_text(), "ran\n")
+        self.assertEqual((self.root / "ssh-attempts").read_text(), "attempt\n")
 
     def test_debug_shows_native_key_exchange_failure(self):
         with self.server.open("a") as config:
