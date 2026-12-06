@@ -11,7 +11,7 @@ oncolab creates the VM and normally releases it when the command exits.
 
 [Quick start](https://github.com/progbeat/oncolab/blob/master/README.md#quick-start) · [Run a command](https://github.com/progbeat/oncolab/blob/master/README.md#run-a-command) · [Configure the VM](https://github.com/progbeat/oncolab/blob/master/README.md#configure-the-vm)
 
-![Live T4 run: oncolab prepares Git, FUSE, and rclone in parallel, then nvidia-smi reports a Tesla T4.](https://raw.githubusercontent.com/progbeat/oncolab/demo-media/demo.webp)
+![Live T4 run: oncolab prepares Git and rclone in parallel, then nvidia-smi reports a Tesla T4.](https://raw.githubusercontent.com/progbeat/oncolab/demo-media/demo.webp)
 
 [Open the terminal demo](https://github.com/progbeat/oncolab/blob/demo-media/demo.webp)
 
