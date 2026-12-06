@@ -24,8 +24,10 @@ Immutable Releases before merging and protect version tags. The workflow can
 detect disabled immutability only after publication.
 
 Before retrying a failed release, verify that any existing tag points to the
-exact commit that passed tests. Never move a published tag or replace a published asset. If
-PyPI upload fails after GitHub publication, fix the cause and rerun **only the
+exact commit that passed tests. Never move a published tag or replace a published asset.
+If the `release` job fails after publishing an immutable GitHub release, rerun
+that job on the original tested commit to verify and reuse the published distributions.
+If PyPI upload fails after GitHub publication, fix the cause and rerun **only the
 failed job** on the original workflow run. It needs the manifest digest from
 the successful release job. Investigate a digest mismatch before retrying.
 
