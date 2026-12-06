@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import AsyncExitStack
 from pathlib import Path
 from threading import Event
 from unittest.mock import AsyncMock, Mock, patch
@@ -738,6 +739,128 @@ async def ssh_plan(argv, *, acknowledge=True):
 
 
 class CLI(unittest.IsolatedAsyncioTestCase):
+    async def test_preparation_unwinds_before_reporting_its_outcome(self):
+        args = SimpleNamespace(debug=False, timings=False, attempts=1, forward_agent=False)
+        close_display = cli.LiveDisplay.__aexit__
+        for failure, message, status in (
+            (KeyboardInterrupt(), "[cancelled]", 130),
+            (asyncio.CancelledError(), "[cancelled]", None),
+            (OSError("setup failed"), "[Could not start session] setup failed", 1),
+            (cli.SSHFailure(255, b"Permission denied"), "Permission denied\nSSH exited with status 255.", 255),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                events = []
+
+                async def close(display, *exc):
+                    await close_display(display, *exc)
+                    events.append("progress closed")
+
+                async def release(*_):
+                    events.append("VM released")
+
+                class Stderr(io.StringIO):
+                    def write(self, text):
+                        events.append(text.rstrip("\n"))
+                        return super().write(text)
+
+                with (patch.object(cli, "allocate", return_value=("vm", 0)),
+                      patch.object(cli, "retry_ssh", side_effect=failure),
+                      patch.object(cli.VMSession, "stop", release),
+                      patch.object(cli.LiveDisplay, "__aexit__", close),
+                      patch("sys.stderr", Stderr())):
+                    launch = cli.execute_async(args, ["true"], {}, None, None, (), {},
+                                               False, False, Path("sessions.json"))
+                    if status is None:
+                        with self.assertRaises(asyncio.CancelledError):
+                            await launch
+                    else:
+                        self.assertEqual(await launch, status)
+                self.assertEqual(events, ["VM released", "progress closed", message])
+
+    async def test_unsuccessful_allocator_closes_ready_exports_before_reporting(self):
+        args = SimpleNamespace(debug=False, timings=False)
+        for worker_status, message in ((130, "[cancelled]"),
+                                       (124, "[VM creation timed out] The allocation deadline expired.")):
+            with self.subTest(worker_status=worker_status):
+                events = []
+
+                async def close_export(*_):
+                    events.append("export closed")
+
+                async def allocator(_args, _store, _name, _display, _color, diagnostics):
+                    if worker_status == 124:
+                        diagnostics.append(("VM creation timed out", "The allocation deadline expired."))
+                    return worker_status
+
+                class Stderr(io.StringIO):
+                    def write(self, text):
+                        events.append(text.rstrip("\n"))
+                        return super().write(text)
+
+                export = Mock(resources=AsyncExitStack(), ports={}, exports={"data": (object(), None)},
+                              close_export=AsyncMock(side_effect=close_export))
+                with (patch.object(cli, "run_allocator", allocator), patch.object(cli.VMSession, "stop"),
+                      patch("oncolab.volumes.LocalVolumes", return_value=export), patch("sys.stderr", Stderr())):
+                    status = await cli.execute_async(args, ["true"], {}, None, None, (), {},
+                                                     False, False, Path("sessions.json"),
+                                                     volumes={"data": {"target": "/mnt/data"}})
+
+                self.assertEqual(status, worker_status)
+                self.assertEqual(events, ["export closed", message])
+
+    async def test_ssh_failure_reports_its_status_when_export_cleanup_also_fails(self):
+        args = SimpleNamespace(debug=False, timings=False)
+        export = Mock(resources=AsyncExitStack(), ports={}, exports={"data": (object(), None)},
+                      close_export=AsyncMock(side_effect=OSError("export close failed")))
+        with (patch.object(cli, "allocate", return_value=("vm", 0)),
+              patch.object(cli, "retry_ssh", side_effect=cli.SSHFailure(255, b"Permission denied")),
+              patch.object(cli.VMSession, "stop"), patch("oncolab.volumes.LocalVolumes", return_value=export),
+              patch("sys.stderr", new_callable=io.StringIO) as stderr):
+            status = await cli.execute_async(args, ["true"], {}, None, None, (), {},
+                                             False, False, Path("sessions.json"),
+                                             volumes={"data": {"target": "/mnt/data"}})
+
+        self.assertEqual(status, 255)
+        self.assertEqual(stderr.getvalue().splitlines(), [
+            "Permission denied", "SSH exited with status 255.", "[Could not start session] export close failed",
+        ])
+
+    async def test_cancellation_during_failure_reporting_still_reports_cancellation(self):
+        args = SimpleNamespace(debug=False, timings=False)
+        for phase in ("write", "probe", "drain"):
+            with self.subTest(phase=phase):
+                reporting = asyncio.Event()
+                messages = []
+
+                async def pause_report():
+                    reporting.set()
+                    await asyncio.Future()
+
+                async def write(_output, data):
+                    if phase == "write" and not reporting.is_set():
+                        await pause_report()
+                    messages.append(data)
+
+                async def finish(_output):
+                    if phase == "drain" and not reporting.is_set():
+                        await pause_report()
+
+                failure = (cli.LocalVolumeError("export failed", 0, "data", pause_report)
+                           if phase == "probe" else cli.SSHFailure(255, b"Permission denied"))
+                with (patch.object(cli, "allocate", return_value=("vm", 0)),
+                      patch.object(cli, "retry_ssh", side_effect=failure), patch.object(cli.VMSession, "stop"),
+                      patch.object(cli.TerminalOutput, "report", autospec=True, side_effect=write),
+                      patch.object(cli.TerminalOutput, "finish", autospec=True, side_effect=finish)):
+                    launch = asyncio.create_task(cli.execute_async(args, ["true"], {}, None, None, (), {},
+                                                                  False, False, Path("sessions.json")))
+                    await reporting.wait()
+                    launch.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await launch
+
+                expected = [b"Permission denied\nSSH exited with status 255.\n"] if phase == "drain" else []
+                self.assertEqual(messages, [*expected, b"[cancelled]\n"])
+
     async def test_failed_connection_timing_includes_last_ssh_attempt(self):
         elapsed = 0
         async def advance(seconds):
@@ -750,9 +873,10 @@ class CLI(unittest.IsolatedAsyncioTestCase):
         options = SimpleNamespace(attempts=2, retry_backoff=1, timings=True, forward_agent=False, debug=False)
         with (patch.object(cli, "monotonic", lambda: elapsed), patch.object(cli, "run_session", fail),
               patch.object(asyncio, "sleep", advance), patch("sys.stderr", new_callable=io.StringIO) as stderr):
-            async with cli.LiveDisplay(False, (), False) as display:
-                await cli.retry_ssh("vm", options, {}, None, None, ["true"], (), {}, False, False, None, Event(),
-                                    display=display)
+            async with cli.TerminalOutput(False) as output, cli.LiveDisplay(output, (), False) as display:
+                with self.assertRaises(cli.SSHFailure):
+                    await cli.retry_ssh("vm", options, {}, None, None, ["true"], (), {}, False, False, None, Event(),
+                                        display=display, output=output, launch_diagnostics=[])
         self.assertRegex(stderr.getvalue(), r"✗ Connecting via SSH… +7\.0s")
 
     async def test_standard_installer_reports_its_own_error(self):
@@ -973,12 +1097,16 @@ target = "/mnt/work"
                       patch("sys.stderr", new_callable=io.StringIO) as stderr,
                       patch.object(vm, "finish", wraps=vm.finish) as finish,
                       patch("oncolab.vm.stop_vm", return_value=0) as stop):
-                    status = await cli.run_session("vm", config, None, None, ["true"], False, False, False, Event(),
-                                                   task_copies={"service": [(source, "-", None)]}, vm=vm)
+                    launch_diagnostics = []
+                    async with cli.TerminalOutput(False) as output, cli.LiveDisplay(output, (), False) as display:
+                        status = await cli.run_session("vm", config, None, None, ["true"], False, False, False, Event(),
+                                                       task_copies={"service": [(source, "-", None)]}, vm=vm,
+                                                       display=display, output=output, launch_diagnostics=launch_diagnostics)
                     finish.assert_called_once_with(ssh_status)
                     await vm.stopping
                 self.assertEqual(status, ssh_status or 1)
-                self.assertEqual(stderr.getvalue().count("[Copy failed] input disappeared"), 1)
+                self.assertEqual(stderr.getvalue(), "")
+                self.assertEqual(launch_diagnostics, [b"[Copy failed] input disappeared\n"])
                 stop.assert_not_awaited()
 
     def test_disconnect_stops_original_vm_without_replaying_command(self):

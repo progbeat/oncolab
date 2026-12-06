@@ -46,7 +46,7 @@ to allow retries without a passphrase prompt. Check for side effects before
 rerunning a command after a disconnect.
 
 When stdin and stdout are terminals, live progress clears when preparation
-ends, including after Ctrl+C.
+ends, before command output or a launch failure message appears.
 Use `--timings` to keep the setup critical path on stderr, including failed
 steps. Setup time starts at SSH connection and includes runner startup and
 delivery of the plan.

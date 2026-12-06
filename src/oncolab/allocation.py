@@ -22,7 +22,7 @@ from signal import SIGINT, SIGKILL
 from tempfile import TemporaryFile
 from time import monotonic
 
-from .diagnostics import diagnostic_bytes, diagnostic_bytes_async, diagnostic_line, outcome
+from .diagnostics import diagnostic_bytes, diagnostic_bytes_async, diagnostic_line
 from .allocation_worker import ALLOCATION_FAILED
 from .duration import format_duration
 from .progress import CHECKING_LOGIN
@@ -213,7 +213,7 @@ async def supervise(proc, read, label, diagnostics, abort, *, budget, interrupte
     return status if status >= 0 else 1
 
 
-async def run_allocator(args, store, name, display, color):
+async def run_allocator(args, store, name, display, color, diagnostics):
     script = str(files("oncolab").joinpath("allocation_worker.py"))
     accelerator = args.gpu or args.tpu or "NONE"
     variant = "GPU" if args.gpu else "TPU" if args.tpu else "DEFAULT"
@@ -223,14 +223,8 @@ async def run_allocator(args, store, name, display, color):
             str(int(bool(color and sys.stderr and sys.stderr.isatty() and os.environ.get("TERM", "dumb") != "dumb")))]
     # One attempt can perform both a lookup and an allocation POST.
     budget = max(45, 2 * args.request_timeout + 5)
-    diagnostics = []
     label = AllocationLabel(display.schedule)
-    try:
-        status = await display.step(label, partial(launch, argv, label, diagnostics, budget=budget))
-    finally:
-        # Do not write diagnostics over the live display.
-        await display.report(diagnostic_batch(outcome(*message, color=color) if isinstance(message, tuple) else message
-                                              for message in diagnostics))
+    status = await display.step(label, partial(launch, argv, label, diagnostics, budget=budget))
     if status == 0 and not store.is_file():
         raise AllocationError("The Colab allocator did not store the new session. " + CHECK)
     return status

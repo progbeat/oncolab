@@ -32,18 +32,23 @@ from time import monotonic
 
 from . import diagnostics, processes, standard
 from .allocation import (AllocationError, AllocationLabel, diagnostic_batch, run_allocator, write_diagnostic,
-                         write_diagnostic_async, write_diagnostics)
+                         write_diagnostics)
 from .config import default_rclone_config, parse_plan, read_rclone_config
 from .copy import copy_plan
 from .transfers import FileTransfers
-from .diagnostics import outcome
+from .diagnostics import diagnostic_line, outcome
 from .processes import command_result, completed_status, run_until_signal, stop_group, stop_process
 from .env import expand_profile_env, parse_env
 from .volumes import LocalVolumeError, exporting_volumes, private_directory
 from .progress import (
-    ALLOCATING, CONNECTING, WAITING, LiveDisplay, display_label, preparation_labels, progress_async, same_terminal,
+    ALLOCATING, CONNECTING, WAITING, LiveDisplay, completed_rows, display_label, preparation_labels, progress_async,
 )
+from .terminal import TerminalOutput, same_terminal
 from .vm import VMSession
+
+
+class PreparationInterrupted(Exception):
+    """The launch was interrupted before the remote command started."""
 
 
 @contextmanager
@@ -72,22 +77,27 @@ def colab_command(store):
     return ["colab", "--config", str(store)] if store is not None else ["colab"]
 
 
-async def allocate(args, terminal, color, store, display):
+async def allocate(args, color, store, display, output, launch_diagnostics):
     name = "oncolab-" + secrets.token_hex(6)
     started = monotonic()
     status = 1
+    worker_diagnostics = []
     try:
-        status = await run_allocator(args, store, name, display, color)
+        status = await run_allocator(args, store, name, display, color, worker_diagnostics)
     except asyncio.CancelledError:
         status = 130
         raise
     finally:
+        data = diagnostic_batch(outcome(*message, color=color) if isinstance(message, tuple) else message
+                                for message in worker_diagnostics)
+        if status:
+            launch_diagnostics.append(data)
+        else:
+            await output.report(data)
         if status != 130 and getattr(args, "timings", False):
             await display.retain([(0, ALLOCATING, started, monotonic(), status)])
     if status == 130:
-        echo = terminal and sys.stdin.isatty() and termios.tcgetattr(sys.stdin)[3] & termios.ECHO
-        await display.report_message(cancel_footer(echo, color))
-        return None, 130
+        raise PreparationInterrupted
     return (name, 0) if status == 0 else (None, status)
 
 
@@ -200,7 +210,7 @@ def open_progress_terminal(resources, display_fd=None):
         return None
 
 
-async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_final_ssh_exit, input_forwarded, reported_exit,
+async def interactive_ssh(argv, transfer, marker, run, terminal, channels, log_path, on_final_ssh_exit, input_forwarded, reported_exit,
                           *, setup_dispatched=None):
     """Keep the launcher and OpenSSH from drawing on the terminal concurrently."""
     loop = asyncio.get_running_loop()
@@ -253,7 +263,7 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
     attached = False
     async with AsyncExitStack() as resources:
         user_fd, modes = resources.enter_context(terminal_settings(True, restore_if=lambda: attached))
-        run.restore_echo_in(user_fd, modes)
+        terminal.restore_echo_in(user_fd, modes)
 
         def copy_window_size():
             # struct winsize includes pixel width and height after rows and columns.
@@ -292,7 +302,7 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
                 # Then pass bytes unchanged, including the last bytes of output.
                 with suppress(termios.error):
                     tty.setraw(user_fd, termios.TCSANOW)
-                    run.handoff_input(user_fd)
+                    terminal.handoff_input(user_fd)
                     raw = termios.tcgetattr(user_fd)
                     raw[6][termios.VMIN] = 0  # A terminal flush may race readiness.
                     termios.tcsetattr(user_fd, termios.TCSANOW, raw)
@@ -314,8 +324,13 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
         active = False
 
         async def startup_output(data):
-            if data and not await run.write_startup(data, session):
+            if not data:
+                return
+            run.pause_display()
+            if not await terminal.write_startup(data, session):
                 await write(output, data, abort=disconnected)
+            if terminal.at_line_boundary:
+                run.resume_display()
 
         async def forward_output():
             nonlocal active
@@ -340,7 +355,7 @@ async def interactive_ssh(argv, transfer, marker, run, channels, log_path, on_fi
                     await run.finish_display()
                     data = remainder
                 if data and not handed_off:
-                    if not await run.pause_display(disconnected) and run.defer_terminal(data):
+                    if not await terminal.clear(wait=True, until=disconnected) and terminal.defer_terminal(data):
                         return
                     handed_off = True
                 await write(output, data, abort=disconnected)
@@ -503,13 +518,12 @@ async def reverse_port_reply(ssh, target, port):
 async def run_session(name, config, rclone_ini, known_hosts, command, forward, terminal, color, attempted, *,
                       copies=(), task_copies=None, store=None, debug=False, connect_label=CONNECTING,
                       timings=False, finish_connect=None, volumes=None, on_connect_end=lambda _when: None, vm=None,
-                      display=None):
+                      display, output, launch_diagnostics):
     proxy, identity, public = ssh_options(name, store)
     ssh_host = "root@colab-runtime"
     remote_prefix = "/dev/shm/oncolab-" + secrets.token_hex(12)
     remote = "\n".join((f"_ONCOLAB_DEBUG = {debug!r}", inspect.getsource(diagnostics), inspect.getsource(processes), inspect.getsource(standard),
                         inspect.getsource(expand_profile_env), files("oncolab").joinpath("remote.py").read_text()))
-    labels = () if display is not None else preparation_labels(config, bool(copies), volumes.plans if volumes else None)
     config = dict(config)
     ports = config.pop("ports", ())
     config["setup"] = {name: dict(step) for name, step in config["setup"].items()}
@@ -602,8 +616,8 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
             async def close_transfers():
                 await transfers.close()
                 if transfers.failure.done():
-                    report = display.report_message if display is not None else write_diagnostic_async
-                    await report(outcome("Copy failed", transfers.failure.result()))
+                    message = outcome("Copy failed", transfers.failure.result())
+                    launch_diagnostics.append(diagnostic_line(message, sys.stderr))
             resources.push_async_callback(close_transfers)
             connect_options.extend(("-R", f"{remote_prefix}-copies.sock:{local_socket}"))
         local_socket = f"{tmp}/plan.sock"
@@ -651,13 +665,12 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     pass
         if batch_mode:
             connect_options.extend(("-o", "BatchMode=yes"))
-        channels = open_progress_terminal(resources, display.fd if display is not None else None) if live_payload else None
-        if channels is None and display is not None and display.fd is not None:
+        channels = open_progress_terminal(resources, output.fd) if live_payload else None
+        if channels is None and output.fd is not None:
             # Direct SSH writes to the inherited terminal. Remove any
             # allocation frame and release ownership before it writes.
-            display.resume_terminal_output()
-            await display.clear(wait=True, closing=True)
-            display.close()
+            display.pause()
+            await output.finish()
         # The ordinary PTY session can own its connection directly.
         if ports or volumes or not channels:
             connect_options.extend(("-M", "-o", "ControlPersist=1"))
@@ -687,7 +700,8 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
         async def launch(run):
             if channels:
                 call = interactive_ssh(argv, transfers.failure, config["terminal_handoff"].encode(), run,
-                                       channels, ssh_log, finish_ssh, input_forwarded, reported_exit, setup_dispatched=attempted)
+                                       output, channels, ssh_log, finish_ssh, input_forwarded, reported_exit,
+                                       setup_dispatched=attempted)
             else:
                 call = call_command_ssh(argv, ssh_log, transfers.failure, terminal=tty == "-t",
                                         on_final_ssh_exit=finish_ssh)
@@ -714,7 +728,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     if status == 0:
                         raise OSError("SSH exited with status 0 before Oncolab sent the setup plan.")
                     if status in (-SIGINT, 130):
-                        raise KeyboardInterrupt
+                        raise PreparationInterrupted
                 elif 0 <= status < 255:
                     # Drain the acknowledgement even when SSH exits immediately.
                     if not await claimed and status == 0:
@@ -729,9 +743,8 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     raise SSHFailure(status, log, retry=None if input_safe else False, suggest_debug=limited_ssh_log)
                 if ssh_failed:
                     run.end_setup(status)
-                    await run.finish_display()
-                    await SSHFailure(status, log, suggest_debug=limited_ssh_log).report(run.report)
-                elif status or transfers.failure.done():
+                    raise SSHFailure(status, log, retry=False, suggest_debug=limited_ssh_log)
+                if status or transfers.failure.done():
                     run.end_setup(status or 1)
                 return status
             finally:
@@ -740,7 +753,7 @@ async def run_session(name, config, rclone_ini, known_hosts, command, forward, t
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
 
-        status = await progress_async(launch, bool(channels), color, labels=labels, setup=True, timings=timings, display=display)
+        status = await progress_async(launch, bool(channels), color, setup=True, timings=timings, display=display)
     # All local producers have stopped. VM ownership used the original SSH status.
     return status or int(transfers.failure.done())
 
@@ -756,9 +769,6 @@ class SSHFailure(Exception):
         super().__init__("\n".join([*lines, summary, *hint]))
         self.reason = " · ".join([summary, *lines, *hint])
         self.retry = (status == 255 or status < 0) if retry is None else retry
-
-    async def report(self, write):
-        await write((str(self) + "\n").encode())
 
 
 def debug_details(exc):
@@ -874,7 +884,7 @@ async def command_line(parser, args, command):
 
 
 async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups, terminal, color, store, attempted,
-              *, display, volumes=None, vm=None):
+              *, display, output, launch_diagnostics, volumes=None, vm=None):
     connection = AllocationLabel()
     wait = AllocationLabel()
     number = 0
@@ -911,7 +921,8 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
                                    store=store, debug=args.debug, task_copies=task_groups,
                                    connect_label=connection, timings=args.timings, finish_connect=finish_connect,
                                    **({"volumes": volumes} if volumes else {}),
-                                   on_connect_end=record_connect_end, vm=vm, display=display)
+                                   on_connect_end=record_connect_end, vm=vm, display=display, output=output,
+                                   launch_diagnostics=launch_diagnostics)
             except SSHFailure as exc:
                 retain_failed_connect = True
                 record_connect_end(monotonic())
@@ -921,9 +932,7 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
                 if exc.status == 255:
                     ambiguous_failures += 1
                 if not exc.retry or ambiguous_failures >= 2 or (args.attempts and number >= args.attempts):
-                    await finish_connect(False)
-                    await exc.report(display.report)
-                    return exc.status
+                    raise
                 delay = min(120, args.retry_backoff * 2 ** min(number - 1, 16))
                 if delay:
                     wait.state = (WAITING, exc.reason, monotonic() + delay, prefix)
@@ -955,45 +964,72 @@ async def execute_async(args, command, config, ini, known_hosts, copies, task_gr
                         volumes=None):
     attempted = Event()
     allocating = True
+    interrupted = False
     status = 1
     labels = preparation_labels(config, bool(copies), volumes)
-    async with LiveDisplay(terminal and sys.stdin.isatty(), labels, color) as display:
+    launch_diagnostics = []
+
+    def report(message):
+        launch_diagnostics.append(diagnostic_line(message, sys.stderr))
+
+    def interruption_message():
+        echo = allocating and terminal and sys.stdin.isatty() and termios.tcgetattr(sys.stdin)[3] & termios.ECHO
+        return cancel_footer(echo, color)
+
+    async with TerminalOutput(terminal and sys.stdin.isatty()) as output:
         try:
-            async with (exporting_volumes(volumes, color, attempted, report=display.report) as exports,
-                        AsyncExitStack() as resources):
-                if store is None:
-                    directory = resources.enter_context(private_directory())
-                    store = Path(directory) / "sessions.json"
-                vm = VMSession(store, color, debug=args.debug, report=display.report_message)
-                try:
-                    name, allocation_status = await allocate(args, terminal, color, store, display)
-                    allocating = False
-                    if not name:
-                        return allocation_status
-                    vm.capture()
-                    status = await retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups, terminal,
-                                             color, store, attempted, display=display, volumes=exports, vm=vm)
-                    if attempted.is_set() and status < 0:
-                        await display.report_message(outcome("SSH outcome unconfirmed",
-                            "The remote command may have run; it was not retried.", color=color))
-                finally:
-                    await finish_cleanup(vm.finish())
-        except (asyncio.CancelledError, KeyboardInterrupt) as exc:
-            echo = allocating and terminal and sys.stdin.isatty() and termios.tcgetattr(sys.stdin)[3] & termios.ECHO
-            await display.report_message(cancel_footer(echo, color))
-            if isinstance(exc, asyncio.CancelledError):
-                raise
+            try:
+                async with (LiveDisplay(output, labels, color) as display,
+                            exporting_volumes(volumes, color, attempted, report=output.report) as exports,
+                            AsyncExitStack() as resources):
+                    if store is None:
+                        directory = resources.enter_context(private_directory())
+                        store = Path(directory) / "sessions.json"
+                    vm = VMSession(store, color, debug=args.debug, report=output.report_message)
+                    try:
+                        name, allocation_status = await allocate(args, color, store, display, output, launch_diagnostics)
+                        allocating = False
+                        if name:
+                            vm.capture()
+                            status = await retry_ssh(name, args, config, ini, known_hosts, command, copies, task_groups,
+                                                     terminal, color, store, attempted, display=display, output=output,
+                                                     volumes=exports, vm=vm, launch_diagnostics=launch_diagnostics)
+                        else:
+                            status = allocation_status
+                    except (KeyboardInterrupt, PreparationInterrupted):
+                        interrupted = True
+                        status = 130
+                    except SSHFailure as exc:
+                        status = exc.status
+                        launch_diagnostics.append((str(exc) + "\n").encode())
+                        if attempted.is_set() and status < 0:
+                            report(outcome("SSH outcome unconfirmed",
+                                "The remote command may have run; it was not retried.", color=color))
+                    finally:
+                        await finish_cleanup(vm.finish())
+            except LocalVolumeError as exc:
+                for failure in (exc, *exc.siblings):
+                    if args.timings:
+                        label = f"Starting local NFS export {failure.name}…" if failure.name else "Starting local NFS exports…"
+                        rows = [(0, label, failure.started, failure.ended, 1)]
+                        await output.report_in_order(partial(completed_rows, rows, labels, color))
+                    report(outcome("Local volume setup failed", await failure.diagnostic(), color=color))
+            except (AllocationError, OSError) as exc:
+                report(outcome("Could not start session", str(exc), color=color))
+            except Exception as exc:
+                report(outcome("oncolab failed", "Unexpected internal error. Use --debug for details.", color=color))
+                if args.debug:
+                    launch_diagnostics.append(diagnostic_batch(debug_details(exc)))
+            finally:
+                for data in launch_diagnostics:
+                    await output.report(data)
+            if interrupted:
+                await output.report_message(interruption_message())
+            await output.finish()
+        except asyncio.CancelledError:
+            await output.report_message(interruption_message())
+            raise
+        except KeyboardInterrupt:
+            await output.report_message(interruption_message())
             return 130
-        except LocalVolumeError as exc:
-            for failure in (exc, *exc.siblings):
-                if args.timings:
-                    label = f"Starting local NFS export {failure.name}…" if failure.name else "Starting local NFS exports…"
-                    await display.retain([(0, label, failure.started, failure.ended, 1)])
-                await display.report_message(outcome("Local volume setup failed", await failure.diagnostic(), color=color))
-        except (AllocationError, OSError) as exc:
-            await display.report_message(outcome("Could not start session", str(exc), color=color))
-        except Exception as exc:
-            await display.report_message(outcome("oncolab failed", "Unexpected internal error. Use --debug for details.", color=color))
-            if args.debug:
-                await display.report(diagnostic_batch(debug_details(exc)))
         return status if status >= 0 else 128 - status

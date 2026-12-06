@@ -15,6 +15,7 @@ from oncolab.diagnostics import outcome
 from oncolab.duration import format_duration
 from oncolab.progress import WAITING, LiveDisplay, SetupTimeline, display_label
 from oncolab.remote import Lifecycle
+from oncolab.terminal import TerminalOutput
 
 from process_fixture import forked_pty, read_pty, run_command, wait_pty_exit
 
@@ -113,6 +114,31 @@ raise SystemExit(37)
                 result = await run_command([sys.executable, "-c", program], stderr=writer, timeout=5)
                 self.assertEqual((result.returncode, result.stdout), (37, b"command output\n"))
 
+    async def test_progress_erase_stays_ahead_of_the_cli_message_during_backpressure(self):
+        reader, writer = pty.openpty()
+        self.addCleanup(os.close, reader)
+        tty = self.enterContext(os.fdopen(writer, "wb", buffering=0))
+        written = []
+        writable = False
+
+        def write(_fd, data):
+            if not writable:
+                raise BlockingIOError
+            written.append(data)
+            return len(data)
+
+        async with TerminalOutput(False) as output:
+            output.fd = os.dup(writer)
+            with (patch("sys.stderr", tty), patch("oncolab.terminal.os.write", side_effect=write),
+                  patch("oncolab.terminal.diagnostic_bytes_async") as fallback):
+                async with LiveDisplay(output, (), False):
+                    output.height = 2
+                writable = True
+                await output.report_message("[cancelled]")
+
+        self.assertEqual(written, [b"\r\x1b[A\x1b[J", b"[cancelled]\n"])
+        fallback.assert_not_awaited()
+
     def test_control_characters_in_job_labels_stay_on_one_line(self):
         self.assertEqual(display_label("line 1\nline 2\tfoo\x1b[31m"), "line 1 line 2 foo\\x1b[31m")
 
@@ -140,11 +166,13 @@ assert asyncio.run(diagnostic_bytes_async(b'diagnostic\n'))
         from types import SimpleNamespace
         from oncolab import cli
 
+        output = TerminalOutput(False)
         with patch.object(cli, "run_allocator", side_effect=cli.AllocationError("no session")), patch(
-            "oncolab.progress.diagnostic_bytes_async"
+            "oncolab.terminal.diagnostic_bytes_async"
         ) as write:
             with self.assertRaisesRegex(cli.AllocationError, "no session"):
-                asyncio.run(cli.allocate(SimpleNamespace(timings=True), False, False, None, LiveDisplay(False, (), False)))
+                asyncio.run(cli.allocate(SimpleNamespace(timings=True), False, None, LiveDisplay(output, (), False),
+                                         output, []))
         self.assertRegex(write.await_args.args[0].decode(), r"✗ Creating Colab VM… +\d+\.\ds")
 
     def test_setup_checks_follow_readiness_and_drop_eliminated_branches(self):
@@ -334,6 +362,7 @@ print("READY_FOR_COMMAND")
 import asyncio, os, sys, termios
 from unittest.mock import patch
 from oncolab.progress import LiveDisplay
+from oncolab.terminal import TerminalOutput
 
 original = termios.tcgetattr(0)
 async def prepare():
@@ -342,7 +371,7 @@ async def prepare():
     assert modes[3] == (original[3] & ~(termios.ECHO | termios.ECHONL))
     await asyncio.sleep(.3)
 async def exercise():
-    async with LiveDisplay(True, (), False) as display:
+    async with TerminalOutput(True) as output, LiveDisplay(output, (), False) as display:
         await display.step("Waiting to retry…", prepare)
 frames = []
 write = os.write
@@ -369,15 +398,24 @@ print("COMMAND READ", repr(sys.stdin.readline()))
         script = """
 import asyncio, termios
 from time import monotonic
-from oncolab.progress import progress_async
-async def work(run):
-    run.begin_setup(monotonic())
-    await asyncio.sleep(.15)
-    termios.tcflow(1, termios.TCOOFF)
-    asyncio.get_running_loop().call_later(.3, termios.tcflow, 1, termios.TCOON)
-    await run.write_startup(b"native error\\n")
-    await asyncio.sleep(.15)
-asyncio.run(progress_async(work, True, False, setup=True, labels=["Setting up…"]))
+from oncolab.progress import LiveDisplay, progress_async
+from oncolab.terminal import TerminalOutput
+
+async def main():
+    async with TerminalOutput(True) as output, LiveDisplay(output, ["Setting up…"], False) as display:
+        async def work(run):
+            run.begin_setup(monotonic())
+            await asyncio.sleep(.15)
+            termios.tcflow(1, termios.TCOOFF)
+            asyncio.get_running_loop().call_later(.3, termios.tcflow, 1, termios.TCOON)
+            run.pause_display()
+            await output.write_startup(b"native error\\n", None)
+            run.resume_display()
+            await asyncio.sleep(.15)
+
+        await progress_async(work, True, False, setup=True, display=display)
+
+asyncio.run(main())
 print("command")
 """
         rendered = self.render_progress(script, 80)

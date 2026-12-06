@@ -264,7 +264,7 @@ class ShowcaseRuntime(unittest.IsolatedAsyncioTestCase):
                     "mounts": {}, "entrypoint": [], "command_data": [["true"], {}, {}], "progress": True}
             with (patch.dict(os.environ), patch.object(remote, "enter_workdir"),
                   patch.object(remote.sys, "argv", ["remote", path.removesuffix("-plan.sock"), "0"]),
-                  patch("oncolab.progress.diagnostic_bytes_async", write), patch.object(remote.Lifecycle, "start", start),
+                  patch("oncolab.terminal.diagnostic_bytes_async", write), patch.object(remote.Lifecycle, "start", start),
                   patch.object(remote, "stop_group"), patch("sys.stderr", new_callable=io.StringIO) as stderr,
                   patch.object(remote, "start_payload", return_value=7) as payload):
                 status, _ = await asyncio.wait_for(asyncio.gather(
