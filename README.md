@@ -34,6 +34,8 @@ oncolab --copy train.py python3 train.py  # send and run a local script
 oncolab --timings echo hello              # see which setup steps delayed launch
 ```
 
+`--copy` is a one-way upload, so save output to a [mounted directory](https://github.com/progbeat/oncolab/blob/master/docs/configuration.md#local-volumes).
+
 To open a VM service at `http://localhost:8000` on your computer, forward its
 port for the duration of the command.
 

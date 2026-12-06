@@ -26,7 +26,8 @@ when the remote command needs it and you trust the VM and its software.
 connection to that VM. The default is four attempts each. Use `--attempts 1`
 to disable retries or `--attempts 0` to remove the configured limit. If Colab
 requests a delay longer than two minutes, a run with a finite budget stops.
-Wait the requested interval before starting again.
+Wait the requested interval before starting again. Proxy errors without a
+clear temporary cause stop the launch.
 
 OpenSSH uses status 255 for timeouts and permanent failures such as rejected
 keys. Oncolab allows one retry after status 255 and stops after the second

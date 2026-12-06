@@ -131,6 +131,76 @@ class Protocol(unittest.TestCase):
         self.assertIs(writer, new_session.return_value)
         new_session.assert_called_once_with(credentials, max_refresh_attempts=0)
 
+    def test_https_proxy_connect_refusal_stops_allocation_and_sign_in(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+
+        try:
+            from google.auth.credentials import AnonymousCredentials
+            from google.auth.exceptions import RefreshError, TransportError
+            from google.auth.transport.requests import AuthorizedSession, Request
+            from google.oauth2.credentials import Credentials
+            from requests import Session
+        except ImportError:
+            self.skipTest("requires the Colab CLI's Google Auth and Requests dependencies")
+
+        connections = []
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                connections.append(self.path)
+                self.send_response(407)
+                self.send_header("Proxy-Authenticate", 'Basic realm="fixture"')
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        def check_refusal(phase, attempts):
+            credentials = (AnonymousCredentials() if phase == "allocation" else
+                           Credentials(None, refresh_token="fixture", token_uri="https://oauth2.googleapis.com/token",
+                                       client_id="fixture", client_secret="fixture"))
+            with Session() as http, AuthorizedSession(credentials, auth_request=Request(http)) as session:
+                backend = worker.Allocation(session, "NONE", "DEFAULT", False)
+                if phase == "cached sign-in":
+                    auth = SimpleNamespace(Credentials=Credentials, _run_remote_flow=Mock())
+
+                    def load_cached_credentials():
+                        try:
+                            credentials.refresh(Request(http))
+                        except TransportError:
+                            return auth._run_remote_flow({})
+                        return session
+
+                    auth.get_credentials = load_cached_credentials
+                    backend.authenticate = lambda: worker.credential_session(
+                        auth, AuthorizedSession, RefreshError, TransportError)
+
+                def guard_attempts(**_):
+                    self.assertLess(len(connections), 3, "kept retrying a rejected proxy tunnel")
+
+                with patch.object(worker, "emit", side_effect=guard_attempts), self.assertRaises(worker.Failure) as failure:
+                    backend.run(attempts, backoff=0)
+                self.assertIn("Check HTTPS_PROXY", str(failure.exception))
+                self.assertNotIn("407", str(failure.exception))
+                self.assertEqual(len(connections), 1)
+
+        with HTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+            server = Thread(target=proxy.serve_forever, kwargs={"poll_interval": .01}, daemon=True)
+            server.start()
+            try:
+                address = f"http://127.0.0.1:{proxy.server_port}"
+                with patch.dict(os.environ, {"HTTPS_PROXY": address, "https_proxy": address,
+                                             "NO_PROXY": "", "no_proxy": ""}):
+                    for phase in ("allocation", "automatic refresh", "cached sign-in"):
+                        for attempts in (3, 0):
+                            with self.subTest(phase=phase, attempts=attempts):
+                                connections.clear()
+                                check_refusal(phase, attempts)
+            finally:
+                proxy.shutdown()
+                server.join()
+
     def test_wire_parameters_and_http_errors(self):
         class NetworkException(Exception):
             pass
@@ -151,9 +221,11 @@ class Protocol(unittest.TestCase):
                                    ChunkedEncodingError=TruncatedResponse, ContentDecodingError=CorruptResponse,
                                    ProxyError=ProxyError,
                                    SSLError=CertificateError)
-        class NewConnectionError(Exception):
+        class UrllibTimeout(Exception):
             pass
-        class ReadTimeoutError(Exception):
+        class NewConnectionError(UrllibTimeout):
+            pass
+        class ReadTimeoutError(UrllibTimeout):
             pass
         class MaxRetryError(Exception):
             def __init__(self, reason):
@@ -162,7 +234,8 @@ class Protocol(unittest.TestCase):
             def __init__(self, original_error):
                 self.original_error = original_error
         urllib3 = SimpleNamespace(MaxRetryError=MaxRetryError, NewConnectionError=NewConnectionError,
-                                  ProxyError=UrllibProxyError, ReadTimeoutError=ReadTimeoutError)
+                                  ProxyError=UrllibProxyError, ReadTimeoutError=ReadTimeoutError,
+                                  TimeoutError=UrllibTimeout)
         with patch.dict(sys.modules, {"google.auth.exceptions": exceptions, "requests.exceptions": requests,
                                       "urllib3.exceptions": urllib3}):
             session = Mock()
@@ -186,13 +259,16 @@ class Protocol(unittest.TestCase):
                 (TimeoutError(), "timed out", True, True),
                 (TruncatedResponse(), "Colab response transfer failed", True, True),
                 (CertificateError(), "^TLS connection to Colab failed$", False, True),
-                (ProxyError("could not reach proxy on port 407"), "network proxy", True, True),
+                (ProxyError("could not reach proxy on port 407"), "^Connection to the network proxy failed", False, True),
                 (proxy_auth, "HTTP 407", False, False),
+                (http(407), "Check HTTPS_PROXY", False, False),
                 (RefreshError(), "sign-in service is temporarily unavailable", True, False),
                 (NetworkException(), "Could not reach Google Colab", True, False),
                 (ConnectionError(MaxRetryError(NewConnectionError())), "Could not reach Google Colab", True, False),
                 (ProxyError(MaxRetryError(UrllibProxyError(NewConnectionError()))), "network proxy", True, False),
                 (ProxyError(MaxRetryError(UrllibProxyError(TimeoutError()))), "network proxy", True, True),
+                (NetworkException(ProxyError(MaxRetryError(UrllibProxyError(NewConnectionError())))),
+                 "network proxy", True, False),
             ):
                 with self.subTest(response=type(response).__name__, hint=hint, uncertain=uncertain):
                     session.request.side_effect = [response]

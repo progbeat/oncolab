@@ -29,6 +29,7 @@ ALLOCATION_FAILED = 10
 
 API = "https://colab.research.google.com/tun/m"
 LOGIN = "No usable Colab credentials. Run 'colab sessions' in a terminal to sign in."
+PROXY_SETTINGS = "Check HTTPS_PROXY, ALL_PROXY, and your proxy credentials."
 
 
 # The worker runs as a standalone script in the Colab CLI environment.
@@ -91,27 +92,55 @@ def identity_unavailable():
                    detail="sign-in service unavailable")
 
 
+def connection_cause(exc):
+    from urllib3.exceptions import MaxRetryError, ProxyError
+
+    cause = exc.args[0] if exc.args else None
+    if isinstance(cause, MaxRetryError):
+        cause = cause.reason
+    return cause.original_error if isinstance(cause, ProxyError) else cause
+
+
+def proxy_failure(exc, *, uncertain=False):
+    from requests.exceptions import ProxyError, Timeout
+    from urllib3.exceptions import NewConnectionError, TimeoutError as UrllibTimeout
+
+    if not isinstance(exc, ProxyError):
+        # Google Auth's TransportError wraps the Requests exception.
+        exc = exc.__cause__ or (exc.args[0] if exc.args else None)
+    if not isinstance(exc, ProxyError):
+        return None
+    if getattr(exc.response, "status_code", None) == 407:
+        return Failure(f"HTTP 407 Proxy Authentication Required. {PROXY_SETTINGS}")
+    cause = connection_cause(exc)
+    # CONNECT refusals can arrive as a plain OSError without a response.
+    # Retry only when the transport identifies a temporary failure.
+    retry = isinstance(cause, (Timeout, UrllibTimeout, TimeoutError, ConnectionError))
+    return Failure(f"Connection to the network proxy failed. {PROXY_SETTINGS}", retry=retry,
+                   uncertain=uncertain and not isinstance(cause, NewConnectionError), detail="network proxy error")
+
+
 def credential_session(auth, authorized_session, refresh_error=(), transport_error=()):
-    temporary_failure = False
+    refresh_failure = None
 
     def need_login(*args, **kwargs):
-        raise identity_unavailable() if temporary_failure else Failure(LOGIN)
+        raise refresh_failure or Failure(LOGIN)
 
     # Colab catches failures refreshing expired cached credentials before
-    # calling its login flow. Preserve a transient failure, without asking
+    # calling its login flow. Preserve the cause, without asking
     # for input or rewriting its credential/keyring implementation.
     credential_type = getattr(auth, "Credentials", None)
     refresh = getattr(credential_type, "refresh", None)
 
     def observe_refresh(credentials, request):
-        nonlocal temporary_failure
+        nonlocal refresh_failure
         try:
             return refresh(credentials, request)
         except refresh_error as exc:
-            temporary_failure = exc.retryable
+            refresh_failure = identity_unavailable() if exc.retryable else None
             raise
-        except transport_error:
-            temporary_failure = True
+        except transport_error as exc:
+            refresh_failure = proxy_failure(exc) or identity_unavailable()
             raise
 
     original = auth._run_remote_flow
@@ -126,6 +155,8 @@ def credential_session(auth, authorized_session, refresh_error=(), transport_err
     except Failure:
         raise
     except Exception as exc:
+        if isinstance(exc, transport_error) and (failure := proxy_failure(exc)):
+            raise failure from None
         # Auth exceptions may contain credential material. Only use typed fields.
         detail = type(exc).__name__
         if isinstance(exc, json.JSONDecodeError):
@@ -165,7 +196,7 @@ class Allocation:
         from google.auth.exceptions import RefreshError, TransportError
         from requests.exceptions import (ChunkedEncodingError, ConnectTimeout, ConnectionError,
                                          ContentDecodingError, ProxyError, SSLError, Timeout)
-        from urllib3.exceptions import MaxRetryError, NewConnectionError, ProxyError as UrllibProxyError, ReadTimeoutError
+        from urllib3.exceptions import NewConnectionError, ReadTimeoutError
 
         timeout = self.request_timeout if timeout is None else timeout
         headers = {"Accept": "application/json", "X-Colab-Client-Agent": "colab-cli"}
@@ -180,8 +211,9 @@ class Allocation:
             # Automatic after-response refresh is disabled for POST. A
             # credential failure here happened before the write was sent.
             raise (identity_unavailable() if exc.retryable else Failure(LOGIN)) from None
-        except TransportError:
-            raise Failure("Could not reach Google Colab", retry=True, detail="network error") from None
+        except TransportError as exc:
+            raise (proxy_failure(exc) or
+                   Failure("Could not reach Google Colab", retry=True, detail="network error")) from None
         except ConnectTimeout:
             raise Failure("Colab connection timed out", retry=True, detail="connection timed out") from None
         except SSLError:
@@ -189,23 +221,17 @@ class Allocation:
         except (ChunkedEncodingError, ContentDecodingError) as exc:
             raise Failure(f"Colab response transfer failed ({type(exc).__name__})", retry=True,
                           uncertain=method == "POST") from None
+        except ProxyError as exc:
+            raise proxy_failure(exc, uncertain=method == "POST") from None
         except (Timeout, ConnectionError) as exc:
-            if isinstance(exc, ProxyError) and getattr(exc.response, "status_code", None) == 407:
-                raise Failure("HTTP 407 Proxy Authentication Required") from None
-            cause = exc.args[0] if exc.args else None
-            if isinstance(cause, MaxRetryError):
-                cause = cause.reason
-            if isinstance(cause, UrllibProxyError):
-                cause = cause.original_error
+            cause = connection_cause(exc)
             timed_out = isinstance(exc, Timeout) or isinstance(cause, ReadTimeoutError)
-            if isinstance(exc, ProxyError):
-                raise Failure("Connection to the network proxy failed", retry=True,
-                              uncertain=method == "POST" and not isinstance(cause, NewConnectionError),
-                              detail="network proxy error") from None
             raise Failure("Colab request timed out" if timed_out else "Could not reach Google Colab",
                           retry=True, uncertain=method == "POST" and not isinstance(cause, NewConnectionError),
                           detail="request timed out" if timed_out else "network error") from None
         code = response.status_code
+        if code == 407:
+            raise Failure(f"HTTP 407 Proxy Authentication Required. {PROXY_SETTINGS}")
         if not 200 <= code < 300:
             release_request = path.startswith("/unassign/")
             if release_request and code in (404, 410):
