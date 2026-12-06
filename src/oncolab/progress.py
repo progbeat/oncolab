@@ -269,6 +269,7 @@ class LiveDisplay:
 
     def cleaning_up(self):
         if self.rows and self.output.fd is not None:
+            self.output.finish_startup_line()
             self.show("Cleaning up…")
             self.resume()
 

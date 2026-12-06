@@ -42,6 +42,10 @@ args = sys.argv[1:]
 proxy = {self.proxy!r}
 if "-O" not in args:
     attempts = Path({str(self.root / "ssh-attempts")!r})
+    if os.environ.get("TEST_FIRST_SSH_PARTIAL_FAILURE") and not attempts.exists():
+        attempts.touch()
+        print("first SSH notice: ", end="", file=sys.stderr, flush=True)
+        raise SystemExit(255)
     if os.environ.get("TEST_INITIAL_SSH_TIMEOUT") and not attempts.exists():
         args[:0] = ["-o", "ConnectTimeout=1"]
         proxy = "sleep 5"
@@ -265,6 +269,45 @@ raise SystemExit(cli.main())
             data.extend(read_pty(fd, timeout=5))
             self.assertEqual(asyncio.run(wait_pty_exit(pid)), 130)
         self.assertIn(b"SHELL_INPUT=[]", data)
+
+    def test_retry_restores_progress_after_an_unfinished_ssh_line(self):
+        self.env.update(TEST_FIRST_SSH_PARTIAL_FAILURE="1", TEST_SSH_GATE=str(self.root / "ssh-gate"),
+                        COLAB_CLI_RETRY_BACKOFF="1")
+        argv = [*self.cli, "--attempts", "2", "--", "echo", "hello"]
+        with forked_pty(argv, size=(24, 100), env=self.env) as (pid, fd):
+            data = bytearray()
+            for marker in (b"first SSH notice: ", b"Waiting to retry", b"attempt 2/2"):
+                if marker not in data:
+                    data.extend(read_pty(fd, marker, timeout=4))
+                self.assertIn(marker, data)
+            os.write(fd, b"\x03")
+            data.extend(read_pty(fd, timeout=8))
+            self.assertEqual(asyncio.run(wait_pty_exit(pid)), 130)
+        self.assertEqual([line.rstrip() for line in self.screen(data) if line.strip()],
+                         ["first SSH notice:", "[cancelled]"])
+
+    def test_final_ssh_failure_shows_cleanup_after_an_unfinished_ssh_line(self):
+        gate, ready, released = (self.root / name for name in ("release-gate", "releasing", "released"))
+        self.env.update(TEST_FIRST_SSH_PARTIAL_FAILURE="1", TEST_RELEASE_GATE=str(gate),
+                        TEST_RELEASE_READY=str(ready), TEST_RELEASE_MARKER=str(released))
+        argv = [*self.cli, "--", "echo", "hello"]
+        with forked_pty(argv, size=(24, 100), env=self.env) as (pid, fd):
+            try:
+                asyncio.run(wait_file(ready, 4))
+                os.write(fd, b"\x03")
+                data = read_pty(fd, "Cleaning up…".encode(), timeout=3)
+                self.assertIn("Cleaning up…".encode(), data)
+                self.assertNotIn(b"[cancelled]", data)
+                self.assertFalse(released.exists())
+            finally:
+                gate.touch()
+            data.extend(read_pty(fd, timeout=8))
+            self.assertEqual(asyncio.run(wait_pty_exit(pid)), 130)
+        self.assertTrue(released.exists())
+        self.assertNotIn(b"^C", data)
+        self.assertEqual([line.rstrip() for line in self.screen(data) if line.strip()],
+                         ["first SSH notice:", "SSH exited with status 255.", "Use --debug for more SSH details.",
+                          "[cancelled]"])
 
     def test_runtime_ctrl_c_reaches_the_command_and_keeps_native_echo(self):
         released, gate, tty_path, ready, interrupted = (

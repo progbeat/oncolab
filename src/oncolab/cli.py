@@ -945,6 +945,7 @@ async def retry_ssh(name, args, config, ini, known_hosts, command, copies, task_
                     ambiguous_failures += 1
                 if not exc.retry or ambiguous_failures >= 2 or (args.attempts and number >= args.attempts):
                     raise
+                output.finish_startup_line()
                 delay = min(120, args.retry_backoff * 2 ** min(number - 1, 16))
                 if delay:
                     wait.state = (WAITING, exc.reason, monotonic() + delay, prefix)
@@ -1018,8 +1019,6 @@ async def execute_async(args, command, config, ini, known_hosts, copies, task_gr
                             report(outcome("SSH outcome unconfirmed",
                                 "The remote command may have run; it was not retried.", color=color))
                     finally:
-                        if interrupted or asyncio.current_task().cancelling():
-                            output.finish_startup_line()
                         display.cleaning_up()
                         await finish_cleanup(vm.finish())
             except argparse.ArgumentTypeError:
